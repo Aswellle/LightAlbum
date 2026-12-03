@@ -5,6 +5,16 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.6.1] — 2026-12-03
+
+> 注：**0.6.0 未发布** —— 发行构建在 Tauri 版本检查阶段失败（`tauri-plugin-dialog` 2.9.0 与 `@tauri-apps/plugin-dialog` 2.7.1 次版本不一致），未产出任何资产；本版本内容与 0.6.0 相同，仅修正该依赖不一致。
+
+### 修复发行构建
+
+#### Fixed
+
+- **`tauri build` 因 Tauri 插件版本不一致而直接退出** —— Rust 侧 `tauri-plugin-dialog` 已解析到 2.9.0，而 JS 侧仍锁在 2.7.1；Tauri CLI 要求同一插件的 crate 与 JS 包处于同一 major/minor，构建在版本检查阶段即失败。将 `@tauri-apps/plugin-dialog` 对齐到 `^2.9.0`。`package.json`、`pnpm-lock.yaml`
+
 ## [0.6.0] — 2026-12-03
 
 ### 应用内更新
