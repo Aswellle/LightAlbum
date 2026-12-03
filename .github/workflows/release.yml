@@ -415,6 +415,7 @@ jobs:
           check_platform() {
             local key="$1"
             local label="$2"
+            local expected_asset="$3"
 
             if ! jq -e --arg key "$key" '
               .platforms[$key] as $p
@@ -439,16 +440,27 @@ jobs:
               exit 1
             fi
 
-            if ! jq -e --argjson id "$asset_id" \
-                '.assets[] | select(.id == $id)' <<< "$RELEASE_JSON" >/dev/null; then
+            local asset_name
+            asset_name="$(
+              jq -r --argjson id "$asset_id" \
+                '.assets[] | select(.id == $id) | .name' <<< "$RELEASE_JSON"
+            )"
+
+            if [[ -z "$asset_name" ]]; then
               echo "latest.json $label url points to a missing release asset: $url"
+              exit 1
+            fi
+
+            # 清单必须指向该平台的更新包本体，而不是 .sig 或别家平台的产物。
+            if [[ "$asset_name" == *.sig || "$asset_name" != *"$expected_asset"* ]]; then
+              echo "latest.json $label points to unexpected asset: $asset_name"
               exit 1
             fi
           }
 
-          check_platform "windows-x86_64" "Windows x64"
-          check_platform "darwin-aarch64" "macOS Apple Silicon"
-          check_platform "linux-x86_64"   "Linux x64"
+          check_platform "windows-x86_64" "Windows x64"        "-setup.exe"
+          check_platform "darwin-aarch64" "macOS Apple Silicon" ".app.tar.gz"
+          check_platform "linux-x86_64"   "Linux x64"           ".AppImage"
 
           echo "latest.json is valid for all three platforms."
 
