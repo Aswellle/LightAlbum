@@ -23,7 +23,7 @@ import { usePhotoStore } from '@/stores/photoStore'
 import { ConfirmDialog, type ConfirmDialogOptions } from '@/components/common/ConfirmDialog'
 import { Icon } from '@/components/common/Icon'
 import { api } from '@/services/tauriIpc'
-import { toast } from '@/stores/uiStore'
+import { toast, useUiStore } from '@/stores/uiStore'
 import type { IconName } from '@/components/common/Icon'
 
 // ─────────────────────────────────────────────────────────
@@ -42,11 +42,13 @@ interface ToolbarBtnProps {
 const ToolbarBtn = memo(function ToolbarBtn({
   iconName, label, onClick, active, danger, shortcut,
 }: ToolbarBtnProps) {
+  // 工具栏位于深色预览玻璃上（两种主题一致）：默认「次要文字」≥12:1，
+  // hover 升到「主要文字」（只变强不变弱）；激活/危险态使用其语义文字色。
   const color = danger
-    ? 'var(--la-danger)'
+    ? 'var(--la-danger-text)'
     : active
-    ? 'var(--la-accent)'
-    : 'rgba(255,255,255,0.75)'
+    ? 'var(--la-accent-text)'
+    : 'var(--la-text-secondary)'
 
   return (
     <button
@@ -60,7 +62,10 @@ const ToolbarBtn = memo(function ToolbarBtn({
         alignItems:      'center',
         justifyContent:  'center',
         gap:             '3px',
-        width:           '44px',
+        // 单字标签仍为 44px（minWidth），多字标签（如「在资源管理器中显示」）按内容撑开不换行
+        width:           'auto',
+        minWidth:        '44px',
+        padding:         '0 8px',
         height:          '44px',
         borderRadius:    'var(--la-radius-md)',
         backgroundColor: 'transparent',
@@ -70,16 +75,30 @@ const ToolbarBtn = memo(function ToolbarBtn({
         transition:      'background-color 100ms ease, color 100ms ease',
       }}
       onMouseEnter={(e) => {
-        e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.1)'
-        if (!active && !danger) e.currentTarget.style.color = '#fff'
+        e.currentTarget.style.backgroundColor = 'var(--la-bg-hover)'
+        if (!active && !danger) e.currentTarget.style.color = 'var(--la-text-primary)'
       }}
       onMouseLeave={(e) => {
         e.currentTarget.style.backgroundColor = 'transparent'
         e.currentTarget.style.color = color
       }}
     >
-      <Icon name={iconName} size={18} color="currentColor" />
-      <span style={{ fontSize: '9px', letterSpacing: '0.02em', lineHeight: 1 }}>
+      <Icon
+        name={iconName}
+        size={18}
+        color="currentColor"
+        style={{ filter: 'drop-shadow(0 1px 2px rgba(0,0,0,0.5))' }}
+      />
+      <span style={{
+        fontSize:      'var(--la-text-xs)',
+        fontWeight:    'var(--la-weight-medium)' as unknown as number,
+        letterSpacing: '0.02em',
+        lineHeight:    'var(--la-leading-tight)',
+        whiteSpace:    'nowrap',
+        // 工具栏遮罩自上而下淡出：标签位于最透明处，叠加照片内容时需要
+        // 与 GridItem 一致的投影保证可读性（同仓库既有做法）。
+        textShadow:    '0 1px 3px rgba(0,0,0,0.85)',
+      }}>
         {label}
       </span>
     </button>
@@ -167,14 +186,17 @@ export const PreviewToolbar = memo(function PreviewToolbar({ photoId }: PreviewT
   // v2：本地 confirm，无需 ConfirmDialogProvider 上下文
   const { confirm, dialogNode } = useLocalConfirm()
 
-  const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const hideTimerRef = useRef<number | undefined>(undefined)
 
-  // ── 自动隐藏逻辑 ─────────────────────────────────────
+  // ── 自动隐藏逻辑（受「自动隐藏预览界面」开关控制）────
+  const autoHidePreviewUi = useUiStore((s) => s.autoHidePreviewUi)
+
   const resetHideTimer = useCallback(() => {
     setUiHidden(false)
-    if (hideTimerRef.current) clearTimeout(hideTimerRef.current)
+    clearTimeout(hideTimerRef.current)   // 传 null/undefined 本就是 no-op，无需守卫
+    if (!autoHidePreviewUi) return       // 关闭自动隐藏：界面常显
     hideTimerRef.current = setTimeout(() => setUiHidden(true), 2000)
-  }, [setUiHidden])
+  }, [setUiHidden, autoHidePreviewUi])
 
   useEffect(() => {
     resetHideTimer()
@@ -183,7 +205,7 @@ export const PreviewToolbar = memo(function PreviewToolbar({ photoId }: PreviewT
     return () => {
       window.removeEventListener('mousemove', resetHideTimer)
       window.removeEventListener('keydown',   resetHideTimer)
-      if (hideTimerRef.current) clearTimeout(hideTimerRef.current)
+      clearTimeout(hideTimerRef.current)
     }
   }, [resetHideTimer])
 
@@ -249,6 +271,15 @@ export const PreviewToolbar = memo(function PreviewToolbar({ photoId }: PreviewT
     }
   }, [photoId])
 
+  // ── 在资源管理器中显示（定位原始文件）─────────────
+  const handleReveal = useCallback(async () => {
+    try {
+      await api.photos.reveal(photoId)
+    } catch {
+      // 失败原因由 ipc 层按错误码弹出（如 PHOTO_NOT_FOUND），此处不重复提示
+    }
+  }, [photoId])
+
   return (
     <>
       <AnimatePresence>
@@ -288,22 +319,23 @@ export const PreviewToolbar = memo(function PreviewToolbar({ photoId }: PreviewT
                   width:           '36px',
                   height:          '36px',
                   borderRadius:    'var(--la-radius-md)',
-                  backgroundColor: 'rgba(255,255,255,0.1)',
+                  backgroundColor: 'var(--la-bg-hover)',
                   border:          'none',
-                  color:           'rgba(255,255,255,0.85)',
+                  color:           'var(--la-text-primary)',
                   cursor:          'default',
                   transition:      'background-color 100ms ease',
                 }}
-                onMouseEnter={(e) => { e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.2)' }}
-                onMouseLeave={(e) => { e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.1)' }}
+                onMouseEnter={(e) => { e.currentTarget.style.backgroundColor = 'var(--la-bg-active)' }}
+                onMouseLeave={(e) => { e.currentTarget.style.backgroundColor = 'var(--la-bg-hover)' }}
               >
-                <Icon name="x" size={16} strokeWidth={2} />
+                <Icon name="x" size={16} strokeWidth={2} style={{ filter: 'drop-shadow(0 1px 2px rgba(0,0,0,0.5))' }} />
               </button>
 
               {/* 计数 */}
               <span style={{
                 fontSize:   'var(--la-text-sm)',
-                color:      'rgba(255,255,255,0.55)',
+                color:      'var(--la-text-secondary)',
+                textShadow: '0 1px 3px rgba(0,0,0,0.85)',
                 fontVariantNumeric: 'tabular-nums',
               }}>
                 {currentIndex + 1} / {totalCount}
@@ -313,8 +345,9 @@ export const PreviewToolbar = memo(function PreviewToolbar({ photoId }: PreviewT
               {currentPhoto && (
                 <span style={{
                   fontSize:     'var(--la-text-sm)',
-                  color:        'rgba(255,255,255,0.75)',
-                  fontWeight:   'var(--la-weight-medium)' as unknown as number,
+                  color:        'var(--la-text-primary)',
+                  fontWeight:   'var(--la-weight-semibold)' as unknown as number,
+                  textShadow:   '0 1px 3px rgba(0,0,0,0.85)',
                   maxWidth:     '300px',
                   overflow:     'hidden',
                   whiteSpace:   'nowrap',
@@ -346,7 +379,12 @@ export const PreviewToolbar = memo(function PreviewToolbar({ photoId }: PreviewT
                 label="复制"
                 onClick={handleShare}
               />
-              <div style={{ width: '1px', height: '20px', backgroundColor: 'rgba(255,255,255,0.15)', margin: '0 4px' }} />
+              <ToolbarBtn
+                iconName="folder-open"
+                label="在资源管理器中显示"
+                onClick={handleReveal}
+              />
+              <div style={{ width: '1px', height: '20px', backgroundColor: 'var(--la-divider)', margin: '0 4px' }} />
               <ToolbarBtn
                 iconName="trash"
                 label="删除"
