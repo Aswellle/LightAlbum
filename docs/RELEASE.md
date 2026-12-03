@@ -141,7 +141,7 @@ Distributing outside the Mac App Store requires notarization:
    | Secret | 内容 |
    |---|---|
    | `TAURI_SIGNING_PRIVATE_KEY` | 私钥文件的**完整内容**（base64 文本；不要只填路径） |
-   | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 私钥密码；未加密时留空 |
+   | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 私钥密码；未加密时可不创建该 secret |
 
 3. Release workflow 会把两个 secret 注入 `tauri-action`；缺失时 preflight 直接失败。
 
