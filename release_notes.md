@@ -1,4 +1,4 @@
-# LightAlbum v0.6.0
+# LightAlbum v0.6.1
 
 > 现在可以直接在应用里检查、下载并安装新版本
 
@@ -31,7 +31,7 @@
 
 | 平台 | 文件 |
 |------|------|
-| Windows (x64) | `LightAlbum_0.6.0_x64-setup.exe`（推荐，支持应用内更新）或 `LightAlbum_0.6.0_x64_en-US.msi` |
-| macOS (Apple Silicon) | `LightAlbum_0.6.0_aarch64.dmg`（支持应用内更新） |
-| Linux (x64) | `LightAlbum_0.6.0_amd64.AppImage`（支持应用内更新）或 `LightAlbum_0.6.0_amd64.deb` |
-| Linux (Fedora/RHEL, x64) | `LightAlbum-0.6.0-1.x86_64.rpm` |
+| Windows (x64) | `LightAlbum_0.6.1_x64-setup.exe`（推荐，支持应用内更新）或 `LightAlbum_0.6.1_x64_en-US.msi` |
+| macOS (Apple Silicon) | `LightAlbum_0.6.1_aarch64.dmg`（支持应用内更新） |
+| Linux (x64) | `LightAlbum_0.6.1_amd64.AppImage`（支持应用内更新）或 `LightAlbum_0.6.1_amd64.deb` |
+| Linux (Fedora/RHEL, x64) | `LightAlbum-0.6.1-1.x86_64.rpm` |
