@@ -13,9 +13,12 @@
 ; upgrading/reinstalling rather than actually leaving.
 
 !macro NSIS_HOOK_POSTUNINSTALL
+  ; /SD IDNO：静默卸载（uninstall.exe /S）默认保留数据，不弹窗。
+  ; 应用内更新的 NSIS 安装流程（/P 或 /S）只覆盖程序文件，不执行卸载段，
+  ; 因此不会触发本钩子；这里的默认值只影响用户主动的静默卸载。
   MessageBox MB_YESNO|MB_ICONQUESTION "是否同时删除 LightAlbum 的照片库数据？$\r$\n$\r$\n\
 包括：相册分类、标签、收藏记录、缩略图缓存（不包括你的原始照片文件，原图从不会被删除）。$\r$\n$\r$\n\
-数据位置：$APPDATA\LightAlbum" \
+数据位置：$APPDATA\LightAlbum" /SD IDNO \
     IDYES la_delete_data IDNO la_keep_data
 
   la_delete_data:
