@@ -121,7 +121,7 @@ Distributing outside the Mac App Store requires notarization:
 
 应用内更新使用 `tauri-plugin-updater`：客户端从
 `https://github.com/Aswellle/LightAlbum/releases/latest/download/latest.json`
-读取清单，下载更新包，并在安装前用 **minisign 公钥**校验清单与安装包。
+读取清单，下载更新包，并在安装前用内置的 **minisign 公钥**校验更新包签名（签名值来自 `latest.json`）。
 已发布客户端只信任 `src-tauri/tauri.conf.json > plugins.updater.pubkey`，
 **公钥一旦随版本发布就不能随意更换**。
 
