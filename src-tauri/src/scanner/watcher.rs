@@ -14,7 +14,7 @@
 //   - 对 HEIC/RAW 等大文件，写入完成事件可能延迟，debounce 时间适当延长
 
 use crate::error::Result;
-use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{RecommendedWatcher, RecursiveMode};
 use notify_debouncer_full::{new_debouncer, DebounceEventResult, Debouncer, FileIdMap};
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -88,7 +88,6 @@ pub fn create_watcher(debounce_ms: u64) -> Result<(FsWatcher, mpsc::Receiver<Vec
 /// 开始监听一个文件夹（递归）
 pub fn watch_folder(watcher: &mut FsWatcher, path: &PathBuf) -> Result<()> {
     watcher
-        .watcher()
         .watch(path, RecursiveMode::Recursive)
         .map_err(|e| crate::error::AppError::Other(format!("Watch failed for {path:?}: {e}")))?;
     tracing::info!("Started watching: {:?}", path);
@@ -98,7 +97,6 @@ pub fn watch_folder(watcher: &mut FsWatcher, path: &PathBuf) -> Result<()> {
 /// 停止监听一个文件夹
 pub fn unwatch_folder(watcher: &mut FsWatcher, path: &PathBuf) -> Result<()> {
     watcher
-        .watcher()
         .unwatch(path)
         .map_err(|e| crate::error::AppError::Other(format!("Unwatch failed for {path:?}: {e}")))?;
     tracing::info!("Stopped watching: {:?}", path);
