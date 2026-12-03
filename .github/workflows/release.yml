@@ -34,7 +34,9 @@ jobs:
         uses: actions/setup-node@v7.0.0
         with:
           node-version: 20
-          cache: pnpm
+          # 预检不安装依赖，因此不启用 pnpm 缓存：
+          # 缓存未命中时 setup-node 的 post 步骤会因 pnpm store 不存在而失败，
+          # 把本应通过的预检标记为失败。
 
       - name: Validate tag
         id: meta
