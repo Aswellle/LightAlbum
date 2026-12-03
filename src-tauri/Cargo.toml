@@ -28,11 +28,11 @@ serde       = { version = "1", features = ["derive"] }
 serde_json  = "1"
 
 # 数据库
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 
 # 连接池（F-01: 替换单 Mutex<Connection> 解除 UI/扫描/缩略图互锁）
 r2d2                = "0.8"
-r2d2_sqlite         = "0.24"
+r2d2_sqlite         = "0.36"
 
 # LRU 缓存（F-12: 替换 O(N) VecDeque+retain 为 O(1) LruCache）
 lru                 = "0.16"
