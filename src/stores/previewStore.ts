@@ -19,7 +19,17 @@
 
 import { create } from 'zustand'
 import { subscribeWithSelector } from 'zustand/middleware'
-import type { SourceRect } from '@/types/layout'
+
+/**
+ * 网格格子的视口矩形 —— 飞入/飞出动画的起点（见 ADR-007）。
+ * 只保留数值快照，不持有 DOM 引用：虚拟化可能在飞行途中卸载源格子。
+ */
+export interface SourceRect {
+  x:      number
+  y:      number
+  width:  number
+  height: number
+}
 
 // ─────────────────────────────────────────────────────────
 //  Store 接口
@@ -47,10 +57,17 @@ interface PreviewStore {
   photoIds: string[]
 
   /**
-   * 飞入/飞出动画的起始/终止位置
-   * 即用户点击的 GridItem 的 getBoundingClientRect()
+   * 打开预览时点击的格子矩形（飞入动画起点，见 ADR-007）。
+   * 关闭时**不清空**：退出动画需要它；下一次 open() 会重置（未提供 rect 时置 null）。
    */
   sourceRect: SourceRect | null
+
+  /**
+   * 本次预览的打开时刻（performance.now()）。
+   * 用于忽略「刚打开就落在背板上的点击」：双击打开时第二下会落在遮罩上，
+   * 否则会立刻把预览关掉（闪一下）。
+   */
+  openedAt: number
 
   /**
    * 左右切换方向，用于 Framer Motion slide 动画
@@ -70,20 +87,17 @@ interface PreviewStore {
    */
   isUiHidden: boolean
 
-  /** 是否正在加载原图（大图异步加载过程中显示渐进占位） */
-  isLoadingOriginal: boolean
-
   // ── 写操作 ──
 
   /**
    * 打开预览
    * @param photoId   要预览的照片 ID
    * @param photoIds  当前视图所有照片 ID（用于左右切换）
-   * @param rect      GridItem 的 DOMRect（飞入动画起点）
+   * @param rect      点击的格子矩形（飞入起点）。胶片条等无格子的入口不传 → 不做飞入
    */
-  open: (photoId: string, photoIds: string[], rect: SourceRect) => void
+  open: (photoId: string, photoIds: string[], rect?: SourceRect) => void
 
-  /** 关闭预览（触发飞回动画） */
+  /** 关闭预览 */
   close: () => void
 
   /** 切换到下一张（direction = +1） */
@@ -101,17 +115,8 @@ interface PreviewStore {
   /** 切换 EXIF 面板（I 键 / 工具栏按钮） */
   toggleExif: () => void
 
-  /** 切换 Filmstrip */
-  toggleFilmstrip: () => void
-
   /** 设置 UI 隐藏状态（由 usePreviewGesture 中的 idle 计时器驱动） */
   setUiHidden: (hidden: boolean) => void
-
-  /** 设置原图加载状态 */
-  setLoadingOriginal: (loading: boolean) => void
-
-  /** 更新 sourceRect（用于飞回动画——关闭时需要最新的格子位置） */
-  updateSourceRect: (rect: SourceRect) => void
 }
 
 // ─────────────────────────────────────────────────────────
@@ -120,29 +125,29 @@ interface PreviewStore {
 
 export const usePreviewStore = create<PreviewStore>()(
   subscribeWithSelector((set, get) => ({
-    isOpen:              false,
-    currentPhotoId:      null,
-    currentIndex:        0,
-    photoIds:            [],
-    sourceRect:          null,
-    direction:           0,
-    isExifOpen:          false,
-    isFilmstripVisible:  true,
-    isUiHidden:          false,
-    isLoadingOriginal:   false,
+    isOpen:             false,
+    currentPhotoId:     null,
+    currentIndex:       0,
+    photoIds:           [],
+    sourceRect:         null,
+    openedAt:           0,
+    direction:          0,
+    isExifOpen:         false,
+    isFilmstripVisible: true,
+    isUiHidden:         false,
 
     // ── 打开 ──
     open: (photoId, photoIds, rect) => {
       const index = photoIds.indexOf(photoId)
       set({
-        isOpen:            true,
-        currentPhotoId:    photoId,
-        currentIndex:      index === -1 ? 0 : index,
+        isOpen:         true,
+        currentPhotoId: photoId,
+        currentIndex:   index === -1 ? 0 : index,
         photoIds,
-        sourceRect:        rect,
-        direction:         0,
-        isUiHidden:        false,
-        isLoadingOriginal: false,
+        sourceRect:     rect ?? null,
+        openedAt:       performance.now(),
+        direction:      0,
+        isUiHidden:     false,
       })
     },
 
@@ -150,8 +155,7 @@ export const usePreviewStore = create<PreviewStore>()(
     close: () =>
       set({
         isOpen:         false,
-        // 保留 currentPhotoId 和 sourceRect，供飞回动画使用
-        // AnimatePresence exit 动画结束后由组件 unmount 自然清理
+        // 保留 currentPhotoId：AnimatePresence exit 动画结束后由组件 unmount 自然清理
         isExifOpen:     false,
         isUiHidden:     false,
       }),
@@ -165,7 +169,6 @@ export const usePreviewStore = create<PreviewStore>()(
         currentIndex:      nextIndex,
         currentPhotoId:    photoIds[nextIndex],
         direction:         1,
-        isLoadingOriginal: false,
         isUiHidden:        false,
       })
     },
@@ -179,7 +182,6 @@ export const usePreviewStore = create<PreviewStore>()(
         currentIndex:      prevIndex,
         currentPhotoId:    photoIds[prevIndex],
         direction:         -1,
-        isLoadingOriginal: false,
         isUiHidden:        false,
       })
     },
@@ -193,7 +195,6 @@ export const usePreviewStore = create<PreviewStore>()(
         currentIndex:      index,
         currentPhotoId:    photoIds[index],
         direction,
-        isLoadingOriginal: false,
         isUiHidden:        false,
       })
     },
@@ -201,18 +202,8 @@ export const usePreviewStore = create<PreviewStore>()(
     // ── EXIF 面板 ──
     toggleExif: () => set((s) => ({ isExifOpen: !s.isExifOpen })),
 
-    // ── Filmstrip ──
-    toggleFilmstrip: () =>
-      set((s) => ({ isFilmstripVisible: !s.isFilmstripVisible })),
-
     // ── UI 隐藏 ──
     setUiHidden: (isUiHidden) => set({ isUiHidden }),
-
-    // ── 原图加载 ──
-    setLoadingOriginal: (isLoadingOriginal) => set({ isLoadingOriginal }),
-
-    // ── 更新 sourceRect ──
-    updateSourceRect: (sourceRect) => set({ sourceRect }),
   })),
 )
 
@@ -224,7 +215,6 @@ export const selectIsPreviewOpen    = (s: PreviewStore) => s.isOpen
 export const selectCurrentPhotoId  = (s: PreviewStore) => s.currentPhotoId
 export const selectCurrentIndex    = (s: PreviewStore) => s.currentIndex
 export const selectPhotoIds        = (s: PreviewStore) => s.photoIds
-export const selectSourceRect      = (s: PreviewStore) => s.sourceRect
 export const selectDirection       = (s: PreviewStore) => s.direction
 export const selectIsExifOpen      = (s: PreviewStore) => s.isExifOpen
 export const selectIsFilmstrip     = (s: PreviewStore) => s.isFilmstripVisible
