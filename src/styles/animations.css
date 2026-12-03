@@ -242,6 +242,12 @@
   transform: translateZ(0);   /* 强制提升为合成层 */
 }
 
+/* 不确定进度条（服务端未返回 Content-Length 时使用） */
+@keyframes la-progress-indeterminate {
+  from { transform: translateX(-100%); }
+  to   { transform: translateX(300%); }
+}
+
 /* ═══════════════════════════════════════════════════════════
    减弱动画（无障碍：prefers-reduced-motion）
    ═══════════════════════════════════════════════════════════ */
