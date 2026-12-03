@@ -66,6 +66,45 @@ export const zhCN = {
     import:      '导入',
   },
 
+  updater: {
+    check:          '检查更新',
+    checking:       '正在检查…',
+    checkHint:      '检查是否有新版本可用',
+    upToDate:       '✓ 当前已是最新版本',
+    availableHint:  (version: string) => `发现新版本 v${version}`,
+    availableTitle: (version: string) => `发现新版本 v${version}`,
+    versionCompare: (current: string, latest: string) =>
+      `当前版本：v${current}　最新版本：v${latest}`,
+    notesTitle:     '更新内容',
+    noNotes:        '该版本未提供更新说明。',
+    installNow:     '立即更新',
+    remindLater:    '稍后提醒',
+    downloadingTitle: '正在下载更新',
+    downloadingHint:  '正在下载更新…',
+    progressDetail: (downloaded: string, total: string | null) =>
+      total ? `已下载 ${downloaded} / ${total}` : `已下载 ${downloaded}`,
+    installingTitle: '正在安装更新',
+    installingHint:  '正在安装更新，请稍候…',
+    restartTitle:    '更新已准备完成',
+    restartHint:     '更新已准备完成，需要重新启动',
+    restartDesc:     '需要重新启动 LightAlbum 以完成版本更新。',
+    restartNow:      '立即重启',
+    errorTitle:      '更新失败',
+    retry:           '重试',
+    privacyNote:
+      'LightAlbum 的照片、相册与缩略图始终保存在本机，不会上传任何照片。' +
+      '仅当您主动检查或安装更新时，应用才会访问 GitHub Releases 获取版本清单与更新包。',
+    errors: {
+      network:   '网络连接失败，请检查网络后重试。',
+      source:    '无法访问更新源，请稍后重试。',
+      manifest:  '更新清单无效，请稍后重试。',
+      signature: '更新包签名验证失败，已拒绝安装。',
+      download:  '更新包下载中断，请重试。',
+      install:   '更新安装失败，当前版本不受影响。',
+      unknown:   '更新过程中发生未知错误，请重试。',
+    },
+  },
+
   grid: {
     empty:       '没有找到照片',
     loadMore:    '加载更多',
