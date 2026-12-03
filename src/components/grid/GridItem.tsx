@@ -92,8 +92,8 @@ function CheckboxOverlay({ isSelected }: { isSelected: boolean }) {
         top:             6, left: 6,
         width:           22, height: 22,
         borderRadius:    '50%',
-        backgroundColor: isSelected ? 'var(--la-accent)' : 'rgba(0,0,0,0.35)',
-        border:          `2px solid ${isSelected ? 'var(--la-accent)' : 'rgba(255,255,255,0.75)'}`,
+        backgroundColor: isSelected ? 'var(--la-accent-fill)' : 'rgba(0,0,0,0.45)',
+        border:          `2px solid ${isSelected ? 'var(--la-accent)' : 'rgba(255,255,255,0.85)'}`,
         display:         'flex', alignItems: 'center', justifyContent: 'center',
         boxShadow:       '0 1px 4px rgba(0,0,0,0.35)',
         transition:      'background-color 120ms ease, border-color 120ms ease',
@@ -101,7 +101,7 @@ function CheckboxOverlay({ isSelected }: { isSelected: boolean }) {
         pointerEvents:   'none',
       }}
     >
-      {isSelected && <Icon name="check" size={12} color="#fff" strokeWidth={3} />}
+      {isSelected && <Icon name="check" size={13} color="var(--la-text-on-accent)" strokeWidth={2.6} />}
     </motion.div>
   )
 }
@@ -138,8 +138,10 @@ export const GridItem = memo(function GridItem({ photo, size, allIds }: GridItem
   const dragSelectOver  = useSelectionStore((s) => s.dragSelectOver)      // v4 新增
   const endDragSelect   = useSelectionStore((s) => s.endDragSelect)       // v4 新增
 
-  const updatePhoto = usePhotoStore((s) => s.updatePhoto)  // Fix: for immediate UI update on favorite
+  // updatePhoto removed - handled via optimistic mutations in handleFavorite
+
   const openPreview = usePreviewStore((s) => s.open)
+  const openOnDoubleClick = useUiStore((s) => s.previewOnDoubleClick)
   const openCtxMenu = useUiStore((s) => s.openContextMenu)
   const photoIds    = usePhotoStore(selectPhotos).map((p) => p.id)
 
@@ -147,6 +149,11 @@ export const GridItem = memo(function GridItem({ photo, size, allIds }: GridItem
   const openTagEditor = useTagEditor()  // Phase-B M-12
 
   const { url: thumbUrl } = useThumbnail(photo.id, 's', 'normal')
+
+  // 挂载时缩略图缓存已命中 → 直接显示，不做淡入。
+  //       否则虚拟化回收 / 切换视图等重挂载场景下每张照片都会重新淡入一次，
+  //       视觉上就是内容区「闪一下」。（首次加载完成时的淡入保留）
+  const hasThumbAtMount = useRef(thumbUrl != null).current
 
   // Fix: 加载照片标签，用于网格角标展示（TDZ 修复：移除 enabled:!!thumbUrl 跨 hook 依赖）
   const { data: photoTags = [] } = useQuery<Tag[]>({
@@ -210,7 +217,8 @@ export const GridItem = memo(function GridItem({ photo, size, allIds }: GridItem
       dragEverStarted    = true
       beginDragSelect(photo.id)
     }
-  }, [isDragSelecting, photo.id, dragSelectOver])
+  }, [isDragSelecting, photo.id, dragSelectOver, beginDragSelect])
+
 
   // ── v4 Fix 1：Click — 选择模式下单击=选中，正常模式=预览 ──
   const handleClick = useCallback((e: React.MouseEvent) => {
@@ -245,9 +253,11 @@ export const GridItem = memo(function GridItem({ photo, size, allIds }: GridItem
     const isDoubleClick = now - clickTimeRef.current < 300
     clickTimeRef.current = now
 
+    // 「双击进入预览」开关（设置页此前是个死开关：无论开关，单击都会打开）
     if (isDoubleClick) {
-      const rect = divRef.current?.getBoundingClientRect()
-      if (rect) openPreview(photo.id, photoIds, rect)
+      if (openOnDoubleClick) {
+        openPreview(photo.id, photoIds, divRef.current?.getBoundingClientRect())
+      }
       return
     }
 
@@ -257,12 +267,13 @@ export const GridItem = memo(function GridItem({ photo, size, allIds }: GridItem
       toggle(photo.id)
     } else {
       select(photo.id)
-      const rect = divRef.current?.getBoundingClientRect()
-      if (rect) openPreview(photo.id, photoIds, rect)
+      if (!openOnDoubleClick) {
+        openPreview(photo.id, photoIds, divRef.current?.getBoundingClientRect())
+      }
     }
   }, [
     photo.id, photoIds, allIds, isSelectionMode,
-    select, toggle, rangeSelect, openPreview, cancelLongPress,
+    select, toggle, rangeSelect, openPreview, cancelLongPress, openOnDoubleClick,
   ])
 
   // ── 右键菜单（F-09 + v3 私密相册缓存修复）──
@@ -366,9 +377,14 @@ export const GridItem = memo(function GridItem({ photo, size, allIds }: GridItem
       : [
           {
             id: 'open', label: '在大图中查看', icon: 'eye' as const,
+            onClick: () => openPreview(photo.id, photoIds, divRef.current?.getBoundingClientRect()),
+          },
+          // 仅单张照片时提供：在系统文件管理器中定位原始文件
+          {
+            id: 'reveal', label: '在资源管理器中显示', icon: 'folder-open' as const,
             onClick: () => {
-              const rect = divRef.current?.getBoundingClientRect()
-              if (rect) openPreview(photo.id, photoIds, rect)
+              // ipc 层失败时已按错误码弹出提示（如 PHOTO_NOT_FOUND），此处仅吞掉 rejection
+              api.photos.reveal(photo.id).catch(() => { /* 错误提示由 ipc 层负责 */ })
             },
           },
           // 私密相册内禁止添加到其他相册
@@ -420,12 +436,13 @@ export const GridItem = memo(function GridItem({ photo, size, allIds }: GridItem
             ),
           },
         ]
-
     openCtxMenu(e.clientX, e.clientY, items, photo.id)
+
+
   }, [
-    photo.id, photo.isFavorite, photoIds, allIds, albumId, isPrivateAlbum,
+    photo.id, photo.isFavorite, photoIds, albumId, isPrivateAlbum,
     select, openPreview, openCtxMenu, removeFromAlbum, queryClient,
-    cancelLongPress, endDragSelect, openTagEditor, updatePhoto,
+    cancelLongPress, endDragSelect, openTagEditor,
   ])
 
   const borderRadius = size < 130 ? 0 : 4
@@ -467,7 +484,7 @@ export const GridItem = memo(function GridItem({ photo, size, allIds }: GridItem
         <motion.img
           src={thumbUrl}
           alt={photo.fileName}
-          initial={{ opacity: 0 }}
+          initial={hasThumbAtMount ? false : { opacity: 0 }}
           animate={{ opacity: 1 }}
           transition={{ duration: 0.15 }}
           className="la-thumb"
@@ -497,17 +514,17 @@ export const GridItem = memo(function GridItem({ photo, size, allIds }: GridItem
           transition={{ duration: 0.1, ease: [0.34, 1.56, 0.64, 1] }}
           style={{
             position: 'absolute', top: 6, left: 6,
-            width: 20, height: 20, borderRadius: '50%',
-            backgroundColor: 'var(--la-accent)',
+            width: 22, height: 22, borderRadius: '50%',
+            backgroundColor: 'var(--la-accent-fill)',
             display: 'flex', alignItems: 'center', justifyContent: 'center',
             boxShadow: '0 1px 4px rgba(0,0,0,0.4)',
           }}
         >
-          <Icon name="check" size={11} color="#fff" strokeWidth={2.5} />
+          <Icon name="check" size={13} color="var(--la-text-on-accent)" strokeWidth={2.6} />
         </motion.div>
       )}
 
-      {/* 收藏心形 — 白色半透明圆形底板（22×22px）+ #FF2D55 红心（13px）*/}
+      {/* 收藏心形 — 白色半透明圆形底板（22×22px）+ 品牌红心（14px）*/}
       {photo.isFavorite && (
         <div style={{
           position:        'absolute',
@@ -515,15 +532,15 @@ export const GridItem = memo(function GridItem({ photo, size, allIds }: GridItem
           width:           '22px',
           height:          '22px',
           borderRadius:    '50%',
-          backgroundColor: 'rgba(255,255,255,0.92)',
+          backgroundColor: 'rgba(255,255,255,0.94)',
           display:         'flex',
           alignItems:      'center',
           justifyContent:  'center',
           boxShadow:       '0 1px 3px rgba(0,0,0,0.25), 0 0 0 0.5px rgba(0,0,0,0.08)',
           flexShrink:      0,
         }}>
-          <span style={{ color: '#FF2D55', lineHeight: 0 }}>
-            <Icon name="heart-fill" size={13} color="currentColor" />
+          <span style={{ color: 'var(--la-favorite)', lineHeight: 0 }}>
+            <Icon name="heart-fill" size={14} color="currentColor" />
           </span>
         </div>
       )}
@@ -555,11 +572,11 @@ export const GridItem = memo(function GridItem({ photo, size, allIds }: GridItem
           ))}
           {photoTags.length > 3 && (
             <div style={{
-              fontSize:        '9px',
-              color:           'rgba(255,255,255,0.85)',
+              fontSize:        'var(--la-text-xs)',
+              color:           'var(--la-text-on-accent)',
               lineHeight:      1,
-              textShadow:      '0 1px 2px rgba(0,0,0,0.6)',
-              fontWeight:      600,
+              textShadow:      '0 1px 3px rgba(0,0,0,0.85)',
+              fontWeight:      'var(--la-weight-semibold)',
             }}>+{photoTags.length - 3}</div>
           )}
         </div>
