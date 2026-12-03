@@ -87,7 +87,7 @@ LightAlbum 把你已有的文件夹当作图库本体。它递归索引目录、
 #### 应用内更新
 
 - **检查与下载**：关于页调用 Tauri Updater，从 GitHub Releases 读取签名清单，实时显示下载进度；没有 Content-Length 时只显示已下载大小，不伪造百分比。
-- **签名验证**：更新清单与安装包都必须通过 minisign 公钥校验，失败即拒绝安装；HTTPS 是唯一允许的传输方式。
+- **签名验证**：更新包必须通过清单中的签名与内置 minisign 公钥校验，失败即拒绝安装；HTTPS 是唯一允许的传输方式。
 - **数据不受影响**：更新只替换程序文件，照片、数据库、缩略图与设置原样保留。
 - **平台边界**：Windows（NSIS 安装版）、macOS（Apple Silicon）与 Linux（AppImage）支持应用内更新；通过 `.msi` / `.deb` / `.rpm` 安装的用户请从 Releases 手动下载新版本。
 
@@ -307,7 +307,7 @@ It fills the gap between two unsatisfying options: a file manager that doesn't u
 #### In-app updates
 
 - **Check and download** — the About page uses Tauri Updater to read a signed manifest from GitHub Releases and shows real download progress; without a Content-Length it reports bytes downloaded instead of inventing a percentage.
-- **Signature verification** — both the manifest and the installer must pass minisign verification; a mismatch aborts the install. HTTPS is the only accepted transport.
+- **Signature verification** — the installer must match the signature published in the manifest, checked against the bundled minisign public key; a mismatch aborts the install. HTTPS is the only accepted transport.
 - **Your data stays put** — an update replaces application files only; photos, the database, thumbnails, and settings are untouched.
 - **Platform support** — in-app updates cover Windows (NSIS installer), macOS (Apple Silicon), and Linux (AppImage). If you installed via `.msi`, `.deb`, or `.rpm`, download the new version from Releases.
 

@@ -20,10 +20,11 @@ Please disclose vulnerabilities privately by emailing the maintainers. We will:
 ## Update Security
 
 In-app updates (Settings → About) read a static `latest.json` manifest from
-GitHub Releases over HTTPS and verify both the manifest and the downloaded
-installer with a Minisign public key embedded in the application
-(`src-tauri/tauri.conf.json` → `plugins.updater.pubkey`). The updater refuses
-to install when signature verification fails; there is no opt-out.
+GitHub Releases over HTTPS, then verify the downloaded installer against the
+signature published in that manifest using a Minisign public key embedded in
+the application (`src-tauri/tauri.conf.json` → `plugins.updater.pubkey`).
+The updater refuses to install when signature verification fails; there is no
+opt-out.
 
 - The signing private key is never stored in this repository or shipped with
   the application.
