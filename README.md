@@ -34,13 +34,13 @@
 
 ### 概述
 
-LightAlbum 把你已有的文件夹当作图库本体。它递归索引目录、提取 EXIF、生成缩略图，再以虚拟化网格或瀑布流呈现——原图不搬家，应用不联网，卸载它也不会带走任何一张照片。
+LightAlbum 把你已有的文件夹当作图库本体。它递归索引目录、提取 EXIF、生成缩略图，再以虚拟化网格或瀑布流呈现——原图不搬家，除了你主动发起的更新检查外不联网，卸载它也不会带走任何一张照片。
 
 它填的是两个都不太顺手的位置之间的空档：系统文件管理器不懂照片库，云相册又要求你先交出照片。LightAlbum 保留你的目录结构，同时补上照片库真正需要的东西——分组、相册、标签、收藏、私密空间与撤销。
 
 | 设计原则 | 落地方式 |
 |---|---|
-| **本地优先** | 无账号、无遥测、无网络请求；SQLite 与缩略图全部在应用数据目录 |
+| **本地优先** | 无账号、无遥测；只有你主动检查更新时才访问 GitHub Releases；SQLite 与缩略图全部在应用数据目录 |
 | **原图不动** | 数据库只记录路径；删除先是软删除，只有回收站到期清理或手动永久删除才触碰磁盘 |
 | **为规模设计** | 只渲染视口附近的行；keyset 游标分页；缩略图按优先级在后台补齐 |
 | **失败可恢复** | 30 天回收站、单步撤销、迁移前自动备份、令牌失效自动重锁 |
@@ -83,6 +83,13 @@ LightAlbum 把你已有的文件夹当作图库本体。它递归索引目录、
 - **回收站**：删除是软删除，30 天内可恢复；到期由后台任务清理数据库记录、原图与缩略图。
 - **撤销**：`Ctrl+Z` 覆盖删除、收藏、加入相册；批量操作只产生一条记录，一次还原。
 - **数据库迁移**：幂等迁移 v1→v5，升级前自动备份为 `library.db.bak.{version}`。
+
+#### 应用内更新
+
+- **检查与下载**：关于页调用 Tauri Updater，从 GitHub Releases 读取签名清单，实时显示下载进度；没有 Content-Length 时只显示已下载大小，不伪造百分比。
+- **签名验证**：更新清单与安装包都必须通过 minisign 公钥校验，失败即拒绝安装；HTTPS 是唯一允许的传输方式。
+- **数据不受影响**：更新只替换程序文件，照片、数据库、缩略图与设置原样保留。
+- **平台边界**：Windows（NSIS 安装版）、macOS（Apple Silicon）与 Linux（AppImage）支持应用内更新；通过 `.msi` / `.deb` / `.rpm` 安装的用户请从 Releases 手动下载新版本。
 
 ### 技术架构
 
@@ -168,6 +175,8 @@ docs/decisions/    架构决策记录
 | macOS (Apple Silicon) | `.dmg`（aarch64） |
 | Linux (x64) | `.AppImage` / `.deb` / `.rpm` |
 
+安装后可在「设置 → 关于」中检查更新。应用内更新覆盖 Windows（NSIS 安装版）、macOS（Apple Silicon）与 Linux（AppImage）；`.msi` / `.deb` / `.rpm` 用户请从 Releases 手动升级。
+
 > **macOS (Intel) 已停止发布** —— **0.5.1 是最后一个提供 Intel 版本（`.dmg`，x86_64）的版本**；此后只发布 Windows x64 / macOS Apple Silicon / Linux x64 三个平台。
 
 ### 快速开始
@@ -176,7 +185,7 @@ docs/decisions/    架构决策记录
 |---|---|
 | Node.js | 20+ |
 | pnpm | 10（已由 `packageManager` 锁定） |
-| Rust | 1.77+ |
+| Rust | 1.90+ |
 | Linux 额外依赖 | `libwebkit2gtk-4.1-dev` `libgtk-3-dev` `libappindicator3-dev` `librsvg2-dev` `patchelf` |
 
 ```bash
@@ -208,7 +217,7 @@ pnpm tauri dev
 |---|---|
 | `pnpm tauri dev` | 完整应用（Vite + Rust） |
 | `pnpm dev` | 仅前端，用于纯 UI 开发 |
-| `pnpm tauri build` | 生产构建（需先构建 sidecar） |
+| `pnpm tauri build` | 生产构建（需先构建 sidecar；更新包签名还需 `TAURI_SIGNING_PRIVATE_KEY`） |
 | `pnpm lint` / `pnpm typecheck` | ESLint / TypeScript 检查 |
 | `pnpm test` | Vitest 单元测试 |
 | `pnpm test:e2e` | Playwright 端到端测试（自动拉起 Vite） |
@@ -245,13 +254,13 @@ cd src-tauri && cargo fmt --check && cargo clippy -- -D warnings && cargo test
 
 ### Overview
 
-LightAlbum treats the folders you already have as the library. It indexes them recursively, extracts EXIF, builds thumbnails, and renders them in a virtualized grid or waterfall. Originals stay where they are, the app never talks to a network, and uninstalling it doesn't take a single photo with it.
+LightAlbum treats the folders you already have as the library. It indexes them recursively, extracts EXIF, builds thumbnails, and renders them in a virtualized grid or waterfall. Originals stay where they are, the app never talks to a network except when you explicitly check for updates, and uninstalling it doesn't take a single photo with it.
 
 It fills the gap between two unsatisfying options: a file manager that doesn't understand photo libraries, and a cloud album that asks you to hand your photos over first. LightAlbum keeps your folder structure intact while adding what a photo library actually needs — grouping, albums, tags, favorites, a private space, and undo.
 
 | Principle | How it shows up |
 |---|---|
-| **Local-first** | No account, no telemetry, no network calls; SQLite and thumbnails live in the app data directory |
+| **Local-first** | No account, no telemetry; GitHub Releases is contacted only for user-initiated update checks; SQLite and thumbnails live in the app data directory |
 | **Originals untouched** | The database stores paths only; deletes are soft, and only trash expiry or an explicit permanent delete touches disk |
 | **Built for scale** | Only rows near the viewport are mounted; keyset pagination; thumbnails backfill by priority |
 | **Recoverable by default** | 30-day trash, single-step undo, pre-migration backup, automatic re-lock on token expiry |
@@ -294,6 +303,13 @@ It fills the gap between two unsatisfying options: a file manager that doesn't u
 - **Trash** — deletes are soft and restorable for 30 days; a background job then removes the row, the original file, and its thumbnails.
 - **Undo** — `Ctrl+Z` covers delete, favorite, and add-to-album; a batch produces one log entry and reverts in a single step.
 - **Migrations** — idempotent v1→v5 migrations, with an automatic `library.db.bak.{version}` backup before upgrading.
+
+#### In-app updates
+
+- **Check and download** — the About page uses Tauri Updater to read a signed manifest from GitHub Releases and shows real download progress; without a Content-Length it reports bytes downloaded instead of inventing a percentage.
+- **Signature verification** — both the manifest and the installer must pass minisign verification; a mismatch aborts the install. HTTPS is the only accepted transport.
+- **Your data stays put** — an update replaces application files only; photos, the database, thumbnails, and settings are untouched.
+- **Platform support** — in-app updates cover Windows (NSIS installer), macOS (Apple Silicon), and Linux (AppImage). If you installed via `.msi`, `.deb`, or `.rpm`, download the new version from Releases.
 
 ### Architecture
 
@@ -379,6 +395,8 @@ Grab the installer for your platform from [Releases](https://github.com/Aswellle
 | macOS (Apple Silicon) | `.dmg` (aarch64) |
 | Linux (x64) | `.AppImage` / `.deb` / `.rpm` |
 
+After installing, check for updates under Settings → About. In-app updates cover Windows (NSIS installer), macOS (Apple Silicon), and Linux (AppImage); if you installed via `.msi`, `.deb`, or `.rpm`, update manually from Releases.
+
 > **macOS (Intel) is no longer published** — **0.5.1 is the last release with an Intel build** (`.dmg`, x86_64); from then on only Windows x64, macOS Apple Silicon, and Linux x64 are shipped.
 
 ### Quick start
@@ -387,7 +405,7 @@ Grab the installer for your platform from [Releases](https://github.com/Aswellle
 |---|---|
 | Node.js | 20+ |
 | pnpm | 10 (pinned via `packageManager`) |
-| Rust | 1.77+ |
+| Rust | 1.90+ |
 | Linux extras | `libwebkit2gtk-4.1-dev` `libgtk-3-dev` `libappindicator3-dev` `librsvg2-dev` `patchelf` |
 
 ```bash
@@ -419,7 +437,7 @@ Data directory:
 |---|---|
 | `pnpm tauri dev` | Full app (Vite + Rust) |
 | `pnpm dev` | Frontend only, for pure UI work |
-| `pnpm tauri build` | Production bundle (build the sidecar first) |
+| `pnpm tauri build` | Production bundle (build the sidecar first; update artifacts also need `TAURI_SIGNING_PRIVATE_KEY`) |
 | `pnpm lint` / `pnpm typecheck` | ESLint / TypeScript checks |
 | `pnpm test` | Vitest unit tests |
 | `pnpm test:e2e` | Playwright end-to-end tests (starts Vite automatically) |

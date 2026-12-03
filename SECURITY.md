@@ -15,6 +15,25 @@ Please disclose vulnerabilities privately by emailing the maintainers. We will:
 - Path traversal in file scanner
 - Arbitrary code execution via sidecar process
 - Private album password bypass
+- Update signature verification bypass or manifest spoofing
+
+## Update Security
+
+In-app updates (Settings → About) read a static `latest.json` manifest from
+GitHub Releases over HTTPS and verify both the manifest and the downloaded
+installer with a Minisign public key embedded in the application
+(`src-tauri/tauri.conf.json` → `plugins.updater.pubkey`). The updater refuses
+to install when signature verification fails; there is no opt-out.
+
+- The signing private key is never stored in this repository or shipped with
+  the application.
+- Only HTTPS update sources are allowed; there is no HTTP fallback.
+- The public key is intentionally public. Rotating it requires shipping a new
+  version that embeds the new key; clients that have not been updated cannot
+  trust the new key, so manually downloading from Releases must remain
+  available.
+- Update checks and downloads are user-initiated; photos and library data are
+  never sent anywhere.
 
 ## Out of Scope
 

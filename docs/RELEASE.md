@@ -55,7 +55,7 @@ pnpm release:tag v0.4.1         # 创建**附注** tag 并推送 → 触发 Rele
 ```
 Preflight → Full CI (workflow_call) → Create Draft Release (release_id)
   → Build Windows x64 / macOS Apple Silicon / Linux x64（同一 release_id）
-  → Verify Assets（三个平台各自的产物都在 · 仍为 Draft）
+  → Verify Assets（三个平台产物 · 更新包与 .sig · latest.json 版本与 URL · 仍为 Draft）
   → release Environment（人工批准）
   → Publish → 不可变
 ```
@@ -117,17 +117,77 @@ Distributing outside the Mac App Store requires notarization:
 3. Add secrets: `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_PASSWORD`.
 4. Configure the `tauri-action` in `release.yml` with the signing environment variables.
 
+## Updater signing（应用内更新）
+
+应用内更新使用 `tauri-plugin-updater`：客户端从
+`https://github.com/Aswellle/LightAlbum/releases/latest/download/latest.json`
+读取清单，下载更新包，并在安装前用 **minisign 公钥**校验清单与安装包。
+已发布客户端只信任 `src-tauri/tauri.conf.json > plugins.updater.pubkey`，
+**公钥一旦随版本发布就不能随意更换**。
+
+### 一次性配置
+
+1. 在可信机器上生成密钥对（私钥绝不提交到仓库）：
+
+   ```bash
+   pnpm tauri signer generate -w ~/.tauri/lightalbum.key
+   ```
+
+   - `lightalbum.key`：私钥，只用于发行环境；必须离线备份。建议设置密码保护（CI 中通过 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 提供；未加密则留空）。
+   - `lightalbum.key.pub`：公钥，写入 `plugins.updater.pubkey`，随应用发布。
+
+2. 在 GitHub 仓库添加 Actions Secrets：
+
+   | Secret | 内容 |
+   |---|---|
+   | `TAURI_SIGNING_PRIVATE_KEY` | 私钥文件的**完整内容**（base64 文本；不要只填路径） |
+   | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 私钥密码；未加密时留空 |
+
+3. Release workflow 会把两个 secret 注入 `tauri-action`；缺失时 preflight 直接失败。
+
+### 更新资产与清单
+
+`bundle.createUpdaterArtifacts = true`（Tauri v2 格式）会生成：
+
+| 平台 | 更新包 | 签名 |
+|---|---|---|
+| Windows | `LightAlbum_x.y.z_x64-setup.exe`（NSIS 安装包本身） | `.exe.sig` |
+| macOS | `LightAlbum_x.y.z_aarch64.app.tar.gz` | `.app.tar.gz.sig` |
+| Linux | `LightAlbum_x.y.z_amd64.AppImage`（AppImage 本身） | `.AppImage.sig` |
+
+`tauri-action` 会上传这些资产并维护 Draft 中的 `latest.json`，其中：
+
+- `version` 必须与 tag 去掉 `v` 后完全一致；
+- `platforms` 至少包含 `windows-x86_64`、`darwin-aarch64`、`linux-x86_64`；
+- 每个平台的 `url` 必须指向本次 Release 中真实存在的资产，`signature` 必须是 `.sig` 文件的完整文本（不是 URL）。
+
+`verify` 作业会下载 `latest.json` 并逐项校验上述条件；任一平台缺少更新包、签名或
+清单条目都会阻止发布。Windows 使用 `installMode: passive`，并设置
+`updaterJsonPreferNsis: true`，确保清单选中 NSIS 而不是 MSI。
+
+### 密钥丢失 / 轮换
+
+- **丢失私钥**：现有客户端无法验证新版本。只能发布一个内置新公钥的新版本，让用户手动安装一次；不要删除旧 Release。
+- **轮换密钥**：旧版本客户端仍会拒绝新签名，因此必须始终保留"从 Releases 手动下载"的升级路径。
+- **不要为了排障关闭签名校验**：网络问题通过重试解决，签名失败只能重新构建。
+
+### 平台边界
+
+- Windows：NSIS 安装版支持应用内更新；MSI 安装用户需手动升级。
+- macOS：Apple Silicon 的 `.app.tar.gz` 支持应用内更新；未签名 / 未公证的构建不能视为可靠的自动升级。
+- Linux：仅 AppImage 支持应用内更新；DEB / RPM 用户需手动升级。
+
 ## Build artifacts
 
 `bundle.targets = "all"`，产物按 Tauri 默认命名（`{productName}_{version}_{arch}[_{locale}]`，Linux 使用小写包名）：
 
 | 平台 | 产物 |
 |------|----------|
-| Windows | `LightAlbum_x.y.z_x64-setup.exe`（NSIS）、`LightAlbum_x.y.z_x64_en-US.msi` |
-| macOS | `LightAlbum_x.y.z_aarch64.dmg`（Apple Silicon；另附 `.app.tar.gz` 更新包）—— 不再提供 Intel 版本 |
-| Linux | `LightAlbum_x.y.z_amd64.AppImage`、`LightAlbum_x.y.z_amd64.deb`、`LightAlbum-x.y.z-1.x86_64.rpm` |
+| Windows | `LightAlbum_x.y.z_x64-setup.exe`（NSIS）、`LightAlbum_x.y.z_x64_en-US.msi`，另附 `-setup.exe.sig` |
+| macOS | `LightAlbum_x.y.z_aarch64.dmg`（Apple Silicon；另附 `.app.tar.gz` 与 `.app.tar.gz.sig`）—— 不再提供 Intel 版本 |
+| Linux | `LightAlbum_x.y.z_amd64.AppImage`、`LightAlbum_x.y.z_amd64.deb`、`LightAlbum-x.y.z-1.x86_64.rpm`，另附 `AppImage.sig` |
 
-产物名以 `gh release view <tag> --json assets` 的实际列表为准；`v0.4.0` 的实际资产为 9 个（上表 7 个 + 两个 `.app.tar.gz` 更新包）。
+产物名与资产数量以 `gh release view <tag> --json assets` 的实际列表为准。引入更新签名后，每个平台会额外出现 `.sig` 文件，Release 中还会有 `latest.json`。
 
 ## Hotfix releases
 

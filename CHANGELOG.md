@@ -5,6 +5,20 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### 应用内更新
+
+#### Added
+
+- **真实的检查 / 下载 / 安装 / 重启流程** —— 关于页不再用 `setTimeout` 模拟；调用 `tauri-plugin-updater` 读取 GitHub Releases 的签名清单，下载进度来自真实事件（无 Content-Length 时只显示已下载字节数），安装完成后由用户确认重启。`src/services/updater.ts`、`src/hooks/useUpdater.ts`、`src/components/settings/sections/AboutSection.tsx`、`src/locales/zh-CN.ts`
+- **签名与发布资产** —— 启用 `bundle.createUpdaterArtifacts`，客户端内置 minisign 公钥；Release 注入签名密钥，`updaterJsonPreferNsis: true` 保证 Windows 走 NSIS；verify 作业校验三平台更新包、`.sig` 与 `latest.json` 的版本 / URL / 签名。`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/src/lib.rs`、`src-tauri/capabilities/default.json`、`.github/workflows/release.yml`
+- **测试** —— 更新服务状态流 / 进度 / 错误归类 / 并发保护，以及关于页的检查、新版本、空说明、进度、重启、错误恢复。`src/__tests__/services/updater.test.ts`、`src/__tests__/components/AboutSection.test.tsx`
+
+#### Changed
+
+- **Rust 最低版本提升到 1.90** —— `tauri-plugin-updater 2.14` 与 `tauri-plugin-process 2.4` 的最低 Rust 版本为 1.90。`src-tauri/Cargo.toml`、`README.md`
+- **README 的离线表述** —— 除用户主动发起的更新检查外仍不联网；补充三平台更新边界（MSI / DEB / RPM 手动升级）。`README.md`
+- **文档** —— 签名密钥生成、GitHub Secrets、更新资产与清单校验、密钥丢失 / 轮换。`docs/RELEASE.md`、`SECURITY.md`
+
 ### 发行矩阵移除 macOS Intel
 
 #### Changed
