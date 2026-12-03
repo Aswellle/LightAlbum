@@ -30,7 +30,7 @@ pub mod state;
 pub mod thumbnail;
 
 use state::AppState;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -63,6 +63,7 @@ pub fn run() {
             commands::photo::photos_restore,
             commands::photo::photos_purge,
             commands::photo::photos_purge_data, // v2 新增：仅从程序清除，不删磁盘文件
+            commands::export::photos_export,    // 导出为 JPEG/PNG（HEIC/RAW 转码）
             // ── 搜索 ──────────────────────────────────────
             commands::photo::search_photos,
             commands::photo::search_suggestions,
@@ -98,6 +99,8 @@ pub fn run() {
             commands::settings::storage_get_info,
             commands::settings::storage_clear_thumbnails,
             commands::settings::storage_open_data_dir,
+            // ── 在资源管理器中显示 ────────────────────────
+            commands::reveal::photos_reveal,
             // ── 撤销 ──────────────────────────────────────
             commands::undo::undo_last,
         ])
@@ -130,6 +133,32 @@ pub fn run() {
                     if let Some(ref p) = pipeline {
                         thumbnail::pipeline::enqueue_pending_all(p, &db);
                     }
+                });
+            }
+
+            // BUGFIX: purge_old_trash existed in the DB layer but no caller ever invoked
+            // it, so the advertised "30-day trash auto-purge" never actually ran — expired
+            // photos (and their original + thumbnail files) accumulated on disk forever.
+            // Run once shortly after startup, then every 24h for the life of the process.
+            {
+                let app_handle = app.handle().clone();
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                    let removed = app_handle.state::<AppState>().run_trash_purge();
+                    // BUGFIX: purge mutates the library (rows + files), so the frontend
+                    // must be told or TanStack Query (staleTime Infinity) + photoStore
+                    // keep ghost entries for photos that no longer exist.
+                    if !removed.is_empty() {
+                        let _ = app_handle.emit(
+                            "library:changed",
+                            serde_json::json!({
+                                "added": [],
+                                "modified": [],
+                                "removed": removed,
+                            }),
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(24 * 60 * 60));
                 });
             }
 
