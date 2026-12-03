@@ -23,6 +23,15 @@ import { subscribeWithSelector } from 'zustand/middleware'
 import type { ViewState } from '@/types/layout'
 import type { ScanProgress } from '@/types/photo'
 import type { AppTheme } from '@/types/ipc'
+import { readPersistedTheme } from '@/services/themePreference'
+
+/**
+ * 启动过渡：使用上次实际生效的主题作为初始值。
+ * index.html 已在首帧前按同一来源设置 html class；若这里再退回默认值
+ * （system），挂载瞬间会与已绘制的画面不一致，随后设置加载完成又切回来 —— 闪屏。
+ * 设置加载完成后仍以 AppSettings 为准。
+ */
+const initialTheme: AppTheme = readPersistedTheme() ?? 'system'
 
 // ─────────────────────────────────────────────────────────
 //  Toast 类型
@@ -116,7 +125,15 @@ interface UiStore {
   // ── 搜索框 ──
 
   /** 搜索框是否处于展开/聚焦状态 */
+  /** 搜索框是否展开 */
   isSearchOpen: boolean
+
+  /**
+   * 预览行为偏好（来自 AppSettings，默认值与 Rust 侧一致）。
+   * 这两项此前只存在于设置页 UI，网格/预览从未读取 —— 开关是"死"的。
+   */
+  previewOnDoubleClick: boolean
+  autoHidePreviewUi:    boolean
 
   /** 当前搜索关键词（实时输入值） */
   searchQuery: string
@@ -168,6 +185,11 @@ interface UiStore {
   setTheme: (theme: AppTheme) => void
   setResolvedTheme: (theme: 'light' | 'dark') => void
 
+  // ── 写操作：预览行为偏好 ──
+
+  setPreviewOnDoubleClick: (v: boolean) => void
+  setAutoHidePreviewUi:    (v: boolean) => void
+
   // ── 写操作：搜索 ──
 
   setSearchOpen: (v: boolean) => void
@@ -218,11 +240,15 @@ export const useUiStore = create<UiStore>()(
       photoId: null,
     },
 
-    theme:         'system',
-    resolvedTheme: 'dark',
+    theme:         initialTheme,
+    resolvedTheme: initialTheme === 'system' ? 'dark' : initialTheme,
 
     isSearchOpen: false,
     searchQuery:  '',
+
+    // 默认值与 Rust 侧 AppSettings 一致（auto_hide=true / double_click=false）
+    previewOnDoubleClick: false,
+    autoHidePreviewUi:    true,
 
     // ── 侧边栏 ──
     setSidebarWidth: (width) => {
@@ -299,6 +325,9 @@ export const useUiStore = create<UiStore>()(
     // ── 搜索 ──
     setSearchOpen: (isSearchOpen) => set({ isSearchOpen }),
     setSearchQuery: (searchQuery) => set({ searchQuery }),
+
+    setPreviewOnDoubleClick: (previewOnDoubleClick) => set({ previewOnDoubleClick }),
+    setAutoHidePreviewUi:    (autoHidePreviewUi)    => set({ autoHidePreviewUi }),
   })),
 )
 
@@ -319,6 +348,8 @@ export const selectTheme            = (s: UiStore) => s.theme
 export const selectResolvedTheme    = (s: UiStore) => s.resolvedTheme
 export const selectIsSearchOpen     = (s: UiStore) => s.isSearchOpen
 export const selectSearchQuery      = (s: UiStore) => s.searchQuery
+export const selectPreviewOnDoubleClick = (s: UiStore) => s.previewOnDoubleClick
+export const selectAutoHidePreviewUi    = (s: UiStore) => s.autoHidePreviewUi
 
 // ─────────────────────────────────────────────────────────
 //  便捷 Toast 工厂（供业务代码直接调用）
