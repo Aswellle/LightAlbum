@@ -33,7 +33,7 @@ import {
   useMemo,
   memo,
 } from 'react'
-import { motion, AnimatePresence } from 'framer-motion'
+import { motion, AnimatePresence, type Variants } from 'framer-motion'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { convertFileSrc } from '@tauri-apps/api/core'
 import { useThumbnail, useThumbnailWithFallback, usePreloadThumbnails } from '@/hooks/useThumbnail'
@@ -54,7 +54,7 @@ import { Icon } from '@/components/common/Icon'
 //  左右切换动画变体
 // ─────────────────────────────────────────────────────────
 
-const slideVariants = {
+const slideVariants: Variants = {
   enter: (dir: number) => ({
     // 位移从 25% 收到 15% —— 相邻两张照片半透明对穿时位移过大显得凌乱
     x:       dir > 0 ? '15%' : '-15%',

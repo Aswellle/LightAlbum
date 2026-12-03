@@ -28,14 +28,14 @@
  */
 
 import { useEffect } from 'react'
-import { motion } from 'framer-motion'
+import { motion, type Variants } from 'framer-motion'
 import { usePreviewStore } from '@/stores/previewStore'
 import { PreviewImage } from './PreviewImage'
 import { PreviewToolbar } from './PreviewToolbar'
 import { Filmstrip } from './Filmstrip'
 import { ExifPanel } from './ExifPanel'
 
-const backdropVariants = {
+const backdropVariants: Variants = {
   hidden:  { opacity: 0 },
   visible: { opacity: 1, transition: { duration: 0.2, ease: 'easeOut' } },
   exit:    { opacity: 0, transition: { duration: 0.22, ease: 'easeIn'  } },
