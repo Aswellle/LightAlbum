@@ -35,7 +35,7 @@ r2d2                = "0.8"
 r2d2_sqlite         = "0.36"
 
 # LRU 缓存（F-12: 替换 O(N) VecDeque+retain 为 O(1) LruCache）
-lru                 = "0.16"
+lru                 = "0.18.2"
 
 # 图片处理
 image = "0.25"
