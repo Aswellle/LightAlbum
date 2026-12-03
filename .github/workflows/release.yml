@@ -345,12 +345,20 @@ jobs:
 
           RELEASE_JSON="$(
             gh release view "$TAG" \
-              --json isDraft,isImmutable,assets
+              --json isDraft,isImmutable,databaseId
           )"
 
           IS_DRAFT="$(jq -r '.isDraft' <<< "$RELEASE_JSON")"
           IS_IMMUTABLE="$(jq -r '.isImmutable' <<< "$RELEASE_JSON")"
-          ASSET_COUNT="$(jq '.assets | length' <<< "$RELEASE_JSON")"
+          RELEASE_ID="$(jq -r '.databaseId' <<< "$RELEASE_JSON")"
+
+          # gh release view 的 assets 来自 GraphQL，id 是 RA_* 节点 ID；
+          # latest.json 的 URL 使用的是 REST 数字 ID，这里必须走 REST 才能对上。
+          ASSETS_JSON="$(
+            gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" \
+              --jq '.assets'
+          )"
+          ASSET_COUNT="$(jq 'length' <<< "$ASSETS_JSON")"
 
           echo "Draft:      $IS_DRAFT"
           echo "Immutable:  $IS_IMMUTABLE"
@@ -366,7 +374,7 @@ jobs:
             exit 1
           fi
 
-          ASSET_NAMES="$(jq -r '.assets[].name' <<< "$RELEASE_JSON")"
+          ASSET_NAMES="$(jq -r '.[].name' <<< "$ASSETS_JSON")"
 
           echo
           echo "Assets:"
@@ -445,7 +453,7 @@ jobs:
             local asset_name
             asset_name="$(
               jq -r --argjson id "$asset_id" \
-                '.assets[] | select(.id == $id) | .name' <<< "$RELEASE_JSON"
+                '.[] | select(.id == $id) | .name' <<< "$ASSETS_JSON"
             )"
 
             if [[ -z "$asset_name" ]]; then
