@@ -7,11 +7,11 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Aswellle/LightAlbum/actions/workflows/ci.yml"><img src="https://github.com/Aswellle/LightAlbum/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
-  <a href="https://github.com/Aswellle/LightAlbum/releases/latest"><img src="https://img.shields.io/github/v/release/Aswellle/LightAlbum?style=flat&label=release&color=blue" alt="Release" /></a>
-  <a href="https://github.com/Aswellle/LightAlbum/releases"><img src="https://img.shields.io/github/downloads/Aswellle/LightAlbum/total?style=flat&label=downloads&color=4b5563" alt="Downloads" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
-  <a href="https://github.com/Aswellle/LightAlbum/releases/latest"><img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4b5563" alt="Platforms" /></a>
+  <a href="https://github.com/Aswellle/LightAlbum/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Aswellle/LightAlbum/ci.yml?branch=main&style=flat-square&label=CI&labelColor=1f2328" alt="CI" /></a>
+  <a href="https://github.com/Aswellle/LightAlbum/releases/latest"><img src="https://img.shields.io/github/v/release/Aswellle/LightAlbum?style=flat-square&label=release&color=blue&labelColor=1f2328" alt="Release" /></a>
+  <a href="https://github.com/Aswellle/LightAlbum/releases"><img src="https://img.shields.io/github/downloads/Aswellle/LightAlbum/total?style=flat-square&label=downloads&color=2ea44f&labelColor=1f2328" alt="Downloads" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square&labelColor=1f2328" alt="License: MIT" /></a>
+  <a href="https://github.com/Aswellle/LightAlbum/releases/latest"><img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4b5563?style=flat-square&labelColor=1f2328" alt="Platforms" /></a>
 </p>
 
 <p align="center">
