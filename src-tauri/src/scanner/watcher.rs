@@ -15,13 +15,13 @@
 
 use crate::error::Result;
 use notify::{RecommendedWatcher, RecursiveMode};
-use notify_debouncer_full::{new_debouncer, DebounceEventResult, Debouncer, FileIdMap};
+use notify_debouncer_full::{new_debouncer, DebounceEventResult, Debouncer, RecommendedCache};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 
 /// Debounced 文件系统监听器类型
-pub type FsWatcher = Debouncer<RecommendedWatcher, FileIdMap>;
+pub type FsWatcher = Debouncer<RecommendedWatcher, RecommendedCache>;
 
 /// 文件变化事件（已 debounce）
 #[derive(Debug, Clone)]
