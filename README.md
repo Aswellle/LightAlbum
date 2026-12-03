@@ -10,7 +10,9 @@
   <a href="https://github.com/Aswellle/LightAlbum/actions"><img src="https://github.com/Aswellle/LightAlbum/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/Aswellle/LightAlbum/releases"><img src="https://img.shields.io/github/downloads/Aswellle/LightAlbum/total" alt="下载量" /></a>
   <a href="https://github.com/Aswellle/LightAlbum/releases/latest"><img src="https://img.shields.io/github/v/release/Aswellle/LightAlbum" alt="Release" /></a>
-  <a href="https://github.com/Aswellle/LightAlbum/releases/latest"><img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-4b5563" alt="Platform" /></a>
+  <img src="https://img.shields.io/badge/Windows-0078D4?logo=windows&amp;logoColor=white" alt="Windows" />
+  <img src="https://img.shields.io/badge/macOS-000000?logo=apple&amp;logoColor=white" alt="macOS" />
+  <img src="https://img.shields.io/badge/Linux-FCC624?logo=linux&amp;logoColor=black" alt="Linux" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green" alt="License: MIT" /></a>
 </p>
 
