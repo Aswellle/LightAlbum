@@ -31,7 +31,10 @@ pub trait PhotoRepository: Send + Sync {
     ) -> Result<()>;
     fn set_favorite(&self, id: &str, value: bool) -> Result<()>;
     fn set_favorite_batch(&self, ids: &[String], value: bool) -> Result<()>;
-    fn get_batch_favorites(&self, ids: &[String]) -> Result<std::collections::HashMap<String, bool>>;
+    fn get_batch_favorites(
+        &self,
+        ids: &[String],
+    ) -> Result<std::collections::HashMap<String, bool>>;
     fn set_rating(&self, id: &str, rating: i32) -> Result<()>;
     fn soft_delete(&self, ids: &[String]) -> Result<()>;
     fn restore(&self, ids: &[String]) -> Result<()>;
@@ -42,7 +45,7 @@ pub trait PhotoRepository: Send + Sync {
     fn get_by_path(&self, path: &str) -> Result<Option<Photo>>;
     fn mark_missing(&self, file_path: &str) -> Result<()>;
     fn list_folder_index(&self, folder_path: &str) -> Result<Vec<(String, String, i64)>>;
-    fn purge_old_trash(&self) -> Result<usize>;
+    fn purge_old_trash(&self) -> Result<Vec<(String, String, String)>>;
     fn search(&self, query: &SearchQuery) -> Result<PhotoPage>;
     fn search_suggestions(&self, q: &str, limit: u32) -> Result<SearchSuggestions>;
     fn search_stats(&self) -> Result<LibraryStats>;
@@ -105,10 +108,8 @@ impl PhotoRepository for SqlitePhotoRepository {
              FROM photos WHERE id IN ({})",
             placeholders
         );
-        let params: Vec<&dyn rusqlite::ToSql> = ids
-            .iter()
-            .map(|id| id as &dyn rusqlite::ToSql)
-            .collect();
+        let params: Vec<&dyn rusqlite::ToSql> =
+            ids.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
         let mut stmt = conn.prepare(&sql)?;
         let photos = stmt
             .query_map(params.as_slice(), crate::db::photo::row_to_photo)?
@@ -155,10 +156,8 @@ impl PhotoRepository for SqlitePhotoRepository {
             "SELECT id, is_favorite FROM photos WHERE id IN ({})",
             placeholders
         );
-        let params: Vec<&dyn rusqlite::ToSql> = ids
-            .iter()
-            .map(|id| id as &dyn rusqlite::ToSql)
-            .collect();
+        let params: Vec<&dyn rusqlite::ToSql> =
+            ids.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
         let mut stmt = conn.prepare(&sql)?;
         let map = stmt
             .query_map(params.as_slice(), |row| {
@@ -225,7 +224,7 @@ impl PhotoRepository for SqlitePhotoRepository {
         crate::db::photo::list_folder_index(&conn, folder_path)
     }
 
-    fn purge_old_trash(&self) -> Result<usize> {
+    fn purge_old_trash(&self) -> Result<Vec<(String, String, String)>> {
         let conn = self.conn()?;
         crate::db::photo::purge_old_trash(&conn)
     }
