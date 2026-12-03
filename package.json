@@ -1,6 +1,6 @@
 {
   "name": "light-album",
-  "version": "0.1.0",
+  "version": "0.5.1",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@10.33.0",
@@ -15,6 +15,11 @@
     "test:bench": "npx tsx tests/bench/scroll_fps.ts",
     "test:e2e:ui": "playwright test --ui",
     "test:e2e:ci": "CI=true playwright test",
+    "version:check": "node scripts/version.mjs check",
+    "version:set": "node scripts/version.mjs set",
+    "version:bump": "node scripts/version.mjs bump",
+    "release:preflight": "node scripts/release.mjs preflight",
+    "release:tag": "node scripts/release.mjs tag",
     "test": "vitest run",
     "test:ui": "vitest --ui"
   },
@@ -43,9 +48,10 @@
     "@vitest/ui": "^4.1.5",
     "eslint": "^9.0.0",
     "eslint-plugin-react-hooks": "^7.1.1",
-    "jsdom": "^28.1.0",
+    "globals": "^17.6.0",
+    "jsdom": "^29.1.1",
     "typescript": "^5.5.0",
-    "vite": "^6.0.0",
+    "vite": "^6.4.3",
     "vitest": "^4.1.5"
   }
 }
