@@ -55,6 +55,19 @@ jobs:
       - name: Validate application version
         run: pnpm version:check
 
+      - name: Verify updater signing key
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$TAURI_SIGNING_PRIVATE_KEY" ]]; then
+            echo "TAURI_SIGNING_PRIVATE_KEY is not configured."
+            echo "Updater artifacts cannot be built or signed without it."
+            exit 1
+          fi
+
       - name: Verify tag points to this commit
         shell: bash
         env:
@@ -270,6 +283,17 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Read release notes
+        id: release-notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo 'body<<RELEASE_NOTES_EOF'
+            cat release_notes.md
+            echo 'RELEASE_NOTES_EOF'
+          } >> "$GITHUB_OUTPUT"
+
       - name: Install sidecar dependencies
         run: npm ci
         working-directory: sidecar
@@ -282,11 +306,18 @@ jobs:
         uses: tauri-apps/tauri-action@v1.0.0
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           releaseId: ${{ needs.prepare-release.outputs.release_id }}
           tagName: ${{ github.ref_name }}
           releaseDraft: true
           prerelease: false
+          # latest.json 的 notes 字段：客户端「更新内容」直接展示它。
+          releaseBody: ${{ steps.release-notes.outputs.body }}
+          # Windows 自动更新使用 NSIS（installMode: passive）；
+          # 同时存在 MSI 时不要让 latest.json 选中 MSI。
+          updaterJsonPreferNsis: true
           args: --target ${{ matrix.target }}
 
 
@@ -348,11 +379,78 @@ jobs:
             fi
           }
 
-          require_asset "_x64-setup.exe"  "Windows x64 (NSIS)"
-          require_asset "_aarch64.dmg"    "macOS Apple Silicon"
-          require_asset "_amd64.AppImage" "Linux x64 (AppImage)"
+          require_asset "_x64-setup.exe"          "Windows x64 (NSIS)"
+          require_asset "_x64-setup.exe.sig"      "Windows updater signature"
+          require_asset "_aarch64.dmg"            "macOS Apple Silicon"
+          require_asset "_aarch64.app.tar.gz"     "macOS updater bundle"
+          require_asset "_aarch64.app.tar.gz.sig" "macOS updater signature"
+          require_asset "_amd64.AppImage"         "Linux x64 (AppImage)"
+          require_asset "_amd64.AppImage.sig"     "Linux updater signature"
+          require_asset "latest.json"             "Updater manifest"
 
-          echo "All three platforms reported their artifacts."
+          echo "All three platforms reported their artifacts and updater signatures."
+
+          # latest.json 是客户端唯一的版本来源：版本号必须与 tag 一致，
+          # 三个平台都必须有可下载的更新包和真实签名。
+          DOWNLOAD_DIR="$RUNNER_TEMP/updater-manifest"
+          mkdir -p "$DOWNLOAD_DIR"
+          gh release download "$TAG" --pattern latest.json --dir "$DOWNLOAD_DIR" --clobber
+
+          MANIFEST="$DOWNLOAD_DIR/latest.json"
+          EXPECTED_VERSION="${TAG#v}"
+          ACTUAL_VERSION="$(jq -r '.version // empty' "$MANIFEST")"
+
+          if [[ "$ACTUAL_VERSION" != "$EXPECTED_VERSION" ]]; then
+            echo "latest.json version '$ACTUAL_VERSION' does not match tag '$TAG'."
+            exit 1
+          fi
+
+          # 客户端的「更新内容」直接读取 notes，空 notes 会退化为默认文案。
+          NOTES_LENGTH="$(jq -r '.notes // "" | length' "$MANIFEST")"
+          if [[ "$NOTES_LENGTH" -eq 0 ]]; then
+            echo "latest.json notes is empty; release_notes.md was not propagated."
+            exit 1
+          fi
+
+          check_platform() {
+            local key="$1"
+            local label="$2"
+
+            if ! jq -e --arg key "$key" '
+              .platforms[$key] as $p
+              | ($p | type) == "object"
+                and ($p.url | type) == "string"
+                and ($p.url | startswith("https://"))
+                and ($p.signature | type) == "string"
+                and ($p.signature | length > 0)
+                and (($p.signature | test("^https?://")) | not)
+            ' "$MANIFEST" >/dev/null; then
+              echo "latest.json has no valid $label entry."
+              exit 1
+            fi
+
+            # URL 必须指向本次 Draft 中真实存在的资产，而不是拼接出来的文件名。
+            local url asset_id
+            url="$(jq -r --arg key "$key" '.platforms[$key].url' "$MANIFEST")"
+            asset_id="$(sed -n 's#.*/releases/assets/\([0-9][0-9]*\).*#\1#p' <<< "$url")"
+
+            if [[ -z "$asset_id" ]]; then
+              echo "latest.json $label url is not a release asset URL: $url"
+              exit 1
+            fi
+
+            if ! jq -e --argjson id "$asset_id" \
+                '.assets[] | select(.id == $id)' <<< "$RELEASE_JSON" >/dev/null; then
+              echo "latest.json $label url points to a missing release asset: $url"
+              exit 1
+            fi
+          }
+
+          check_platform "windows-x86_64" "Windows x64"
+          check_platform "darwin-aarch64" "macOS Apple Silicon"
+          check_platform "linux-x86_64"   "Linux x64"
+
+          echo "latest.json is valid for all three platforms."
 
 
   publish:
