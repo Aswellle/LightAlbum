@@ -6,7 +6,8 @@ version     = "0.5.1"
 description = "LightAlbum - Local Photo Manager"
 authors     = []
 edition     = "2021"
-rust-version = "1.77"
+# tauri-plugin-updater / tauri-plugin-process 2.14.x / 2.4.x require Rust 1.90.
+rust-version = "1.90"
 
 [lib]
 name       = "light_album_lib"
@@ -23,6 +24,10 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["protocol-asset"] }
 tauri-plugin-shell  = "2"
 tauri-plugin-dialog = "2"     # 文件夹选择对话框（api.folders.pick）
+
+# 应用内更新（GitHub Releases 静态清单 + 签名校验）
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"    # 更新安装后重启应用
 
 serde       = { version = "1", features = ["derive"] }
 serde_json  = "1"
