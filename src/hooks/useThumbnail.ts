@@ -38,13 +38,16 @@ import {
 } from '@tanstack/react-query'
 import { useEffect, useRef, useCallback } from 'react'
 import {
-  loadThumbnail,
-  preloadThumbnails,
+  getThumbnailScheduler,
   isThumbFailed,
   isThumbNotReady,
   type ThumbPriority,
-} from '@/services/thumbnailLoader'
+} from '@/services/thumbnail/ThumbnailScheduler'
+import { ensureThumbnailSync } from '@/services/thumbnail/thumbnailSync'
 import type { ThumbSize } from '@/types/ipc'
+
+// 注册 thumb:ready / thumb:failed → scheduler 失效，只执行一次
+ensureThumbnailSync()
 
 // ─────────────────────────────────────────────────────────
 //  Query Key 工厂（保持与 eventBus 中 invalidateQueries 一致）
@@ -114,7 +117,7 @@ export function useThumbnail(
 ): ThumbnailState {
   const query = useQuery<string>({
     queryKey: thumbQueryKey(photoId, size),
-    queryFn:  () => loadThumbnail(photoId, size, priority),
+    queryFn:  () => getThumbnailScheduler().request(photoId, size, priority),
 
     enabled:   enabled && Boolean(photoId),
     staleTime: Infinity,           // 本地文件路径永不过期（由 eventBus 手动 invalidate）
@@ -255,9 +258,8 @@ export function usePreloadThumbnails(
     if (key === lastIdsRef.current) return
     lastIdsRef.current = key
 
-    preloadThumbnails(
-      photoIds.map((id) => ({ photoId: id, size })),
-      'low',
+    getThumbnailScheduler().preload(
+      photoIds.map((id) => ({ photoId: id, size, priority: 'low' as const })),
     )
   }, [photoIds, size, skip])
 }
@@ -287,7 +289,7 @@ export function useThumbnailPriority(
     lastKeyRef.current = key
 
     // 失败由 useThumbnail 的查询状态负责展示，预取本身静默。
-    loadThumbnail(photoId, size, 'high').catch(() => {})
+    getThumbnailScheduler().request(photoId, size, 'high').catch(() => {})
   }, [photoId, size, enabled])
 }
 
