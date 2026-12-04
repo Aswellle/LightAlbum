@@ -23,7 +23,7 @@ import { useTagPhotoQuery } from '@/hooks/useTagPhotoQuery'  // Fix: tag search
 import { useKeyboard } from '@/hooks/useKeyboard'
 import { useLayoutStore, selectMode } from '@/stores/layoutStore'
 
-import { usePhotoStore, selectPhotos } from '@/stores/photoStore'
+import { usePhotoStore } from '@/stores/photoStore'
 import { useCollectionStore, selectFacadeCollection } from '@/stores/collectionStore'
 import { useSelectionStore } from '@/stores/selectionStore'
 import { useConfirmDialog } from '@/components/common/ConfirmDialog'
@@ -33,13 +33,14 @@ import { VirtualPhotoGrid } from '@/features/library/grid/VirtualPhotoGrid'
 import { WaterfallGridV2 } from '@/features/library/grid/WaterfallGridV2'
 import { useQueryClient } from '@tanstack/react-query'
 
+const EMPTY_IDS: string[] = []
+
 export function PhotoGrid() {
   const mode           = useLayoutStore(selectMode)
-  const photos         = usePhotoStore(selectPhotos)
-  const allIds         = photos.map((p) => p.id)
   // V2 视图层直接消费规范化集合（orderedIds + sections），
-  // 不再等待 facade 派生 groups[]。
+  // 不再等待 facade 派生 groups[]；键盘与范围选择共用同一份稳定 ID 数组。
   const collection     = useCollectionStore(selectFacadeCollection)
+  const allIds         = collection?.orderedIds ?? EMPTY_IDS
   const clearSelection = useSelectionStore((s) => s.clearSelection)
   const endDragSelect  = useSelectionStore((s) => s.endDragSelect)   // v2 新增
   const disarmPointerGesture = useSelectionStore((s) => s.disarmPointerGesture)
