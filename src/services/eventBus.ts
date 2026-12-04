@@ -177,7 +177,7 @@ export function useEventBus(): void {
       }),
 
       // ── photo:updated ─────────────────────────────────────
-      listenTyped('photo:updated', ({ photoId, fields }) => {
+      listenTyped('photo:updated', ({ photoId, fields, patch }) => {
         console.debug(`[Photo] Updated: ${photoId} fields=[${fields.join(', ')}]`)
         router.handleEvent({
           version: 1,
@@ -185,7 +185,7 @@ export function useEventBus(): void {
           seq: nextSeq(),
           revision: useLibrarySyncStore.getState().latestRevision,
           emittedAt: Date.now(),
-          payload: { photoId, fields },
+          payload: { photoId, fields, patch },
         })
       }),
 
