@@ -52,7 +52,7 @@ LightAlbum 把你已有的文件夹当作图库本体。它递归索引目录、
 - **原地索引**：递归扫描你指定的文件夹，只记录路径与元数据；不移动、不改名、不复制原图。
 - **实时同步**：文件系统监听带 500ms 合并窗口，新增 / 修改 / 删除都会反映到当前视图。
 - **格式覆盖**：`JPEG` `PNG` `WebP` `AVIF` `TIFF` `BMP` `HEIC` `HEIF`，以及 `CR2` `CR3` `NEF` `ARW` `DNG` `ORF` `RW2` `RAF`。
-- **增量扫描**：路径 + 修改时间 + 文件大小三元组比对，只处理真正变化的文件；xxHash64 指纹用于缩略图寻址，内容相同的文件共用同一组缩略图。
+- **增量扫描**：路径 + 修改时间 + 文件大小做初筛，只对候选文件计算 xxHash64 确认内容；哈希未变的文件只刷新大小/时间，不重新索引。指纹同时用于缩略图寻址，内容相同的文件共用同一组缩略图。
 
 #### 浏览与预览
 
@@ -275,7 +275,7 @@ It fills the gap between two unsatisfying options: a file manager that doesn't u
 - **In-place indexing** — recursively scans folders you choose and records paths and metadata; nothing is moved, renamed, or copied.
 - **Live sync** — a file watcher with a 500 ms coalescing window reflects adds, edits, and deletes in the current view.
 - **Format coverage** — `JPEG` `PNG` `WebP` `AVIF` `TIFF` `BMP` `HEIC` `HEIF`, plus `CR2` `CR3` `NEF` `ARW` `DNG` `ORF` `RW2` `RAF`.
-- **Incremental scans** — path + mtime + size triage processes only files that actually changed; xxHash64 fingerprints address thumbnails, so byte-identical files share one set.
+- **Incremental scans** — path + mtime + size shortlist candidates, and an xxHash64 check confirms whether the bytes really changed; unchanged files only get refreshed stat columns. The same fingerprint addresses thumbnails, so byte-identical files share one set.
 
 #### Browsing & preview
 
