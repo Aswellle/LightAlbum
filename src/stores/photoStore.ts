@@ -24,6 +24,7 @@ import {
 } from './photoEntityStore'
 import {
   useCollectionStore,
+  FACADE_COLLECTION_KEY,
   type CollectionState,
   type CollectionKey,
 } from './collectionStore'
@@ -39,7 +40,7 @@ import type { PhotoEntity } from '@/domain/photo/photoTypes'
  * 活跃集合键 — 旧模型只有单一 photos[] 数组，对应 V2 的一个 Collection。
  * usePhotoQuery 在视图切换时调用 reset()，等效于切换活跃集合。
  */
-const ACTIVE_KEY: CollectionKey = '__active__'
+const ACTIVE_KEY = FACADE_COLLECTION_KEY
 
 // ─────────────────────────────────────────────────────────
 //  Store 接口（与原 photoStore 完全一致）

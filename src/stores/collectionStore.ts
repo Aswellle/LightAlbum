@@ -26,6 +26,12 @@ import {
 export type CollectionKey = string
 
 /**
+ * 兼容 Facade 使用的集合键。
+ * 旧模型只有单一的 photos[]，对应 V2 中的一个 Collection。
+ */
+export const FACADE_COLLECTION_KEY: CollectionKey = '__active__'
+
+/**
  * 照片集合 — 某个视图下的有序 ID 列表 + 分组元数据
  */
 export interface PhotoCollection {
@@ -42,6 +48,12 @@ export interface PhotoCollection {
   exhausted: boolean
   /** 数据版本（每次 mutation 自增）*/
   revision: number
+  /**
+   * 结构版本 — 仅在集合被整体替换（replaceFirstPage / removeIds）时自增。
+   * 布局层据此区分「视图切换后的全量重建」与「分页增量追加」。
+   * 首次创建时为 0。
+   */
+  epoch: number
   /** 是否正在加载 */
   loading: boolean
   /** 错误信息 */
@@ -230,6 +242,7 @@ export const useCollectionStore = create<CollectionState>()(
               nextCursor: null,
               exhausted: false,
               revision: 0,
+              epoch: 0,
               loading: false,
               error: null,
             },
@@ -259,6 +272,7 @@ export const useCollectionStore = create<CollectionState>()(
               nextCursor,
               exhausted: !nextCursor,
               revision: (existing?.revision ?? 0) + 1,
+              epoch: (existing?.epoch ?? 0) + 1,
               loading: false,
               error: null,
             },
@@ -325,6 +339,7 @@ export const useCollectionStore = create<CollectionState>()(
               sections,
               total: Math.max(0, existing.total - ids.length),
               revision: existing.revision + 1,
+              epoch: existing.epoch + 1,
             },
           },
         }
@@ -383,6 +398,17 @@ export const useCollectionStore = create<CollectionState>()(
 /** 获取活跃集合 */
 export const selectActiveCollection = (s: CollectionState): PhotoCollection | null =>
   s.activeKey ? (s.collections[s.activeKey] ?? null) : null
+
+/**
+ * 获取兼容 Facade 使用的集合。
+ * 视图层直接消费这个集合，省去 groups[] 的派生与整表重建。
+ */
+export const selectFacadeCollection = (s: CollectionState): PhotoCollection | null =>
+  s.collections[FACADE_COLLECTION_KEY] ?? null
+
+/** 获取指定集合（不存在时返回 null）*/
+export const selectCollection = (key: CollectionKey) => (s: CollectionState) =>
+  s.collections[key] ?? null
 
 /** 获取集合的 orderedIds */
 export const selectOrderedIds = (key: CollectionKey) => (s: CollectionState) =>
