@@ -11,6 +11,9 @@ src-tauri/binaries/
 test-results/
 playwright-report/
 
+# 实机测试图片（体积大；清单与获取方式见 tests/assets/README.md）
+tests/assets/images/
+
 # Tauri
 *.app
 *.dmg
