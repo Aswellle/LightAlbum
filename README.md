@@ -99,7 +99,8 @@ LightAlbum 分三层：React 负责界面与交互，Rust 负责索引、缩略�
 |---|---|---|
 | 前端 | React 19 · TypeScript · Zustand · TanStack Query · Tailwind v4 | 视图状态、虚拟化渲染、缓存与事件响应 |
 | 后端 | Tauri v2 · rusqlite + r2d2 · rayon · notify | 扫描与索引、EXIF、SQL 查询、缩略图调度、文件监听 |
-| 解码 sidecar | Node.js 20 + Sharp | HEIC / HEIF / AVIF 与 8 种 RAW 的解码和转码 |
+| 解码 sidecar | Node.js 20 + Sharp + libheif WASM | HEIC / HEIF / AVIF 解码与转码 |
+| RAW 预览 | Rust + rawler | CR2 / CR3 / NEF / ARW / DNG / ORF / RW2 / RAF 的内嵌预览提取（失败时扫描容器内嵌 JPEG） |
 
 #### 一次滚动发生了什么
 
@@ -125,7 +126,8 @@ LightAlbum 分三层：React 负责界面与交互，Rust 负责索引、缩略�
 - 三档优先级（High 视口中心 / Normal overscan / Low 后台补齐），各自独立队列（500 / 2000 / 10000），同一张照片不会重复入队。
 - rayon 工作线程数为 `min(CPU/2, 4)`，避免与 UI、扫描抢核。
 - 文件名由 xxHash64 前两位分片：`thumbnails/a3/a3f7….s.webp`，磁盘缓存 5 GB LRU。
-- HEIC/RAW 交给 sidecar：首次请求时懒启动，空闲 30 秒退出，崩溃后下次请求自动重启；内部信号量限制并发（缩略图 3 / 原图解码 1 / 元数据 8）。
+- HEIC/HEIF/AVIF 交给 sidecar：首次请求时懒启动，空闲 30 秒退出，崩溃后下次请求自动重启；内部信号量限制并发（缩略图 3 / 原图解码 1 / 元数据 8）。
+- RAW 在 Rust 侧用 rawler 提取内嵌预览；rawler 失败时扫描容器内的 JPEG 预览作为兜底。预览不使用 WebView 无法解码的 RAW 原图，而是使用 L 缩略图。
 
 #### 值得一读的设计决策
 
@@ -319,7 +321,8 @@ LightAlbum is three layers: React owns the interface and interaction, Rust owns 
 |---|---|---|
 | Frontend | React 19 · TypeScript · Zustand · TanStack Query · Tailwind v4 | View state, virtualized rendering, cache and event handling |
 | Backend | Tauri v2 · rusqlite + r2d2 · rayon · notify | Scanning and indexing, EXIF, SQL queries, thumbnail scheduling, file watching |
-| Decode sidecar | Node.js 20 + Sharp | HEIC / HEIF / AVIF and eight RAW formats |
+| Decode sidecar | Node.js 20 + Sharp + libheif WASM | HEIC / HEIF / AVIF decode and transcode |
+| RAW previews | Rust + rawler | Embedded previews for CR2 / CR3 / NEF / ARW / DNG / ORF / RW2 / RAF, with an embedded-JPEG scan fallback |
 
 #### What happens on a scroll
 
@@ -345,7 +348,8 @@ LightAlbum is three layers: React owns the interface and interaction, Rust owns 
 - Three priority levels (High for the viewport center, Normal for overscan, Low for background backfill), each with its own bounded queue (500 / 2,000 / 10,000) and per-photo deduplication.
 - rayon runs `min(CPU/2, 4)` workers so thumbnailing doesn't starve the UI or the scanner.
 - Files are sharded by the first two xxHash64 characters — `thumbnails/a3/a3f7….s.webp` — behind a 5 GB LRU disk cache.
-- HEIC/RAW go to the sidecar: spawned lazily on first request, terminated after 30 idle seconds, restarted automatically after a crash. Internal semaphores cap concurrency (thumbnails 3 / full decode 1 / metadata 8).
+- HEIC/HEIF/AVIF go to the sidecar: spawned lazily on first request, terminated after 30 idle seconds, restarted automatically after a crash. Internal semaphores cap concurrency (thumbnails 3 / full decode 1 / metadata 8).
+- RAW previews are extracted in Rust with rawler; when rawler rejects a container, an embedded-JPEG scan is used as a fallback. Preview avoids the RAW original (undecodable by WebView) and uses the L thumbnail.
 
 #### Design decisions worth reading
 
