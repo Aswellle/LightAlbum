@@ -42,6 +42,18 @@
 > `console.debug`，Playwright 逐条序列化后 p95 被推到 90–125ms。
 > `silent` 的高频 IPC 现在不再记录 DEBUG 日志，基线随之回到 60ms 左右。
 
+## 缩略图生成延迟
+
+`tests/bench/thumbnail_latency.rs` 用 4000×3000 的 JPEG 测一次完整原生调用
+（解码 + 缩放/裁切 + WEBP 编码），覆盖 S/M/L/XL 四档。HEIC/RAW 走 sidecar，
+不在该基准内。Criterion 报告会给出各档中位数与置信区间，用于比较算法或
+依赖升级前后的回归；不同机器的绝对值不可直接比较。
+
+```bash
+cd src-tauri
+cargo bench --bench thumbnail_latency
+```
+
 ## 运行
 
 ```bash

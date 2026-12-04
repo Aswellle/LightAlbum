@@ -101,6 +101,11 @@ name    = "scan_throughput"
 path = "../tests/bench/scan_throughput.rs"
 harness = false
 
+[[bench]]
+name    = "thumbnail_latency"
+path = "../tests/bench/thumbnail_latency.rs"
+harness = false
+
 [features]
 custom-protocol = ["tauri/custom-protocol"]
 
