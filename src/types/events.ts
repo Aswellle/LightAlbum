@@ -8,7 +8,14 @@ import type { Photo } from './photo'
 
 export interface ScanStartedPayload   { folder: string; taskId: string }
 export type ScanProgressPayload       = ScanProgress
-export interface ScanCompletedPayload { folder: string; totalNew: number; totalUpdated: number; durationMs: number }
+export interface ScanCompletedPayload {
+  folder: string
+  totalNew: number
+  totalUpdated: number
+  durationMs: number
+  /** 扫描完成后图库数据版本；无变化时与上一个事件相同 */
+  revision?: number
+}
 export interface ScanErrorPayload     { path: string; error: string }
 export interface ThumbReadyPayload    { photoId: string; size: 's' | 'm' | 'l' }
 export interface ThumbFailedPayload   { photoId: string; size: 's' | 'm' | 'l'; error?: string }
@@ -22,6 +29,8 @@ export interface LibraryChangedPayload {
   added:    string[]
   modified: string[]
   removed:  string[]
+  /** 本批变化后的图库数据版本 */
+  revision?: number
 }
 
 export interface PhotoUpdatedPayload  { photoId: string; fields: Array<keyof Photo> }

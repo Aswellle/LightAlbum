@@ -106,6 +106,10 @@ export const api = {
     remove:     (path: string, deletePhotos = false) => ipc('folders_remove', { path, deletePhotos }),
   },
 
+  library: {
+    getSyncState: () => ipc('library_get_sync_state'),
+  },
+
   photos: {
     list: (filter: PhotoFilter = {}, cursor?: string, limit = 100) =>
       ipc('photos_list', { filter, cursor, limit }),
