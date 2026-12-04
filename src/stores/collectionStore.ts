@@ -69,6 +69,9 @@ export interface CollectionState {
   /** 确保集合存在（不存在则创建空集合）*/
   ensureCollection: (key: CollectionKey) => void
 
+  /** 设置当前视图使用的集合（facade 与键盘/预览按它取数据） */
+  setActiveKey: (key: CollectionKey) => void
+
   /**
    * 替换首页（筛选条件变更 / 视图切换时）
    * O(pageSize)
@@ -224,7 +227,7 @@ function clearLookupCache(key: string): void {
 }
 
 export const useCollectionStore = create<CollectionState>()(
-  (set) => ({
+  (set, get) => ({
     collections: {},
     activeKey: null,
 
@@ -249,6 +252,11 @@ export const useCollectionStore = create<CollectionState>()(
           },
         }
       })
+    },
+
+    setActiveKey: (key) => {
+      if (get().activeKey === key) return
+      set({ activeKey: key })
     },
 
     replaceFirstPage: (key, ids, entities, total, nextCursor) => {
@@ -403,8 +411,13 @@ export const selectActiveCollection = (s: CollectionState): PhotoCollection | nu
  * 获取兼容 Facade 使用的集合。
  * 视图层直接消费这个集合，省去 groups[] 的派生与整表重建。
  */
-export const selectFacadeCollection = (s: CollectionState): PhotoCollection | null =>
-  s.collections[FACADE_COLLECTION_KEY] ?? null
+export const selectFacadeCollection = (s: CollectionState): PhotoCollection | null => {
+  if (s.activeKey) {
+    const active = s.collections[s.activeKey]
+    if (active) return active
+  }
+  return s.collections[FACADE_COLLECTION_KEY] ?? null
+}
 
 /** 获取指定集合（不存在时返回 null）*/
 export const selectCollection = (key: CollectionKey) => (s: CollectionState) =>

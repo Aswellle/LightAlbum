@@ -22,7 +22,7 @@
  *     └── update CollectionStore (replaceFirstPage / appendPage)
  */
 
-import { useEffect, useMemo, useRef, useCallback } from 'react'
+import { useLayoutEffect, useMemo, useRef, useCallback } from 'react'
 import { useInfiniteQuery } from '@tanstack/react-query'
 import type { PhotoFilter } from '@/types/ipc'
 import type { PhotoPage } from '@/types/photo'
@@ -50,6 +50,12 @@ export interface UsePhotoCollectionResult {
   hasMore: boolean
   /** 错误 */
   error: Error | null
+  /** 集合内容是否已对应当前 filter（用于骨架屏/空态判定） */
+  isSynced: boolean
+  /** 视图键（切换时滚动复位） */
+  viewKey: string
+  /** 当前筛选条件下的总数 */
+  totalCount: number
   /** 加载更多 */
   loadMore: () => void
   /** 刷新 */
@@ -69,13 +75,16 @@ export function usePhotoCollection(
 
   const upsertMany = usePhotoEntityStore((s) => s.upsertMany)
   const ensureCollection = useCollectionStore((s) => s.ensureCollection)
+  const setActiveKey = useCollectionStore((s) => s.setActiveKey)
   const replaceFirstPage = useCollectionStore((s) => s.replaceFirstPage)
   const appendPage = useCollectionStore((s) => s.appendPage)
 
-  // 确保集合存在（渲染期不能写 store；StrictMode 下 effect 会执行两次，ensure 幂等）
-  useEffect(() => {
+  // 确保集合存在并设为当前视图（layout effect：数据同步前完成）
+  useLayoutEffect(() => {
+    if (!enabled) return
     ensureCollection(collectionKey)
-  }, [collectionKey, ensureCollection])
+    setActiveKey(collectionKey)
+  }, [enabled, collectionKey, ensureCollection, setActiveKey])
 
   const {
     data,
@@ -99,26 +108,31 @@ export function usePhotoCollection(
   // 跟踪已同步的页数与集合键，实现增量追加
   const prevPageCountRef = useRef(0)
   const syncedKeyRef = useRef<string | null>(null)
+  const syncedFirstPageRef = useRef<PhotoPage | null>(null)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!enabled) return
 
     if (!data) {
       prevPageCountRef.current = 0
       syncedKeyRef.current = collectionKey
+      syncedFirstPageRef.current = null
       return
     }
 
     const currentPageCount = data.pages.length
     const total = data.pages[0]?.total ?? 0
+    const firstPage = data.pages[0] ?? null
 
-    // 集合键变化、首次同步、缓存缩短（刷新/失效）→ 全量替换。
-    // appendPage 必须保持 epoch 稳定，只有结构替换才走 replaceFirstPage。
-    if (
-      syncedKeyRef.current !== collectionKey ||
-      prevPageCountRef.current === 0 ||
-      currentPageCount < prevPageCountRef.current
-    ) {
+    // 只有「同一集合、第一页引用未变、页数变多」才是分页追加。
+    // 失效重取会替换页对象，必须走全量替换，否则会重复追加历史页。
+    const isAppend =
+      syncedKeyRef.current === collectionKey &&
+      prevPageCountRef.current > 0 &&
+      currentPageCount > prevPageCountRef.current &&
+      firstPage === syncedFirstPageRef.current
+
+    if (!isAppend) {
       const allIds: string[] = []
       const allEntities: PhotoEntity[] = []
       for (const page of data.pages) {
@@ -135,12 +149,7 @@ export function usePhotoCollection(
         total,
         data.pages[data.pages.length - 1]?.nextCursor ?? null,
       )
-      syncedKeyRef.current = collectionKey
-      prevPageCountRef.current = currentPageCount
-      return
-    }
-
-    if (currentPageCount > prevPageCountRef.current) {
+    } else {
       // 新页追加 → 仅同步增量，不触碰已有实体/ID
       const newPages = data.pages.slice(prevPageCountRef.current)
       for (const page of newPages) {
@@ -152,8 +161,11 @@ export function usePhotoCollection(
           page.nextCursor,
         )
       }
-      prevPageCountRef.current = currentPageCount
     }
+
+    syncedKeyRef.current = collectionKey
+    syncedFirstPageRef.current = firstPage
+    prevPageCountRef.current = currentPageCount
   }, [data, enabled, collectionKey, upsertMany, replaceFirstPage, appendPage])
 
   const loadMore = useCallback(
@@ -177,6 +189,9 @@ export function usePhotoCollection(
     isFetchingMore: isFetchingNextPage,
     hasMore: hasNextPage ?? false,
     error: error as Error | null,
+    isSynced: collection != null,
+    viewKey: collectionKey,
+    totalCount: collection?.total ?? 0,
     loadMore,
     refresh,
   }
