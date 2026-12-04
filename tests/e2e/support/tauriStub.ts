@@ -82,6 +82,8 @@ export interface ProbeFrame {
 export interface StubOptions {
   /** 「所有照片」数据集（默认 12 张） */
   photos?:    StubPhoto[]
+  /** 在页面内生成 N 张照片（避免 100K 数据经 Playwright 序列化） */
+  photoCount?: number
   /** 收藏视图数据集（默认 6 张） */
   favorites?: StubPhoto[]
   /** 标签视图数据集（默认 4 张） */
@@ -152,7 +154,7 @@ export function makePhotos(
 
 /** 注入假 IPC 与逐帧探针（必须在 page.goto 之前调用） */
 export async function installTauriStub(page: Page, options: StubOptions = {}): Promise<void> {
-  const photos    = options.photos    ?? makePhotos('p', 12)
+  const photos    = options.photos    ?? (options.photoCount != null ? [] : makePhotos('p', 12))
   const favorites = options.favorites ?? makePhotos('fav', 6, { isFavorite: true })
   const tagged    = options.tagged    ?? makePhotos('tag', 4)
   const tags      = options.tags      ?? [
@@ -163,7 +165,37 @@ export async function installTauriStub(page: Page, options: StubOptions = {}): P
   const thumb     = THUMB_DATA_URL
 
   await page.addInitScript(
-    ({ photos, favorites, tagged, tags, delayMs, settings, thumb }) => {
+    ({ photos: basePhotos, photoCount, favorites, tagged, tags, delayMs, settings, thumb }) => {
+      const photos = photoCount != null
+        ? Array.from({ length: photoCount }, (_, i) => ({
+            id:           `p-${i}`,
+            filePath:     `C:/photos/p/${i}.jpg`,
+            fileName:     `p-${i}.jpg`,
+            fileSize:     1024 * (i + 1),
+            fileHash:     `p-hash-${i}`,
+            width:        1200,
+            height:       800,
+            orientation:  1,
+            format:       'jpeg',
+            createdAt:    new Date(Date.UTC(2025, 5, 28 - i, 10, 0, 0)).toISOString(),
+            modifiedAt:   new Date(Date.UTC(2025, 5, 28, 10, 0, 0)).toISOString(),
+            importedAt:   new Date(Date.UTC(2025, 5, 28, 10, 0, 0)).toISOString(),
+            folderPath:   'C:/photos',
+            gpsLat:       null,
+            gpsLng:       null,
+            cameraMake:   null,
+            cameraModel:  null,
+            lensModel:    null,
+            focalLength:  null,
+            aperture:     null,
+            shutterSpeed: null,
+            iso:          null,
+            isFavorite:   false,
+            rating:       0,
+            isDeleted:    false,
+            tags:         [],
+          }))
+        : basePhotos
       const w = window as unknown as {
         __TAURI_INTERNALS__?: unknown
         __invokes?: InvokeRecord[]
@@ -294,12 +326,13 @@ export async function installTauriStub(page: Page, options: StubOptions = {}): P
         const preview     = document.querySelector('[data-testid="preview-root"]')
         const previewImg  = preview?.querySelector('img')
         const footerText  = document.querySelector('footer')?.textContent ?? ''
-        const statusMatch = /(\d+)/.exec(footerText)
+        // 状态栏对大数字使用千分位（10,000），不能只匹配第一段数字
+        const statusMatch = /([\d,]+)\s*张照片/.exec(footerText) ?? /([\d,]+)/.exec(footerText)
         frames.push({
           ts:          performance.now(),
           gridState:   grid ? grid.getAttribute('data-grid-state') ?? 'unknown' : 'none',
           gridItems:   document.querySelectorAll('.la-grid-item').length,
-          statusTotal: statusMatch ? Number(statusMatch[1]) : -1,
+          statusTotal: statusMatch ? Number(statusMatch[1]!.replace(/,/g, '')) : -1,
           previewOpen: Boolean(preview),
           previewImgs: preview ? preview.querySelectorAll('img').length : 0,
           previewImgW: previewImg ? previewImg.getBoundingClientRect().width : 0,
@@ -316,7 +349,7 @@ export async function installTauriStub(page: Page, options: StubOptions = {}): P
       })
       window.setInterval(sample, 50)
     },
-    { photos, favorites, tagged, tags, delayMs, settings, thumb },
+    { photos, photoCount: options.photoCount, favorites, tagged, tags, delayMs, settings, thumb },
   )
 }
 
