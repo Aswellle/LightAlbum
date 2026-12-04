@@ -16,7 +16,7 @@ import { useCallback, memo } from 'react'
 import { useVirtualCollection } from '../hooks/useVirtualCollection'
 import { usePhotoEntity } from '../hooks/usePhotoEntity'
 import { useScrollVelocity } from '@/hooks/useScrollVelocity'
-import { usePreloadThumbnails } from '@/hooks/useThumbnail'
+import { usePreloadThumbnails, useThumbnailPriority } from '@/hooks/useThumbnail'
 import { useLayoutStore, selectGridConfig } from '@/stores/layoutStore'
 import type { PhotoCollection } from '@/stores/collectionStore'
 import type { VisibleGridRow } from '../layout/types'
@@ -130,6 +130,7 @@ export const VirtualPhotoGrid = memo(function VirtualPhotoGrid({
     offsetBottom,
     visibleRows,
     visiblePhotoIds,
+    centerPhotoId,
     allPhotoIds,
   } = useVirtualCollection({
     collection,
@@ -140,6 +141,7 @@ export const VirtualPhotoGrid = memo(function VirtualPhotoGrid({
   })
 
   usePreloadThumbnails(visiblePhotoIds, 's', isFast)
+  useThumbnailPriority(centerPhotoId, 's', !isFast)
 
   // ── 滚动触底加载更多 ──
   const handleScroll = useCallback(

@@ -81,6 +81,31 @@ export function queryVisibleWaterfallItems(
 }
 
 /**
+ * 视口垂直中心附近最近的项。
+ *
+ * 缩略图调度按「中心 high / 可见 normal / 远处 low」分层；固定网格已有
+ * `centerPhotoId`，瀑布流通过几何距离选出同一语义的中心项。
+ */
+export function findCenterWaterfallItem(
+  items: WaterfallItem[],
+  scrollTop: number,
+  clientHeight: number,
+): WaterfallItem | null {
+  if (items.length === 0 || clientHeight <= 0) return null
+  const centerY = scrollTop + clientHeight / 2
+  let best: WaterfallItem | null = null
+  let bestDistance = Number.POSITIVE_INFINITY
+  for (const item of items) {
+    const distance = Math.abs(item.y + item.height / 2 - centerY)
+    if (distance < bestDistance) {
+      bestDistance = distance
+      best = item
+    }
+  }
+  return best
+}
+
+/**
  * 获取瀑布流总高度
  */
 export function getWaterfallTotalHeight(state: WaterfallLayoutState): number {
