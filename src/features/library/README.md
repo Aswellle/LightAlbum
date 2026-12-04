@@ -1,11 +1,11 @@
 # `src/features/library` — 下一代（V2）视图层
 
-> **状态（2026-12-04）：固定网格与瀑布流已接线；预览层尚未接线。**
-> `src/components/grid/PhotoGrid.tsx` 已改为渲染 `VirtualPhotoGrid` / `WaterfallGridV2`，
+> **状态（2026-12-04）：固定网格、瀑布流与预览层均已接线。**
+> `src/components/grid/PhotoGrid.tsx` 渲染 `VirtualPhotoGrid` / `WaterfallGridV2`，
 > 数据直接来自 `collectionStore` 的 facade 集合（`selectFacadeCollection`）。
-> 大图预览仍使用 `src/components/preview/**` + `previewStore`；
-> `preview/PreviewController.ts` 与 `preview/previewSource.ts` 尚未接入。
-> 布局或接线有改动时，请跑 `src/__tests__/features/library/` 下的布局对拍测试。
+> 大图预览统一由 `preview/PreviewController.ts` 驱动，`preview/previewSource.ts`
+> 负责 M → L/XL → original 图源阶梯；旧 `stores/previewStore.ts` 已删除。
+> 布局或预览状态机有改动时，请跑 `src/__tests__/features/library/` 下的对拍测试。
 
 ## 它是什么
 
@@ -24,8 +24,8 @@
 | `layout/spatialIndex.ts` | 可见项空间索引 |
 | `layout/layout.worker.ts` | 布局 worker（**尚未被实例化**：仓库内没有 `new Worker(...)`） |
 | `layout/types.ts` | 布局类型 |
-| `preview/PreviewController.ts` | 预览状态机（打开/切换/关闭）— **尚未接线** |
-| `preview/previewSource.ts` | 预览图源解析（缩略图 → 原图阶梯）— **尚未接线** |
+| `preview/PreviewController.ts` | 预览状态机（打开/切换/关闭、飞入矩形、信息面板、胶片条、UI 隐藏、缩放、图源阶段）——生产预览的唯一状态源 |
+| `preview/previewSource.ts` | 预览图源解析（M 缩略图 → L/XL → original 阶梯） |
 
 ## 与现状的关系
 
@@ -33,9 +33,10 @@
   视图层直接消费 `PhotoCollection`（`orderedIds` + `sections`），省掉了 facade `groups[]` 的派生与整表重建。
 - **`collection.epoch`**：`replaceFirstPage` / `removeIds` 时自增，`appendPage` 不自增。
   布局层据此区分「视图切换后的全量重建」与「分页增量追加」。
-- **后续步骤**：把预览层切到 `PreviewController`，需要替换 `previewStore` 的全部消费方
-  （`PhotoPreview` / `PreviewImage` / `Filmstrip` / `PreviewToolbar` / 网格格子），
-  并完成一次全量视觉回归；建议单独排期。
+- **预览层**：`PreviewController` 是唯一预览状态源。`PhotoPreview` / `PreviewImage` /
+  `PreviewToolbar` / `Filmstrip` / `ExifPanel`、网格格子与 `useKeyboard` 均直接订阅它；
+  `PreviewImage` 把当前可用的最高质量图源写入控制器（`setSource` / `setLoadingStage`），
+  手势缩放通过 `setTransform` 回写。旧 `stores/previewStore.ts` 已删除。
 
 ## 为什么保留 `usePhotoCollection`
 
