@@ -26,7 +26,9 @@
 
 use crate::db;
 use crate::error::{AppError, Result};
-use crate::thumbnail::{self, cache::SharedCache, encoder, sidecar::SidecarHandle, ThumbSize};
+use crate::thumbnail::{
+    self, cache::SharedCache, encoder, raw_preview, sidecar::SidecarHandle, ThumbSize,
+};
 use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -324,14 +326,34 @@ fn process_task(
     }
 
     // ── 生成缩略图 ──
+    let needs_raw = thumbnail::is_raw_format(source);
     let needs_sidecar = thumbnail::needs_sidecar(source);
+    // RAW 提取一次内嵌预览的成本较高（数百 ms ~ 数秒），首次处理就同时生成 L，
+    // 避免用户打开预览时再完整提取一次。
+    let needs_large = task.need_large || needs_raw;
 
-    if needs_sidecar {
-        // HEIC / RAW → Sharp sidecar
+    if needs_raw {
+        // 相机 RAW → rawler 提取内嵌全尺寸 JPEG / 显影预览
+        let image = raw_preview::extract_preview(source)?;
+
+        if !s_exists || !m_exists {
+            let (bytes_s, bytes_m) =
+                encoder::generate_thumbnails_pair_from_image(&image, WEBP_QUALITY)?;
+            std::fs::write(&path_s, bytes_s)?;
+            std::fs::write(&path_m, bytes_m)?;
+        }
+
+        if !path_l.exists() {
+            let bytes_l =
+                encoder::generate_thumbnail_from_image(&image, ThumbSize::L, WEBP_QUALITY)?;
+            std::fs::write(&path_l, bytes_l)?;
+        }
+    } else if needs_sidecar {
+        // HEIC / AVIF → Sharp sidecar
         let mut sizes = vec![ThumbSize::S, ThumbSize::M];
         let mut outputs = vec![path_s.clone(), path_m.clone()];
 
-        if task.need_large {
+        if needs_large {
             sizes.push(ThumbSize::L);
             outputs.push(path_l.clone());
         }
@@ -352,7 +374,7 @@ fn process_task(
             std::fs::write(&path_m, bytes_m)?;
         }
 
-        if task.need_large && !path_l.exists() {
+        if needs_large && !path_l.exists() {
             let bytes_l = encoder::generate_thumbnail(source, ThumbSize::L, WEBP_QUALITY)?;
             std::fs::write(&path_l, bytes_l)?;
         }
@@ -363,7 +385,7 @@ fn process_task(
     //    原代码 Some(&path_l) 类型为 Option<&PathBuf>，
     //    但 update_db_thumbnails 参数期望 Option<&std::path::Path>。
     //    修复：用 .as_path() 显式转换，并加类型标注消除歧义。
-    let large_path: Option<&std::path::Path> = if task.need_large && path_l.exists() {
+    let large_path: Option<&std::path::Path> = if needs_large && path_l.exists() {
         Some(path_l.as_path())
     } else {
         None

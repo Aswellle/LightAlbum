@@ -57,26 +57,42 @@ fn open_image(source: &Path) -> Result<DynamicImage> {
 /// L 尺寸  ：resize_contain（等比缩放不裁剪，保留原始宽高比供大图预览）
 pub fn generate_thumbnail(source: &Path, size: ThumbSize, quality: u8) -> Result<Vec<u8>> {
     let img = open_image(source)?;
-    let resized = match size {
-        ThumbSize::L => resize_contain(&img, size.pixels()), // 修复：L 用 contain
-        _ => resize_cover(&img, size.pixels()),              // S/M 保持 cover（正方形）
-    };
-    encode_webp(&resized, quality)
+    generate_thumbnail_from_image(&img, size, quality)
 }
 
 /// 将两种尺寸一次解码、两次 resize，避免重复 IO
 /// S + M 均为网格用途，保持 resize_cover（正方形裁切）
 pub fn generate_thumbnails_pair(source: &Path, quality: u8) -> Result<(Vec<u8>, Vec<u8>)> {
     let img = open_image(source)?;
+    generate_thumbnails_pair_from_image(&img, quality)
+}
 
+/// 从已解码图像生成 S/M 缩略图（RAW 预览提取等场景复用）
+pub fn generate_thumbnails_pair_from_image(
+    img: &DynamicImage,
+    quality: u8,
+) -> Result<(Vec<u8>, Vec<u8>)> {
     // S/M 均用 cover（正方形），网格视图需要统一尺寸
-    let medium = resize_cover(&img, ThumbSize::M.pixels());
+    let medium = resize_cover(img, ThumbSize::M.pixels());
     let small = resize_cover(&medium, ThumbSize::S.pixels());
 
     let bytes_m = encode_webp(&medium, quality)?;
     let bytes_s = encode_webp(&small, quality)?;
 
     Ok((bytes_s, bytes_m))
+}
+
+/// 从已解码图像生成单个尺寸缩略图（RAW 预览提取等场景复用）
+pub fn generate_thumbnail_from_image(
+    img: &DynamicImage,
+    size: ThumbSize,
+    quality: u8,
+) -> Result<Vec<u8>> {
+    let resized = match size {
+        ThumbSize::L => resize_contain(img, size.pixels()), // 修复：L 用 contain
+        _ => resize_cover(img, size.pixels()),              // S/M 保持 cover（正方形）
+    };
+    encode_webp(&resized, quality)
 }
 
 // ─────────────────────────────────────────────────────────

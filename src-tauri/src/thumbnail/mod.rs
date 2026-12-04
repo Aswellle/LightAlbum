@@ -11,6 +11,7 @@
 pub mod cache;
 pub mod encoder;
 pub mod pipeline;
+pub mod raw_preview;
 pub mod sidecar;
 
 use serde::{Deserialize, Serialize};
@@ -89,18 +90,30 @@ pub fn ensure_bucket_dir(
 //  SIDECAR_FORMATS — 需要 Sharp sidecar 处理的格式
 // ─────────────────────────────────────────────────────────
 
+/// 相机 RAW 扩展名（小写）——由 rawler 在 Rust 侧提取内嵌预览
+pub const RAW_FORMATS: &[&str] = &[
+    "cr2", "cr3", // Canon
+    "nef", // Nikon
+    "arw", // Sony
+    "dng", // Adobe DNG
+    "orf", // Olympus
+    "rw2", // Panasonic
+    "raf", // Fujifilm
+];
+
 /// 需要路由到 Sharp sidecar 的文件扩展名（小写）
 pub const SIDECAR_FORMATS: &[&str] = &[
-    "heic", "heif", // iPhone / HEIF
-    "cr2", "cr3",  // Canon RAW
-    "nef",  // Nikon RAW
-    "arw",  // Sony RAW
-    "dng",  // Adobe DNG
-    "orf",  // Olympus RAW
-    "rw2",  // Panasonic RAW
-    "raf",  // Fujifilm RAW
+    "heic",
+    "heif", // iPhone / HEIF（HEVC，sharp 预编译版不支持，sidecar 用 WASM 回退）
     "avif", // AVIF（image crate 支持有限）
 ];
+
+pub fn is_raw_format(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| RAW_FORMATS.contains(&e.to_lowercase().as_str()))
+        .unwrap_or(false)
+}
 
 pub fn needs_sidecar(path: &std::path::Path) -> bool {
     path.extension()
