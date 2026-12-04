@@ -155,6 +155,32 @@ interface SelectionStore {
 }
 
 // ─────────────────────────────────────────────────────────
+//  orderedIds 索引缓存
+// ─────────────────────────────────────────────────────────
+
+/**
+ * 对同一个数组引用只构建一次 id → index 映射。
+ *
+ * 集合的 orderedIds 在分页追加时是新数组（缓存自动失效），其余渲染
+ * 复用同一引用。Shift 范围选与键盘移动不再对 100K 数组反复 `indexOf`。
+ * 重复 id 保留首次出现的位置，与 `Array.prototype.indexOf` 一致。
+ */
+const orderedIndexCache = new WeakMap<readonly string[], Map<string, number>>()
+
+function orderedIndex(allIds: readonly string[], id: string): number {
+  let index = orderedIndexCache.get(allIds)
+  if (!index) {
+    index = new Map<string, number>()
+    for (let i = 0; i < allIds.length; i++) {
+      const photoId = allIds[i]
+      if (photoId !== undefined && !index.has(photoId)) index.set(photoId, i)
+    }
+    orderedIndexCache.set(allIds, index)
+  }
+  return index.get(id) ?? -1
+}
+
+// ─────────────────────────────────────────────────────────
 //  创建 Store
 // ─────────────────────────────────────────────────────────
 
@@ -266,8 +292,8 @@ export const useSelectionStore = create<SelectionStore>()(
           }
         }
 
-        const fromIdx = allIds.indexOf(anchor)
-        const toIdx   = allIds.indexOf(id)
+        const fromIdx = orderedIndex(allIds, anchor)
+        const toIdx   = orderedIndex(allIds, id)
 
         if (fromIdx === -1 || toIdx === -1) {
           return {
@@ -310,7 +336,7 @@ export const useSelectionStore = create<SelectionStore>()(
     moveFocus: (delta, allIds, withSelect = false) =>
       set((s) => {
         const current = s.focusedId ?? s.lastClickedId
-        const idx     = current ? allIds.indexOf(current) : -1
+        const idx     = current ? orderedIndex(allIds, current) : -1
         const nextIdx = Math.max(0, Math.min(allIds.length - 1, idx + delta))
         const nextId  = allIds[nextIdx]
         if (!nextId) return {}

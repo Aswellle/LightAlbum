@@ -43,6 +43,14 @@ describe('选择模式手势会话', () => {
     expect(useSelectionStore.getState().consumeDragStarted()).toBe(true)
   })
 
+  it('Shift 范围选择按 orderedIds 顺序取区间', () => {
+    const allIds = ['a', 'b', 'c', 'd']
+    useSelectionStore.getState().select('b')
+    useSelectionStore.getState().rangeSelect('d', allIds)
+
+    expect([...useSelectionStore.getState().selectedIds].sort()).toEqual(['b', 'c', 'd'])
+  })
+
   it('退出选择模式会清理手势状态', () => {
     const store = useSelectionStore.getState()
     store.enterSelectionMode()
