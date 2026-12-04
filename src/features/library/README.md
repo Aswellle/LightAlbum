@@ -20,7 +20,7 @@
 | `hooks/usePhotoEntity.ts` | 单实体订阅（避免整表重渲染） |
 | `hooks/useVirtualCollection.ts` | 可见范围计算（行/偏移/总高），支持 `resetKey` 滚动复位 |
 | `hooks/useWaterfallLayout.ts` | 瀑布流布局状态封装，按 `collection.epoch` 区分重建与增量追加，并输出可见/中心 ID 供缩略图分层调度 |
-| `layout/fixedGridLayout.ts` | 固定网格布局算法（几何与现役 `VirtualGrid` 对齐） |
+| `layout/fixedGridLayout.ts` | 固定网格布局算法（几何与 `VirtualPhotoGrid` 对齐） |
 | `layout/waterfallLayout.ts` | 贪心最短列瀑布流算法 + `globalIndex` 映射 |
 | `layout/spatialIndex.ts` | 可见项空间索引 |
 | `layout/layout.worker.ts` | 瀑布流全量重建 Worker（超过 2000 项时由 `useWaterfallLayout` 实例化） |
