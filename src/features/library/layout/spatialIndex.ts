@@ -70,7 +70,8 @@ export function queryVisibleWaterfallItems(
         y: state.y[itemIdx] ?? 0,
         width: state.width[itemIdx] ?? 0,
         height: state.height[itemIdx] ?? 0,
-        index: itemIdx,
+        // 布局序号 ≠ orderedIds 索引（实体缺失的 id 会被跳过）
+        index: state.globalIndex[itemIdx] ?? itemIdx,
         columnIndex: col,
       })
     }

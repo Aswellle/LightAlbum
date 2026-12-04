@@ -33,6 +33,11 @@ export interface WaterfallLayoutState {
   y: Float32Array
   width: Float32Array
   height: Float32Array
+  /**
+   * 每个已布局项在 orderedIds 中的全局索引。
+   * 实体缺失时会被跳过，因此布局序号 ≠ orderedIds 索引，必须单独记录。
+   */
+  globalIndex: Int32Array
 
   /** 每列包含的项的全局索引 */
   columnItems: number[][]
@@ -76,6 +81,7 @@ export function createWaterfallState(config: WaterfallConfig): WaterfallLayoutSt
     y: new Float32Array(INITIAL_CAPACITY),
     width: new Float32Array(INITIAL_CAPACITY),
     height: new Float32Array(INITIAL_CAPACITY),
+    globalIndex: new Int32Array(INITIAL_CAPACITY),
     columnItems: Array.from({ length: config.columnCount }, () => []),
     columnHeights: new Float64Array(config.columnCount).fill(config.gap),
     totalHeight: 0,
@@ -97,16 +103,19 @@ function ensureCapacity(state: WaterfallLayoutState, required: number): void {
   const newY = new Float32Array(newCap)
   const newW = new Float32Array(newCap)
   const newH = new Float32Array(newCap)
+  const newGI = new Int32Array(newCap)
 
   newX.set(state.x)
   newY.set(state.y)
   newW.set(state.width)
   newH.set(state.height)
+  newGI.set(state.globalIndex)
 
   state.x = newX
   state.y = newY
   state.width = newW
   state.height = newH
+  state.globalIndex = newGI
 }
 
 /**
@@ -155,6 +164,7 @@ export function buildWaterfallLayout(
     state.y[idx] = y
     state.width[idx] = config.columnWidth
     state.height[idx] = itemHeight
+    state.globalIndex[idx] = i
 
     const col = columnItems[minCol]
     if (col) col.push(idx)
@@ -169,11 +179,14 @@ export function buildWaterfallLayout(
 
 /**
  * 增量追加布局（columns/config 不变时）
+ *
+ * @param baseIndex newIds[0] 在 orderedIds 中的全局索引
  */
 export function appendWaterfallLayout(
   state: WaterfallLayoutState,
   newIds: string[],
   entityLookup: (id: string) => PhotoEntity | undefined,
+  baseIndex: number = 0,
 ): WaterfallLayoutState {
   if (newIds.length === 0) return state
 
@@ -208,6 +221,7 @@ export function appendWaterfallLayout(
     state.y[idx] = y
     state.width[idx] = state.columnWidth
     state.height[idx] = itemHeight
+    state.globalIndex[idx] = baseIndex + i
 
     const col = columnItems[minCol]
     if (col) col.push(idx)
