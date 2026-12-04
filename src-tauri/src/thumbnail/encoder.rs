@@ -95,8 +95,9 @@ pub fn generate_thumbnail_from_image(
 ) -> Result<Vec<u8>> {
     let prepared = downscale_before_resize(img, size.pixels());
     let resized = match size {
-        ThumbSize::L => resize_contain(&prepared, size.pixels()), // 修复：L 用 contain
-        _ => resize_cover(&prepared, size.pixels()),              // S/M 保持 cover（正方形）
+        // L/XL 是大图预览，必须保留原始宽高比；S/M 保持 cover（正方形）
+        ThumbSize::L | ThumbSize::Xl => resize_contain(&prepared, size.pixels()),
+        _ => resize_cover(&prepared, size.pixels()),
     };
     encode_webp(&resized, quality)
 }

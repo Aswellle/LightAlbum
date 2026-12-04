@@ -57,6 +57,8 @@ pub async fn thumbnail_get_path(
                     ThumbSize::S => p.thumbnail_s,
                     ThumbSize::M => p.thumbnail_m,
                     ThumbSize::L => p.thumbnail_l,
+                    // XL 只存在磁盘（按 hash 定位），不写 DB 列
+                    ThumbSize::Xl => None,
                 };
                 (stored, p.file_hash, p.file_path)
             }
@@ -74,14 +76,15 @@ pub async fn thumbnail_get_path(
     if !file_hash.is_empty() {
         let disk_path = thumbnail::thumb_path(&state.thumb_dir, &file_hash, size);
         if disk_path.exists() {
-            // 补充 DB 记录（懒更新）— 复用同一次 conn()
             let path_str = disk_path.to_string_lossy().to_string();
-            {
+            // XL 不落 DB；S/M/L 补充 DB 记录（懒更新）— 复用同一次 conn()
+            if size != ThumbSize::Xl {
                 let conn = state.conn()?;
                 let (s, m, l) = match size {
                     ThumbSize::S => (Some(path_str.as_str()), None, None),
                     ThumbSize::M => (None, Some(path_str.as_str()), None),
                     ThumbSize::L => (None, None, Some(path_str.as_str())),
+                    ThumbSize::Xl => (None, None, None),
                 };
                 let _ = crate::db::photo::update_thumbnails(&conn, &photo_id, s, m, l);
             }
@@ -101,6 +104,7 @@ pub async fn thumbnail_get_path(
                     file_hash: file_hash.clone(),
                     priority: Priority::High,
                     need_large: matches!(size, ThumbSize::L),
+                    need_xl: matches!(size, ThumbSize::Xl),
                 });
             }
         }
@@ -162,6 +166,14 @@ pub async fn thumbnail_request(
                         .as_ref()
                         .map(|p| std::path::Path::new(p).exists())
                         .unwrap_or(false),
+                    ThumbSize::Xl => {
+                        let path = thumbnail::thumb_path(
+                            &state.thumb_dir,
+                            &photo.file_hash,
+                            ThumbSize::Xl,
+                        );
+                        path.exists()
+                    }
                 };
                 if already_done {
                     continue;
@@ -173,6 +185,7 @@ pub async fn thumbnail_request(
                     file_hash: photo.file_hash,
                     priority: prio,
                     need_large: matches!(size, ThumbSize::L),
+                    need_xl: matches!(size, ThumbSize::Xl),
                 });
             }
         }

@@ -558,6 +558,7 @@ fn handle_watch_events(
                                         file_hash: hash,
                                         priority: Priority::Low,
                                         need_large: false,
+                                        need_xl: false,
                                     });
                                 }
                             }
