@@ -27,8 +27,10 @@ import { useLayoutEffect, useMemo, useRef } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { api } from '@/services/tauriIpc'
 import { useUiStore, selectCurrentView } from '@/stores/uiStore'
-import { usePhotoStore } from '@/stores/photoStore'
+import { usePhotoEntityStore } from '@/stores/photoEntityStore'
+import { useCollectionStore } from '@/stores/collectionStore'
 import { useSelectionStore } from '@/stores/selectionStore'
+import type { PhotoEntity } from '@/domain/photo/photoTypes'
 import type { Tag } from '@/types/ipc'
 
 export interface UseTagPhotoQueryResult {
@@ -51,7 +53,10 @@ function extractTagName(query: string): string {
 
 export function useTagPhotoQuery(): UseTagPhotoQueryResult {
   const currentView  = useUiStore(selectCurrentView)
-  const setPhotos    = usePhotoStore((s) => s.setPhotos)
+  const upsertMany   = usePhotoEntityStore((s) => s.upsertMany)
+  const ensureCollection = useCollectionStore((s) => s.ensureCollection)
+  const setActiveKey = useCollectionStore((s) => s.setActiveKey)
+  const replaceFirstPage = useCollectionStore((s) => s.replaceFirstPage)
   const resetSelection = useSelectionStore((s) => s.reset)
 
   // 只在 search 视图且 query 以 '#' 开头时激活
@@ -103,30 +108,34 @@ export function useTagPhotoQuery(): UseTagPhotoQueryResult {
     syncedKeyRef.current = null
   }, [isTagSearch])
 
-  // 绘制前同步 —— 切换标签时同一帧内替换，不留「空网格/空态」中间帧
+  // 绘制前同步到标签集合 —— 与普通视图共用 collectionStore / facade，
+  // 切换标签时同一帧内替换，不留「空网格/空态」中间帧。
   useLayoutEffect(() => {
     if (!isTagSearch) return
 
+    ensureCollection(viewKey)
+    setActiveKey(viewKey)
+
     if (syncedKeyRef.current !== viewKey) {
-      // ── 切换到另一个标签（或首次进入）──
       syncedKeyRef.current = viewKey
       resetSelection()
-      if (!tagsLoading && searchResult) {
-        setPhotos(searchResult.items, searchResult.total)
-      } else {
-        // 尚无数据：清空，由渲染层显示骨架屏
-        setPhotos([], 0)
-      }
-      return
     }
 
     if (tagsLoading || searchLoading) return
 
     if (searchResult) {
-      setPhotos(searchResult.items, searchResult.total)
+      const items = searchResult.items as PhotoEntity[]
+      upsertMany(items)
+      replaceFirstPage(
+        viewKey,
+        items.map((item) => item.id),
+        items,
+        searchResult.total,
+        null,
+      )
     } else if (!matchedTag) {
       // 标签名未找到 → 空态
-      setPhotos([], 0)
+      replaceFirstPage(viewKey, [], [], 0, null)
     }
   }, [
     isTagSearch,
@@ -135,7 +144,10 @@ export function useTagPhotoQuery(): UseTagPhotoQueryResult {
     searchLoading,
     searchResult,
     matchedTag,
-    setPhotos,
+    upsertMany,
+    ensureCollection,
+    setActiveKey,
+    replaceFirstPage,
     resetSelection,
   ])
 

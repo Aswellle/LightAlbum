@@ -180,10 +180,18 @@ let activeEntityIds = new Set<string>()
 //  从底层 stores 同步到 facade
 // ─────────────────────────────────────────────────────────
 
+function activeCollectionOf(state: ReturnType<typeof useCollectionStore.getState>) {
+  if (state.activeKey) {
+    const active = state.collections[state.activeKey]
+    if (active) return active
+  }
+  return state.collections[ACTIVE_KEY]
+}
+
 function syncFromSource() {
   const entityState = usePhotoEntityStore.getState()
   const collectionState = useCollectionStore.getState()
-  const collection = collectionState.collections[ACTIVE_KEY]
+  const collection = activeCollectionOf(collectionState)
 
   if (!collection) return
 
@@ -242,7 +250,7 @@ usePhotoEntityStore.subscribe((state, prevState) => {
 
 useCollectionStore.subscribe(() => {
   const state = useCollectionStore.getState()
-  if (state.collections[ACTIVE_KEY]) syncFromSource()
+  if (activeCollectionOf(state)) syncFromSource()
 })
 
 // ─────────────────────────────────────────────────────────

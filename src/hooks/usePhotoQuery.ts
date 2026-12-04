@@ -27,9 +27,10 @@ import { useUiStore, selectCurrentView } from '@/stores/uiStore'
 import { useLayoutStore, selectSortBy, selectSortAsc } from '@/stores/layoutStore'
 import { useSelectionStore } from '@/stores/selectionStore'
 import { viewStateToFilter } from '@/types/layout'
-import { usePhotoData, type UsePhotoDataResult } from './usePhotoData'
+import { usePhotoCollection } from '@/features/library/hooks/usePhotoCollection'
+import type { UsePhotoDataResult } from './usePhotoData'
 import { AlbumContext } from '@/components/album/AlbumView'
-import type { PhotoFilter } from '@/types/ipc'
+import { isIpcError, type PhotoFilter } from '@/types/ipc'
 
 export type { UsePhotoDataResult as UsePhotoQueryResult }
 
@@ -48,7 +49,7 @@ export function usePhotoQuery(options?: UsePhotoQueryOptions): UsePhotoDataResul
   const sortAsc        = useLayoutStore(selectSortAsc)
   const resetSelection = useSelectionStore((s) => s.reset)
   // SEC-H3: read session token from AlbumContext (set by PrivateAlbumView on unlock)
-  const { sessionToken } = useContext(AlbumContext)
+  const { sessionToken, onTokenExpired } = useContext(AlbumContext)
 
   // 判断是否为 tag 搜索视图（由 useTagPhotoQuery 负责写入 photoStore）
   const isTagSearch =
@@ -81,5 +82,23 @@ export function usePhotoQuery(options?: UsePhotoQueryOptions): UsePhotoDataResul
     }
   }, [isTagSearch, filter, resetSelection])
 
-  return usePhotoData(filter, { enabled: enabled && !isTagSearch })
+  const result = usePhotoCollection(filter, { enabled: enabled && !isTagSearch })
+
+  // SEC-H3: 后端拒绝会话令牌时重新锁定私密相册
+  useEffect(() => {
+    if (result.error && isIpcError(result.error) && result.error.code === 'TOKEN_REQUIRED') {
+      onTokenExpired()
+    }
+  }, [result.error, onTokenExpired])
+
+  return {
+    isLoading: result.isInitialLoading,
+    isFetchingMore: result.isFetchingMore,
+    hasMore: result.hasMore,
+    totalCount: result.totalCount,
+    loadMore: result.loadMore,
+    error: result.error,
+    viewKey: result.viewKey,
+    isSynced: result.isSynced,
+  }
 }
