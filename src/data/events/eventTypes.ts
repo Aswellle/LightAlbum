@@ -35,6 +35,7 @@ export interface EventEnvelope<T extends string, P> {
 export interface PhotoUpdatedPayload {
   photoId: string
   fields: string[]
+  patch?: Record<string, unknown>
 }
 
 export interface PhotoCreatedPayload {

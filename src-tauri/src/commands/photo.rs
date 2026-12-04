@@ -43,6 +43,23 @@ fn notify_library_changed(app: &AppHandle, state: &AppState) {
     );
 }
 
+/// 单张照片字段变化：前端据此直接 patch 实体，而不是整表失效。
+fn notify_photo_updated(
+    app: &AppHandle,
+    photo_id: &str,
+    fields: &[&str],
+    patch: serde_json::Value,
+) {
+    let _ = app.emit(
+        "photo:updated",
+        serde_json::json!({
+            "photoId": photo_id,
+            "fields":  fields,
+            "patch":   patch,
+        }),
+    );
+}
+
 // ─────────────────────────────────────────────────────────
 //  查询
 // ─────────────────────────────────────────────────────────
@@ -129,19 +146,29 @@ pub async fn photos_update(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Photo, AppError> {
+    let mut fields: Vec<&str> = Vec::new();
+    let mut patch = serde_json::Map::new();
+
     if let Some(fav) = params.is_favorite {
         state.photos.set_favorite(&id, fav)?;
+        fields.push("isFavorite");
+        patch.insert("isFavorite".into(), serde_json::Value::Bool(fav));
     }
     if let Some(rating) = params.rating {
         if rating > 5 {
             return Err(AppError::InvalidArgument("Rating must be 0-5".into()));
         }
         state.photos.set_rating(&id, rating)?;
+        fields.push("rating");
+        patch.insert("rating".into(), serde_json::Value::from(rating));
     }
     let photo = state
         .photos
         .get(&id)?
         .ok_or_else(|| AppError::NotFound(format!("Photo {id} not found")))?;
+    if !fields.is_empty() {
+        notify_photo_updated(&app, &id, &fields, serde_json::Value::Object(patch));
+    }
     notify_library_changed(&app, &state);
     Ok(photo)
 }
@@ -175,6 +202,12 @@ pub async fn photos_favorite(
     }
 
     state.photos.set_favorite(&id, value)?;
+    notify_photo_updated(
+        &app,
+        &id,
+        &["isFavorite"],
+        serde_json::json!({ "isFavorite": value }),
+    );
     notify_library_changed(&app, &state);
     Ok(())
 }

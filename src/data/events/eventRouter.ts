@@ -12,6 +12,7 @@ import type { QueryClient } from '@tanstack/react-query'
 import { usePhotoEntityStore } from '@/stores/photoEntityStore'
 import { useCollectionStore } from '@/stores/collectionStore'
 import { photoQueryKeys } from '@/data/photos/photoQueries'
+import type { PhotoEntity } from '@/domain/photo/photoTypes'
 import { useLibrarySyncStore } from './librarySync'
 import type { V2EventEnvelope, V2EventType } from './eventTypes'
 
@@ -73,8 +74,25 @@ export class EventRouter {
     }
   }
 
-  private onPhotoUpdated(payload: { photoId: string; fields: string[] }): boolean {
-    // 事件仅通知哪些字段已变更，不包含新值；使缓存失效以从后端重新获取
+  private onPhotoUpdated(payload: {
+    photoId: string
+    fields: string[]
+    patch?: Record<string, unknown>
+  }): boolean {
+    if (payload.patch) {
+      // 新值随事件到达：直接 patch 实体与详情缓存，不触发整表重取。
+      usePhotoEntityStore
+        .getState()
+        .patch(payload.photoId, payload.patch as Partial<PhotoEntity>)
+      this.queryClient.setQueryData(
+        photoQueryKeys.detail(payload.photoId),
+        (old: unknown) =>
+          old && typeof old === 'object' ? { ...(old as object), ...payload.patch } : old,
+      )
+      return true
+    }
+
+    // 兼容旧事件：只有字段名、没有新值，仍从后端重新获取详情。
     void payload.fields
     this.queryClient.invalidateQueries({
       queryKey: photoQueryKeys.detail(payload.photoId),

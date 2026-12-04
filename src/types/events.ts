@@ -33,7 +33,12 @@ export interface LibraryChangedPayload {
   revision?: number
 }
 
-export interface PhotoUpdatedPayload  { photoId: string; fields: Array<keyof Photo> }
+export interface PhotoUpdatedPayload {
+  photoId: string
+  fields: Array<keyof Photo>
+  /** 新字段值；存在时前端直接 patch 实体，不再整表失效 */
+  patch?: Record<string, unknown>
+}
 export interface AlbumUpdatedPayload  { albumId: string; action: 'created' | 'deleted' | 'renamed' | 'photos_added' | 'photos_removed' | 'cover_changed' }
 
 /** 导出进度：每完成一张照片 emit 一次（current = 文件名） */
