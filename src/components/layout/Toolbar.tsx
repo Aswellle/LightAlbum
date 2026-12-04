@@ -18,6 +18,9 @@ import { useRef, useEffect, useState, useCallback, memo } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { SearchBox } from '@/components/common/SearchBox'
 import { Icon } from '@/components/common/Icon'
+import { Button } from '@/components/ui/Button'
+import { IconButton } from '@/components/ui/IconButton'
+import { Popover, MenuItem } from '@/components/ui/Popover'
 import { BatchActionBar } from '@/components/grid/BatchActionBar'
 import {
   useLayoutStore,
@@ -51,35 +54,28 @@ const LayoutToggle = memo(function LayoutToggle() {
   const mode    = useLayoutStore(selectMode)
   const setMode = useLayoutStore((s) => s.setMode)
 
-  const btnStyle = (isActive: boolean): React.CSSProperties => ({
-    display: 'flex', alignItems: 'center', justifyContent: 'center',
-    width: '30px', height: '30px', borderRadius: 'var(--la-radius-sm)',
-    backgroundColor: isActive ? 'var(--la-bg-raised)' : 'transparent',
-    border: 'none', color: isActive ? 'var(--la-text-primary)' : 'var(--la-text-secondary)',
-    cursor: 'default', transition: 'background-color 120ms ease, color 120ms ease',
-    boxShadow: isActive ? 'var(--la-shadow-sm)' : 'none',
-  })
-
   return (
     <div style={{
       display: 'flex', alignItems: 'center',
       backgroundColor: 'var(--la-bg-overlay)',
       borderRadius: 'var(--la-radius-md)', padding: '2px', gap: '1px',
     }}>
-      <button onClick={() => setMode('grid')} aria-label="网格布局" aria-pressed={mode === 'grid'}
-        title="网格布局（Ctrl+1）" style={btnStyle(mode === 'grid')}
-        onMouseEnter={(e) => { if (mode !== 'grid') e.currentTarget.style.color = 'var(--la-text-primary)' }}
-        onMouseLeave={(e) => { if (mode !== 'grid') e.currentTarget.style.color = 'var(--la-text-secondary)' }}
-      >
-        <Icon name="grid" size={15} />
-      </button>
-      <button onClick={() => setMode('waterfall')} aria-label="瀑布流布局" aria-pressed={mode === 'waterfall'}
-        title="瀑布流布局（Ctrl+2）" style={btnStyle(mode === 'waterfall')}
-        onMouseEnter={(e) => { if (mode !== 'waterfall') e.currentTarget.style.color = 'var(--la-text-primary)' }}
-        onMouseLeave={(e) => { if (mode !== 'waterfall') e.currentTarget.style.color = 'var(--la-text-secondary)' }}
-      >
-        <Icon name="waterfall" size={15} />
-      </button>
+      <IconButton
+        icon="grid"
+        active={mode === 'grid'}
+        aria-label="网格布局"
+        aria-pressed={mode === 'grid'}
+        title="网格布局（Ctrl+1）"
+        onClick={() => setMode('grid')}
+      />
+      <IconButton
+        icon="waterfall"
+        active={mode === 'waterfall'}
+        aria-label="瀑布流布局"
+        aria-pressed={mode === 'waterfall'}
+        title="瀑布流布局（Ctrl+2）"
+        onClick={() => setMode('waterfall')}
+      />
     </div>
   )
 })
@@ -108,83 +104,56 @@ const SortDropdown = memo(function SortDropdown() {
 
   return (
     <div ref={ref} style={{ position: 'relative', flexShrink: 0 }}>
-      <button
-        onClick={() => setOpen((v) => !v)} aria-label="排序方式" aria-haspopup="listbox" aria-expanded={open}
+      <Button
+        variant="ghost"
+        size="md"
+        onClick={() => setOpen((v) => !v)}
+        aria-label="排序方式"
+        aria-haspopup="listbox"
+        aria-expanded={open}
         style={{
-          display: 'flex', alignItems: 'center', gap: '6px',
-          height: '32px', padding: '0 10px', borderRadius: 'var(--la-radius-md)',
+          gap: '6px',
+          padding: '0 10px',
           backgroundColor: open ? 'var(--la-bg-active)' : 'transparent',
           border: `1px solid ${open ? 'var(--la-border-strong)' : 'transparent'}`,
-          color: 'var(--la-text-secondary)', fontSize: 'var(--la-text-sm)',
-          fontWeight: 'var(--la-weight-medium)',
-          cursor: 'default', transition: 'background-color 100ms ease, color 100ms ease',
         }}
-        onMouseEnter={(e) => { if (!open) { e.currentTarget.style.backgroundColor = 'var(--la-bg-hover)'; e.currentTarget.style.color = 'var(--la-text-primary)' } }}
-        onMouseLeave={(e) => { if (!open) { e.currentTarget.style.backgroundColor = 'transparent'; e.currentTarget.style.color = 'var(--la-text-secondary)' } }}
       >
         <span style={{ fontSize: 'var(--la-text-xs)', color: 'var(--la-text-secondary)', fontWeight: 'var(--la-weight-medium)' }}>{sortAsc ? '↑' : '↓'}</span>
         <span>{currentLabel}</span>
         <Icon name="chevron-down" size={13} style={{ transition: 'transform 150ms ease', transform: open ? 'rotate(180deg)' : 'rotate(0deg)' }} />
-      </button>
+      </Button>
 
-      <AnimatePresence>
-        {open && (
-          <motion.div
-            role="listbox"
-            initial={{ opacity: 0, y: -6, scaleY: 0.94 }} animate={{ opacity: 1, y: 0, scaleY: 1 }} exit={{ opacity: 0, y: -6, scaleY: 0.94 }}
-            transition={{ duration: 0.14, ease: 'easeOut' }}
-            style={{
-              position: 'absolute', top: 'calc(100% + 6px)', right: 0, width: '176px',
-              backgroundColor: 'var(--la-bg-raised)', border: '1px solid var(--la-border)',
-              borderRadius: 'var(--la-radius-lg)', boxShadow: 'var(--la-shadow-lg)',
-              overflow: 'hidden', zIndex: 'var(--la-z-dropdown)' as unknown as number,
-              transformOrigin: 'top right', padding: '4px 0',
-            }}
+      <Popover open={open} role="listbox">
+        <div style={{ display: 'flex', gap: '4px', padding: '4px 8px 6px', borderBottom: '1px solid var(--la-divider)' }}>
+          {(['asc', 'desc'] as const).map((dir) => {
+            const isActive = (dir === 'asc') === sortAsc
+            return (
+              <button key={dir} onClick={() => setSort(sortBy, dir === 'asc')}
+                style={{
+                  flex: 1, height: '26px', borderRadius: 'var(--la-radius-sm)',
+                  fontSize: 'var(--la-text-xs)',
+                  fontWeight: 'var(--la-weight-medium)',
+                  backgroundColor: isActive ? 'var(--la-accent-subtle)' : 'var(--la-bg-overlay)',
+                  color: isActive ? 'var(--la-accent-text)' : 'var(--la-text-secondary)',
+                  border: `1px solid ${isActive ? 'var(--la-accent)' : 'transparent'}`,
+                  cursor: 'default', transition: 'background-color 100ms ease',
+                }}
+              >
+                {dir === 'asc' ? '↑ 从早到晚' : '↓ 从晚到早'}
+              </button>
+            )
+          })}
+        </div>
+        {SORT_OPTIONS.map((opt) => (
+          <MenuItem
+            key={opt.field}
+            selected={opt.field === sortBy}
+            onClick={() => { setSort(opt.field, sortAsc); setOpen(false) }}
           >
-            <div style={{ display: 'flex', gap: '4px', padding: '4px 8px 6px', borderBottom: '1px solid var(--la-divider)' }}>
-              {(['asc', 'desc'] as const).map((dir) => {
-                const isActive = (dir === 'asc') === sortAsc
-                return (
-                  <button key={dir} onClick={() => setSort(sortBy, dir === 'asc')}
-                    style={{
-                      flex: 1, height: '26px', borderRadius: 'var(--la-radius-sm)',
-                      fontSize: 'var(--la-text-xs)',
-                      fontWeight: 'var(--la-weight-medium)',
-                      backgroundColor: isActive ? 'var(--la-accent-subtle)' : 'var(--la-bg-overlay)',
-                      color: isActive ? 'var(--la-accent-text)' : 'var(--la-text-secondary)',
-                      border: `1px solid ${isActive ? 'var(--la-accent)' : 'transparent'}`,
-                      cursor: 'default', transition: 'background-color 100ms ease',
-                    }}
-                  >
-                    {dir === 'asc' ? '↑ 从早到晚' : '↓ 从晚到早'}
-                  </button>
-                )
-              })}
-            </div>
-            {SORT_OPTIONS.map((opt) => {
-              const selected = opt.field === sortBy
-              return (
-                <button key={opt.field} role="option" aria-selected={selected}
-                  onClick={() => { setSort(opt.field, sortAsc); setOpen(false) }}
-                  style={{
-                    display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-                    width: '100%', padding: '8px 12px', fontSize: 'var(--la-text-sm)',
-                    color: selected ? 'var(--la-text-primary)' : 'var(--la-text-secondary)',
-                    backgroundColor: 'transparent', border: 'none', cursor: 'default',
-                    fontWeight: selected ? 'var(--la-weight-medium)' as unknown as number : undefined,
-                    transition: 'background-color 80ms ease',
-                  }}
-                  onMouseEnter={(e) => { e.currentTarget.style.backgroundColor = 'var(--la-bg-hover)'; e.currentTarget.style.color = 'var(--la-text-primary)' }}
-                  onMouseLeave={(e) => { e.currentTarget.style.backgroundColor = 'transparent'; e.currentTarget.style.color = selected ? 'var(--la-text-primary)' : 'var(--la-text-secondary)' }}
-                >
-                  <span>{opt.label}</span>
-                  {selected && <Icon name="check" size={13} color="var(--la-accent)" strokeWidth={2} />}
-                </button>
-              )
-            })}
-          </motion.div>
-        )}
-      </AnimatePresence>
+            {opt.label}
+          </MenuItem>
+        ))}
+      </Popover>
     </div>
   )
 })
@@ -214,22 +183,18 @@ const ImportButton = memo(function ImportButton() {
   }, [loading, queryClient])
 
   return (
-    <button
-      onClick={handleImport} disabled={loading} aria-label="添加照片文件夹" title="添加照片文件夹"
-      style={{
-        display: 'flex', alignItems: 'center', gap: '6px',
-        height: '32px', padding: '0 12px', borderRadius: 'var(--la-radius-md)',
-        backgroundColor: 'var(--la-accent-fill)', border: 'none', color: 'var(--la-text-on-accent)',
-        fontSize: 'var(--la-text-sm)', fontWeight: 'var(--la-weight-semibold)',
-        cursor: loading ? 'wait' : 'default', opacity: loading ? 0.75 : 1,
-        transition: 'background-color 100ms ease', flexShrink: 0,
-      }}
-      onMouseEnter={(e) => { if (!loading) e.currentTarget.style.backgroundColor = 'var(--la-accent-fill-hover)' }}
-      onMouseLeave={(e) => { e.currentTarget.style.backgroundColor = 'var(--la-accent-fill)' }}
+    <Button
+      variant="primary"
+      size="md"
+      icon="import"
+      loading={loading}
+      onClick={handleImport}
+      aria-label="添加照片文件夹"
+      title="添加照片文件夹"
+      style={{ fontWeight: 'var(--la-weight-semibold)' }}
     >
-      <Icon name="import" size={15} color="var(--la-text-on-accent)" />
-      <span>导入</span>
-    </button>
+      导入
+    </Button>
   )
 })
 
@@ -349,41 +314,17 @@ export function Toolbar({ allIds = [], totalCount = 0 }: ToolbarProps) {
             initial={{ opacity: 0, x: 8 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: 8 }}
             transition={{ duration: 0.15 }}
           >
-            <button
+            <Button
+              variant="secondary"
+              size="md"
+              icon="check-square"
               onClick={enterSelection}
               title="进入选择模式，多选照片"
               aria-label="选择照片"
-              style={{
-                display:         'flex',
-                alignItems:      'center',
-                gap:             '6px',
-                height:          '32px',
-                padding:         '0 12px',
-                borderRadius:    'var(--la-radius-md)',
-                backgroundColor: 'var(--la-bg-overlay)',
-                border:          '1px solid var(--la-border-strong)',
-                color:           'var(--la-text-secondary)',
-                fontSize:        'var(--la-text-sm)',
-                fontWeight:      'var(--la-weight-medium)',
-                cursor:          'default',
-                transition:      'background-color 100ms ease, color 100ms ease, border-color 100ms ease',
-                flexShrink:      0,
-                whiteSpace:      'nowrap',
-              }}
-              onMouseEnter={(e) => {
-                e.currentTarget.style.backgroundColor = 'var(--la-bg-active)'
-                e.currentTarget.style.color = 'var(--la-text-primary)'
-                e.currentTarget.style.borderColor = 'var(--la-accent)'
-              }}
-              onMouseLeave={(e) => {
-                e.currentTarget.style.backgroundColor = 'var(--la-bg-overlay)'
-                e.currentTarget.style.color = 'var(--la-text-secondary)'
-                e.currentTarget.style.borderColor = 'var(--la-border-strong)'
-              }}
+              style={{ borderColor: 'var(--la-border-strong)' }}
             >
-              <Icon name="check-square" size={15} color="currentColor" />
               选择
-            </button>
+            </Button>
           </motion.div>
         )}
       </AnimatePresence>
