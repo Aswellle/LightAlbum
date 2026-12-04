@@ -138,7 +138,7 @@ export class EventRouter {
   }
 
   private onScanCompleted(_payload: { folder: string; totalNew: number; totalUpdated: number; durationMs: number }): boolean {
-    // 未加载 pages 的重新取数由 usePhotoData 在绘制前原子替换（不闪骨架屏），
+    // 未加载 pages 的重新取数由 usePhotoCollection 在绘制前原子替换（不闪骨架屏），
     //       因此这里直接刷新当前挂载的视图，不必等下一次挂载。
     this.queryClient.invalidateQueries({
       queryKey: photoQueryKeys.all,

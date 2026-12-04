@@ -17,14 +17,13 @@
  *   - 缩略图区域从左侧开始排列
  *
  * v3 修复（导航索引错位 bug）：
- *   根因：v2 用 usePhotoStore(selectPhotos) 作为 photos 来源，
- *   再用 photos.indexOf(photo) 计算 goTo 的 index。
- *   当 photoStore 因查询刷新（invalidateQueries / 分页追加）而更新时，
- *   photoStore.photos 的长度/顺序与 previewStore.photoIds 不再一致，
- *   导致 index 错位 → 跳转到错误的照片（在收藏/相册/文件夹等视图尤为明显）。
+ *   根因：v2 用全局照片列表作为 photos 来源，再用 photos.indexOf(photo)
+ *   计算 goTo 的 index。当列表因查询刷新（invalidateQueries / 分页追加）
+ *   而更新时，列表顺序与 previewStore.photoIds 不再一致，导致 index 错位
+ *   → 跳转到错误的照片（在收藏/相册/文件夹等视图尤为明显）。
  *
  *   修复：全部基于 previewStore.photoIds 计算窗口和索引，
- *   不再依赖 photoStore。previewStore.photoIds 在 open() 时固定，
+ *   不再依赖列表顺序。previewStore.photoIds 在 open() 时固定，
  *   是唯一与 next/prev/goTo 逻辑一致的 source of truth。
  */
 
@@ -117,7 +116,7 @@ export const Filmstrip = memo(function Filmstrip() {
   const goTo            = usePreviewController((s) => s.goTo)
   // v3 fix: use the controller's orderedIds as the single source of truth.
   // This is set once at open() time and stays stable for the whole preview session.
-  // Using photoStore.photos instead would cause index mismatches when the store
+  // Using the live collection order instead would cause index mismatches when it
   // gets updated (pagination load / query invalidation) after preview opens.
   const photoIds        = usePreviewController((s) => s.orderedIds)
 

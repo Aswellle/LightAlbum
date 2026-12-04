@@ -42,6 +42,6 @@
 ## 数据层现状
 
 生产视图已由 `usePhotoCollection`（普通视图）与 `useTagPhotoQuery`（标签视图）
-写入 `collectionStore`；`photoStore` 只作为兼容 facade 派生 `photos[] / groups[]`，
-供预览、批量操作栏、状态栏等旧组件读取。`usePhotoData`、旧 `VirtualGrid` /
-`WaterfallGrid` 及其布局 Hook 已删除。
+写入 `photoEntityStore` + `collectionStore`。预览、批量操作栏、状态栏、键盘与
+右键菜单都直接消费实体/集合 store。`photoStore` facade、`usePhotoData`、旧
+`VirtualGrid` / `WaterfallGrid` 及其布局 Hook、`thumbnailLoader` 兼容层均已删除。

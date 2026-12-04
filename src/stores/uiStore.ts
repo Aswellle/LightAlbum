@@ -12,7 +12,7 @@
  *   - 搜索框展开态
  *
  * 不在此 store 的内容：
- *   - 照片数据 → photoStore
+ *   - 照片数据 → photoEntityStore / collectionStore
  *   - 选中态   → selectionStore
  *   - 预览态   → PreviewController（src/features/library/preview）
  *   - 布局偏好 → layoutStore
