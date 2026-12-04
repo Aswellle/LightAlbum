@@ -66,6 +66,45 @@ export function resolvePreviewSource(urls: PreviewSourceUrls): PreviewSource | n
 }
 
 /**
+ * WebView 不能直接解码的格式。
+ *
+ * HEIC/HEIF（HEVC）在 WebView2 中没有稳定解码器；TIFF 也不被 Chromium 支持；
+ * 相机 RAW（CR2/CR3/NEF/ARW/DNG/ORF/RW2/RAF）更不可能由 <img> 直接显示。
+ * 这些格式必须使用后端生成的 L 预览图，而不是 original 资产 URL。
+ */
+const ORIGINAL_PREVIEW_UNSUPPORTED = new Set([
+  'heic',
+  'heif',
+  'tiff',
+  'tif',
+  'cr2',
+  'cr3',
+  'nef',
+  'arw',
+  'dng',
+  'orf',
+  'rw2',
+  'raf',
+])
+
+/**
+ * 该格式能否由 WebView 直接用原图 URL 显示。
+ *
+ * 返回 false 时调用方应把 original 传为 null，让 resolvePreviewSource
+ * 落到 L（1600px）预览图，避免渲染一张必然失败的原图。
+ */
+export function supportsOriginalPreview(
+  format: string | null | undefined,
+  fileName?: string | null,
+): boolean {
+  // 旧版本导入的 HEIC/RAW 行 format 可能是 'unknown'，用扩展名兜底。
+  const ext = fileName?.split('.').pop()?.toLowerCase()
+  if (ext && ORIGINAL_PREVIEW_UNSUPPORTED.has(ext)) return false
+  if (!format) return true
+  return !ORIGINAL_PREVIEW_UNSUPPORTED.has(format.toLowerCase())
+}
+
+/**
  * 将磁盘文件路径转换为可直接用于 <img src> 的 URL。
  */
 export function filePathToPreviewUrl(filePath: string): string {
