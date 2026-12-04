@@ -18,7 +18,11 @@
 import { memo, useEffect, useRef, useCallback, useState } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { usePreviewStore, selectIsExifOpen, selectIsUiHidden } from '@/stores/previewStore'
+import {
+  usePreviewController,
+  selectIsExifOpen,
+  selectIsUiHidden,
+} from '@/features/library/preview/PreviewController'
 import { usePhotoStore } from '@/stores/photoStore'
 import { ConfirmDialog, type ConfirmDialogOptions } from '@/components/common/ConfirmDialog'
 import { Icon } from '@/components/common/Icon'
@@ -170,13 +174,13 @@ interface PreviewToolbarProps {
 }
 
 export const PreviewToolbar = memo(function PreviewToolbar({ photoId }: PreviewToolbarProps) {
-  const close        = usePreviewStore((s) => s.close)
-  const toggleExif   = usePreviewStore((s) => s.toggleExif)
-  const setUiHidden  = usePreviewStore((s) => s.setUiHidden)
-  const isExifOpen   = usePreviewStore(selectIsExifOpen)
-  const isUiHidden   = usePreviewStore(selectIsUiHidden)
-  const currentIndex = usePreviewStore((s) => s.currentIndex)
-  const totalCount   = usePreviewStore((s) => s.photoIds.length)
+  const close        = usePreviewController((s) => s.close)
+  const toggleExif   = usePreviewController((s) => s.toggleExif)
+  const setUiHidden  = usePreviewController((s) => s.setUiHidden)
+  const isExifOpen   = usePreviewController(selectIsExifOpen)
+  const isUiHidden   = usePreviewController(selectIsUiHidden)
+  const currentIndex = usePreviewController((s) => s.index)
+  const totalCount   = usePreviewController((s) => s.orderedIds.length)
 
   const photos       = usePhotoStore((s) => s.photos)
   const currentPhoto = photos.find((p) => p.id === photoId)

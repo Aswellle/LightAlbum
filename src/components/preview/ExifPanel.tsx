@@ -29,7 +29,10 @@ import { memo } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { useQuery } from '@tanstack/react-query'
 import { api } from '@/services/tauriIpc'
-import { usePreviewStore, selectIsExifOpen } from '@/stores/previewStore'
+import {
+  usePreviewController,
+  selectIsExifOpen,
+} from '@/features/library/preview/PreviewController'
 import { Icon } from '@/components/common/Icon'
 import { FORMAT_LABELS } from '@/types/photo'
 
@@ -123,8 +126,8 @@ interface ExifPanelProps {
 }
 
 export const ExifPanel = memo(function ExifPanel({ photoId }: ExifPanelProps) {
-  const isOpen     = usePreviewStore(selectIsExifOpen)
-  const toggleExif = usePreviewStore((s) => s.toggleExif)
+  const isOpen     = usePreviewController(selectIsExifOpen)
+  const toggleExif = usePreviewController((s) => s.toggleExif)
 
   // BugFix 1：移除 enabled: isOpen，始终启用查询。
   // 原来 enabled=false（isExifOpen 默认 false）导致查询从不注册，

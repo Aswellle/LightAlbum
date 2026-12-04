@@ -31,7 +31,7 @@
 import { memo, useMemo } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { useThumbnail } from '@/hooks/useThumbnail'
-import { usePreviewStore } from '@/stores/previewStore'
+import { usePreviewController } from '@/features/library/preview/PreviewController'
 
 /** 胶片条最多同时显示的缩略图数量 */
 const MAX_VISIBLE = 5
@@ -110,16 +110,16 @@ const FilmThumb = memo(function FilmThumb({ photoId, active, onClick }: FilmThum
 // ─────────────────────────────────────────────────────────
 
 export const Filmstrip = memo(function Filmstrip() {
-  const currentPhotoId  = usePreviewStore((s) => s.currentPhotoId)
-  const currentIndex    = usePreviewStore((s) => s.currentIndex)
-  const isUiHidden      = usePreviewStore((s) => s.isUiHidden)
-  const isFilmstrip     = usePreviewStore((s) => s.isFilmstripVisible)
-  const goTo            = usePreviewStore((s) => s.goTo)
-  // v3 fix: use previewStore.photoIds as the single source of truth
+  const currentPhotoId  = usePreviewController((s) => s.photoId)
+  const currentIndex    = usePreviewController((s) => s.index)
+  const isUiHidden      = usePreviewController((s) => s.isUiHidden)
+  const isFilmstrip     = usePreviewController((s) => s.isFilmstripVisible)
+  const goTo            = usePreviewController((s) => s.goTo)
+  // v3 fix: use the controller's orderedIds as the single source of truth.
   // This is set once at open() time and stays stable for the whole preview session.
   // Using photoStore.photos instead would cause index mismatches when the store
   // gets updated (pagination load / query invalidation) after preview opens.
-  const photoIds        = usePreviewStore((s) => s.photoIds)
+  const photoIds        = usePreviewController((s) => s.orderedIds)
 
   // ── 计算最多 MAX_VISIBLE 张的滑动窗口 ──────────────────
   //

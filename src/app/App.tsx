@@ -9,7 +9,7 @@
  *       <AppContent>               — 实际渲染树（可访问 Query/Store/ConfirmDialog）
  *         <AppShell>               — 三列布局骨架（侧边栏+工具栏+内容区）
  *         <AnimatePresence>        — 大图预览飞入/飞出动画容器
- *           <PhotoPreview>         — 条件渲染（previewStore.isOpen 控制）
+ *           <PhotoPreview>         — 条件渲染（PreviewController.isOpen 控制）
  *         <ContextMenu>            — 全局右键菜单（Portal）
  *         <Toast>                  — 全局通知（Portal）
  *
@@ -30,7 +30,10 @@ import { PhotoPreview } from '@/components/preview/PhotoPreview'
 import { Toast } from '@/components/common/Toast'
 import { ContextMenu } from '@/components/common/ContextMenu'
 import { ErrorBoundary } from '@/components/common/ErrorBoundary'
-import { usePreviewStore, selectIsPreviewOpen } from '@/stores/previewStore'
+import {
+  usePreviewController,
+  selectIsPreviewOpen,
+} from '@/features/library/preview/PreviewController'
 import { useTheme } from '@/hooks/useTheme'
 import { useEventBus } from '@/services/eventBus'
 
@@ -39,7 +42,7 @@ import { useEventBus } from '@/services/eventBus'
 // ─────────────────────────────────────────────────────────
 
 function AppContent() {
-  const isPreviewOpen = usePreviewStore(selectIsPreviewOpen)
+  const isPreviewOpen = usePreviewController(selectIsPreviewOpen)
 
   // ── 全局副作用（仅执行一次）──
   useTheme()      // 主题：读 settings → 注入 DOM class → 监听系统变化

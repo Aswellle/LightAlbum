@@ -29,7 +29,7 @@
 
 import { useEffect } from 'react'
 import { motion, type Variants } from 'framer-motion'
-import { usePreviewStore } from '@/stores/previewStore'
+import { usePreviewController } from '@/features/library/preview/PreviewController'
 import { PreviewImage } from './PreviewImage'
 import { PreviewToolbar } from './PreviewToolbar'
 import { Filmstrip } from './Filmstrip'
@@ -42,9 +42,9 @@ const backdropVariants: Variants = {
 }
 
 export function PhotoPreview() {
-  const currentPhotoId = usePreviewStore((s) => s.currentPhotoId)
-  const openedAt       = usePreviewStore((s) => s.openedAt)
-  const close          = usePreviewStore((s) => s.close)
+  const currentPhotoId = usePreviewController((s) => s.photoId)
+  const openedAt       = usePreviewController((s) => s.openedAt)
+  const close          = usePreviewController((s) => s.close)
 
   useEffect(() => {
     const original = document.body.style.overflow

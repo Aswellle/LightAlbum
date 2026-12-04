@@ -35,17 +35,17 @@ import {
 } from 'react'
 import { motion, AnimatePresence, type Variants } from 'framer-motion'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { convertFileSrc } from '@tauri-apps/api/core'
 import { useThumbnail, useThumbnailWithFallback, usePreloadThumbnails } from '@/hooks/useThumbnail'
 import { usePreviewGesture } from '@/hooks/usePreviewGesture'
 import {
-  usePreviewStore,
+  usePreviewController,
   selectDirection,
   selectHasNext,
   selectHasPrev,
   selectIsExifOpen,
   selectPhotoIds,
-} from '@/stores/previewStore'
+} from '@/features/library/preview/PreviewController'
+import { filePathToPreviewUrl, resolvePreviewSource } from '@/features/library/preview/previewSource'
 import { usePhotoStore } from '@/stores/photoStore'
 import { api } from '@/services/tauriIpc'
 import { Icon } from '@/components/common/Icon'
@@ -230,14 +230,21 @@ const ImageContent = memo(function ImageContent({
   })
 
   // Tauri asset:// 协议 URL → 浏览器直接读磁盘原文件
-  // convertFileSrc 自动处理平台差异（Windows: http://asset.localhost/... 等）
-  const originalUrl = photo?.filePath ? convertFileSrc(photo.filePath) : undefined
+  const originalUrl = photo?.filePath ? filePathToPreviewUrl(photo.filePath) : undefined
 
-  // 底图：缩略图。's' 在网格里通常已缓存 → 切换照片时立即可见；
-  // 'm' 更清晰，就绪后作为底图。两者都只是底图，原图加载完成后被覆盖。
+  // 底图：'s' 在网格里通常已缓存 → 切换照片时立即可见；
+  // 'm' 更清晰；'l'（1600px）就绪后作为预览级底图。原图加载完成后再覆盖。
   const { url: smallUrl } = useThumbnail(photoId, 's', 'high')
-  const { url: mediumUrl } = useThumbnailWithFallback(photoId, 'm')
-  const baseUrl = mediumUrl ?? smallUrl
+  const { url: fallbackUrl, currentSize } = useThumbnailWithFallback(photoId, 'm')
+  const largeUrl = currentSize === 'l' ? fallbackUrl ?? null : null
+  const mediumUrl = currentSize !== 'l' ? fallbackUrl ?? null : null
+
+  // ── V2 预览控制器：只有当前照片可以写共享的 source / loadingStage ──
+  const controllerPhotoId = usePreviewController((s) => s.photoId)
+  const isActive = controllerPhotoId === photoId
+  const controllerSource = usePreviewController((s) => s.source)
+  const setSource = usePreviewController((s) => s.setSource)
+  const setLoadingStage = usePreviewController((s) => s.setLoadingStage)
 
   // ── 元数据宽高（v5，不变）
   const photos   = usePhotoStore((s) => s.photos)
@@ -267,6 +274,45 @@ const ImageContent = memo(function ImageContent({
     }
     setOriginalLoaded(true)
   }, [onNaturalSizeChange])
+
+  // ── 把当前可用的最高质量图源写入控制器 ──
+  //   M 就绪 → thumbnail；L 就绪 → preview；原图 onLoad → original。
+  //   退场中的 ImageContent 不写共享状态，避免覆盖新照片的 source。
+  useEffect(() => {
+    if (!isActive) return
+
+    const next = resolvePreviewSource({
+      thumbnailM: mediumUrl ?? smallUrl ?? null,
+      previewL: largeUrl,
+      original: originalLoaded ? originalUrl ?? null : null,
+    })
+    setSource(next)
+    setLoadingStage(
+      next?.kind === 'original'
+        ? 'original'
+        : next?.kind === 'preview'
+        ? 'preview'
+        : next?.kind === 'thumbnail'
+        ? 'placeholder'
+        : 'none',
+    )
+  }, [
+    isActive,
+    mediumUrl,
+    smallUrl,
+    largeUrl,
+    originalLoaded,
+    originalUrl,
+    setSource,
+    setLoadingStage,
+  ])
+
+  // 底图 URL：优先用控制器当前 source（同一张照片时），否则退回本地缩略图。
+  // 原图层始终独立加载，source 到达 original 后底图淡出。
+  const baseUrl =
+    isActive && controllerSource && controllerSource.kind !== 'original'
+      ? controllerSource.url
+      : mediumUrl ?? smallUrl
 
   // 宽高比：元数据优先（立即），naturalSize 次之（onLoad 后）
   const displaySize = metaSize ?? naturalSize
@@ -305,7 +351,7 @@ const ImageContent = memo(function ImageContent({
   // ── 飞入 / 飞出（ADR-007）──
   // 关闭后覆盖层仍会挂载到退出动画结束，因此这里用 isOpen 翻转驱动「回飞」，
   // 不依赖变体名的继承语义（显式 initial/animate 更可预测）。
-  const isOpen = usePreviewStore((s) => s.isOpen)
+  const isOpen = usePreviewController((s) => s.isOpen)
   const [flyClosing, setFlyClosing] = useState(false)
   useEffect(() => {
     if (!isOpen) setFlyClosing(true)
@@ -387,21 +433,21 @@ const ImageContent = memo(function ImageContent({
 // ─────────────────────────────────────────────────────────
 
 export const PreviewImage = memo(function PreviewImage() {
-  const currentPhotoId = usePreviewStore((s) => s.currentPhotoId)
-  const direction      = usePreviewStore(selectDirection)
-  const hasNext        = usePreviewStore(selectHasNext)
-  const hasPrev        = usePreviewStore(selectHasPrev)
-  const next           = usePreviewStore((s) => s.next)
-  const prev           = usePreviewStore((s) => s.prev)
-  const isUiHidden     = usePreviewStore((s) => s.isUiHidden)
+  const currentPhotoId = usePreviewController((s) => s.photoId)
+  const direction      = usePreviewController(selectDirection)
+  const hasNext        = usePreviewController(selectHasNext)
+  const hasPrev        = usePreviewController(selectHasPrev)
+  const next           = usePreviewController((s) => s.next)
+  const prev           = usePreviewController((s) => s.prev)
+  const isUiHidden     = usePreviewController((s) => s.isUiHidden)
   // 信息面板是覆盖层，打开时箭头需向左让出面板宽度，避免叠在面板上
-  const isExifOpen     = usePreviewStore(selectIsExifOpen)
+  const isExifOpen     = usePreviewController(selectIsExifOpen)
   const arrowOffset    = isExifOpen ? 'calc(var(--la-exif-panel-w) + 20px)' : '20px'
 
   // ── 相邻照片预取 ─────────────────────────────────────────────
   // 方向键连按时，下一张的 'm' 缩略图底图与 ['photo', id]（原图路径）都已在手，
   // 切过去即是完整画面，而不是「先放大一张缩略图再等原图」。
-  const photoIds    = usePreviewStore(selectPhotoIds)
+  const photoIds    = usePreviewController(selectPhotoIds)
   const queryClient = useQueryClient()
 
   const neighborKey = useMemo(() => {
@@ -429,7 +475,7 @@ export const PreviewImage = memo(function PreviewImage() {
 
   // 飞入几何的数据源（几何本身在容器测量之后计算，见下方 flyFrom）
   const photos     = usePhotoStore((s) => s.photos)
-  const sourceRect = usePreviewStore((s) => s.sourceRect)
+  const sourceRect = usePreviewController((s) => s.sourceRect)
 
   const [showHud, setShowHud]   = useState(false)
   const [hovering, setHovering] = useState(false)

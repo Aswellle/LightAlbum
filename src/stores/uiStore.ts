@@ -14,7 +14,7 @@
  * 不在此 store 的内容：
  *   - 照片数据 → photoStore
  *   - 选中态   → selectionStore
- *   - 预览态   → previewStore
+ *   - 预览态   → PreviewController（src/features/library/preview）
  *   - 布局偏好 → layoutStore
  */
 
