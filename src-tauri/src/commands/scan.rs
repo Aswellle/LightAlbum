@@ -37,6 +37,7 @@ use crate::error::AppError;
 use crate::metadata::{exif as exif_meta, hasher};
 use crate::scanner::{differ, walker::FileWalker};
 use crate::state::{AppState, DbPool, ScanStatus};
+use crate::thumbnail::pipeline;
 use rayon::prelude::*;
 use serde::Serialize;
 use std::path::PathBuf;
@@ -164,6 +165,10 @@ pub async fn import_scan(
     };
 
     let db = state.db.clone();
+    // 扫描完成后统一补排缩略图：扫描本身只索引 DB，不会为屏幕外的照片
+    // 触发 thumbnail_get_path，因此必须在扫描结束后主动入队，否则新增照片
+    // 要等到用户滚动到它时才开始生成缩略图。
+    let pipeline = state.pipeline.lock().unwrap().clone();
     let scan_status = Arc::clone(&state.scan_status);
     let app_clone = app.clone();
     let path_clone = path.clone();
@@ -172,7 +177,10 @@ pub async fn import_scan(
     // Bugfix-C：run_scan 是纯同步函数（BatchIterator 非 Send，不能跨 .await）
     // 通过 spawn_blocking 在独立线程池执行，不阻塞 tokio 工作线程
     tokio::task::spawn_blocking(move || {
-        run_scan(db, scan_status, app_clone, path_clone, task_clone);
+        run_scan(db.clone(), scan_status, app_clone, path_clone, task_clone);
+        if let Some(pipeline) = pipeline {
+            pipeline::enqueue_pending_all(&pipeline, &db);
+        }
     });
 
     Ok(initial_progress)
