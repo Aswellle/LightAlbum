@@ -19,6 +19,8 @@ import { useCallback, memo, useMemo } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { useQueryClient } from '@tanstack/react-query'
 import { usePhotoStore, selectPhotos } from '@/stores/photoStore'
+import { useCollectionStore, selectFacadeCollection } from '@/stores/collectionStore'
+import { VirtualPhotoGrid } from '@/features/library/grid/VirtualPhotoGrid'
 import {
   useSelectionStore,
   selectSelectedIds,
@@ -27,7 +29,6 @@ import {
 } from '@/stores/selectionStore'
 import { useConfirmDialog } from '@/components/common/ConfirmDialog'
 import { usePhotoQuery } from '@/hooks/usePhotoQuery'
-import { VirtualGrid } from '@/components/grid/VirtualGrid'
 import { Icon } from '@/components/common/Icon'
 import { api } from '@/services/tauriIpc'
 import { toast } from '@/stores/uiStore'
@@ -386,10 +387,11 @@ function TrashEmptyState() {
 
 export function TrashView() {
   const { isLoading, isSynced, viewKey, loadMore, hasMore } = usePhotoQuery()
-  const photos = usePhotoStore(selectPhotos)
+  const collection = useCollectionStore(selectFacadeCollection)
   // 空态只在「内容已对应当前视图 + 确实没有照片 + 不在加载中」时出现，
   //       否则进入回收站视图会先闪一下空态
-  const isEmpty = isSynced && !isLoading && photos.length === 0
+  const isEmpty =
+    isSynced && !isLoading && (collection?.orderedIds.length ?? 0) === 0
 
   return (
     <div style={{ height: '100%', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
@@ -398,7 +400,8 @@ export function TrashView() {
         {isEmpty ? (
           <TrashEmptyState />
         ) : (
-          <VirtualGrid
+          <VirtualPhotoGrid
+            collection={collection}
             isLoading={isLoading}
             isSynced={isSynced}
             viewKey={viewKey}
