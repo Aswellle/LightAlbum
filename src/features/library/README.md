@@ -19,14 +19,14 @@
 | `hooks/usePhotoCollection.ts` | 独立查询 → 归一化写入 `collectionStore`（当前生产路径未使用；生产数据由 `usePhotoData` / `useTagPhotoQuery` 写入 facade 集合） |
 | `hooks/usePhotoEntity.ts` | 单实体订阅（避免整表重渲染） |
 | `hooks/useVirtualCollection.ts` | 可见范围计算（行/偏移/总高），支持 `resetKey` 滚动复位 |
-| `hooks/useWaterfallLayout.ts` | 瀑布流布局状态封装，按 `collection.epoch` 区分重建与增量追加 |
+| `hooks/useWaterfallLayout.ts` | 瀑布流布局状态封装，按 `collection.epoch` 区分重建与增量追加，并输出可见/中心 ID 供缩略图分层调度 |
 | `layout/fixedGridLayout.ts` | 固定网格布局算法（几何与现役 `VirtualGrid` 对齐） |
 | `layout/waterfallLayout.ts` | 贪心最短列瀑布流算法 + `globalIndex` 映射 |
 | `layout/spatialIndex.ts` | 可见项空间索引 |
 | `layout/layout.worker.ts` | 布局 worker（**尚未被实例化**：仓库内没有 `new Worker(...)`） |
 | `layout/types.ts` | 布局类型 |
 | `preview/PreviewController.ts` | 预览状态机（打开/切换/关闭、飞入矩形、信息面板、胶片条、UI 隐藏、缩放、图源阶段）——生产预览的唯一状态源 |
-| `preview/previewSource.ts` | 预览图源解析（M 缩略图 → L/XL → original 阶梯；HEIC/RAW/TIFF 只到 L） |
+| `preview/previewSource.ts` | 预览图源解析（M 缩略图 → L/XL → original 阶梯；原图仅在放大后加载，HEIC/RAW/TIFF 只到 L） |
 
 ## 与现状的关系
 
