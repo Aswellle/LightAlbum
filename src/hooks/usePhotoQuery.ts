@@ -28,11 +28,19 @@ import { useLayoutStore, selectSortBy, selectSortAsc } from '@/stores/layoutStor
 import { useSelectionStore } from '@/stores/selectionStore'
 import { viewStateToFilter } from '@/types/layout'
 import { usePhotoCollection } from '@/features/library/hooks/usePhotoCollection'
-import type { UsePhotoDataResult } from './usePhotoData'
 import { AlbumContext } from '@/components/album/AlbumView'
 import { isIpcError, type PhotoFilter } from '@/types/ipc'
 
-export type { UsePhotoDataResult as UsePhotoQueryResult }
+export interface UsePhotoQueryResult {
+  isLoading: boolean
+  isFetchingMore: boolean
+  hasMore: boolean
+  totalCount: number
+  loadMore: () => void
+  error: Error | null
+  viewKey: string
+  isSynced: boolean
+}
 
 export interface UsePhotoQueryOptions {
   /**
@@ -42,7 +50,7 @@ export interface UsePhotoQueryOptions {
   enabled?: boolean
 }
 
-export function usePhotoQuery(options?: UsePhotoQueryOptions): UsePhotoDataResult {
+export function usePhotoQuery(options?: UsePhotoQueryOptions): UsePhotoQueryResult {
   const enabled        = (options?.enabled ?? true)
   const currentView    = useUiStore(selectCurrentView)
   const sortBy         = useLayoutStore(selectSortBy)
