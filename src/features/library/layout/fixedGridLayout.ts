@@ -18,6 +18,11 @@ const GROUP_HEADER_HEIGHT = 44 // px，与旧版一致
  * 构建轻量布局索引
  *
  * 仅保存 section 级别的累积信息，不创建 row 对象。
+ *
+ * 行间距与现役 VirtualGrid 保持一致：照片行自身高 `itemSize + gap`，
+ * 行与行之间再留一个 `gap`（渲染时表现为 row 的 marginBottom），
+ * 因此纵向步进是 `itemSize + 2 * gap`。totalHeight 只累计行间间距，
+ * 不包含最后一行的尾部 margin。
  */
 export function createFixedGridIndex(
   sections: SectionMeta[],
@@ -25,6 +30,7 @@ export function createFixedGridIndex(
 ): FixedGridIndex {
   const { columns, itemSize, gap } = config
   const rowHeight = itemSize + gap
+  const rowPitch = rowHeight + gap
 
   const headerHeight = GROUP_HEADER_HEIGHT
 
@@ -46,7 +52,10 @@ export function createFixedGridIndex(
     sectionPrefixOffsets.push(totalHeight)
 
     totalRows += sectionRows
-    totalHeight += headerHeight + photoRows * rowHeight
+    totalHeight +=
+      headerHeight +
+      photoRows * rowHeight +
+      Math.max(0, photoRows - 1) * gap
   }
 
   // ── 二分查找：offset → section index ──
@@ -85,7 +94,7 @@ export function createFixedGridIndex(
     }
     // 命中 photo row
     const photoRowOffset = secOffset - headerHeight
-    const photoRowIdx = Math.floor(photoRowOffset / rowHeight)
+    const photoRowIdx = Math.floor(photoRowOffset / rowPitch)
     const maxPhotoRows = sectionRowCounts[secIdx] - 1
     return secStartRow + 1 + Math.min(photoRowIdx, maxPhotoRows - 1)
   }
@@ -101,7 +110,7 @@ export function createFixedGridIndex(
       return sectionPrefixOffsets[secIdx]
     }
     // photo row
-    return sectionPrefixOffsets[secIdx] + headerHeight + (rowInSection - 1) * rowHeight
+    return sectionPrefixOffsets[secIdx] + headerHeight + (rowInSection - 1) * rowPitch
   }
 
 
