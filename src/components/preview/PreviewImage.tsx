@@ -52,7 +52,8 @@ import {
   shouldLoadOriginal,
   supportsOriginalPreview,
 } from '@/features/library/preview/previewSource'
-import { usePhotoStore } from '@/stores/photoStore'
+import { usePhotoEntityStore } from '@/stores/photoEntityStore'
+import { usePhotoEntity } from '@/features/library/hooks/usePhotoEntity'
 import { api } from '@/services/tauriIpc'
 import { Icon } from '@/components/common/Icon'
 
@@ -193,10 +194,8 @@ function calcFitDimensions(cw: number, ch: number, nw: number, nh: number) {
 // ─────────────────────────────────────────────────────────
 
 function getPhotoDisplaySize(
-  photoId: string,
-  photos: Array<{ id: string; width: number; height: number; orientation: number }>,
+  photo: { width: number; height: number; orientation: number } | null | undefined,
 ): { w: number; h: number } | null {
-  const photo = photos.find((p) => p.id === photoId)
   if (!photo || !photo.width || !photo.height) return null
   const { width, height, orientation } = photo
   // orientation 5-8：传感器横拍，显示时宽高互换
@@ -269,8 +268,8 @@ const ImageContent = memo(function ImageContent({
   const setLoadingStage = usePreviewController((s) => s.setLoadingStage)
 
   // ── 元数据宽高（v5，不变）
-  const photos   = usePhotoStore((s) => s.photos)
-  const metaSize = getPhotoDisplaySize(photoId, photos)
+  const entity   = usePhotoEntity(photoId)
+  const metaSize = getPhotoDisplaySize(entity)
 
   const [naturalSize, setNaturalSize] = useState<{ w: number; h: number } | null>(null)
   const [originalLoaded, setOriginalLoaded] = useState(false)
@@ -516,7 +515,6 @@ export const PreviewImage = memo(function PreviewImage() {
   }, [neighborIds, queryClient])
 
   // 飞入几何的数据源（几何本身在容器测量之后计算，见下方 flyFrom）
-  const photos     = usePhotoStore((s) => s.photos)
   const sourceRect = usePreviewController((s) => s.sourceRect)
 
   const [showHud, setShowHud]   = useState(false)
@@ -544,7 +542,9 @@ export const PreviewImage = memo(function PreviewImage() {
     if (!sourceRect || !currentPhotoId || direction !== 0) return null
     const { w: cw, h: ch, left, top } = containerSize
     if (!cw || !ch) return null
-    const meta = getPhotoDisplaySize(currentPhotoId, photos)
+    const meta = getPhotoDisplaySize(
+      usePhotoEntityStore.getState().byId[currentPhotoId],
+    )
     const fit  = meta ? calcFitDimensions(cw, ch, meta.w, meta.h) : null
     if (!fit) return null
 
@@ -557,7 +557,7 @@ export const PreviewImage = memo(function PreviewImage() {
       y:     sourceRect.y + sourceRect.height / 2 - (top  + ch / 2),
       scale,
     }
-  }, [sourceRect, currentPhotoId, direction, containerSize, photos])
+  }, [sourceRect, currentPhotoId, direction, containerSize])
 
   useEffect(() => {
     if (scale === 1) { setShowHud(false); return }

@@ -49,7 +49,11 @@ import {
   selectSelectedCount,
   selectIsSelectionMode,
 } from '@/stores/selectionStore'
-import { usePhotoStore, selectPhotos } from '@/stores/photoStore'
+import { usePhotoEntityStore } from '@/stores/photoEntityStore'
+import {
+  patchPhotoInStores,
+  removePhotosFromStores,
+} from '@/data/photos/photoMutations'
 import { api } from '@/services/tauriIpc'
 import { toast } from '@/stores/uiStore'
 import type { AlbumSummary } from '@/types/album'
@@ -266,9 +270,7 @@ export const BatchActionBar = memo(function BatchActionBar({ allIds, totalCount 
   const clearSelection    = useSelectionStore((s) => s.clearSelection)
   const exitSelectionMode = useSelectionStore((s) => s.exitSelectionMode)
 
-  const photos       = usePhotoStore(selectPhotos)
-  const updatePhoto  = usePhotoStore((s) => s.updatePhoto)
-  const removePhotos = usePhotoStore((s) => s.removePhotos)
+  const entities = usePhotoEntityStore((s) => s.byId)
 
   const queryClient    = useQueryClient()
   const confirm        = useConfirmDialog()
@@ -283,7 +285,7 @@ export const BatchActionBar = memo(function BatchActionBar({ allIds, totalCount 
 
   const selectedArr = useMemo(() => [...selectedIds], [selectedIds])
   const allFavorited = selectedArr.length > 0 &&
-    selectedArr.every((id: string) => photos.find((p) => p.id === id)?.isFavorite === true)
+    selectedArr.every((id: string) => entities[id]?.isFavorite === true)
 
   const isAllSelected = selectedCount === allIds.length && allIds.length > 0
 
@@ -291,8 +293,8 @@ export const BatchActionBar = memo(function BatchActionBar({ allIds, totalCount 
   const handleFavorite = useCallback(async (value: boolean) => {
     if (selectedArr.length === 0) return
     // Phase-D：乐观更新 store（即时响应 UI）
-    const prev = selectedArr.map((id: string) => ({ id, isFavorite: photos.find((p) => p.id === id)?.isFavorite ?? false }))
-    selectedArr.forEach((id: string) => updatePhoto(id, { isFavorite: value }))
+    const prev = selectedArr.map((id: string) => ({ id, isFavorite: entities[id]?.isFavorite ?? false }))
+    selectedArr.forEach((id: string) => patchPhotoInStores(id, { isFavorite: value }))
 
     try {
       // Phase-D：改用 setFavoriteBatch —— 后端原子写一条 "favorite_batch" undo_log，
@@ -312,11 +314,11 @@ export const BatchActionBar = memo(function BatchActionBar({ allIds, totalCount 
       // Fix: refresh sidebar stats after batch favorite toggle
       queryClient.invalidateQueries({ queryKey: ['stats'] })
     } catch {
-      prev.forEach(({ id, isFavorite }: { id: string; isFavorite: boolean }) => updatePhoto(id, { isFavorite }))
+      prev.forEach(({ id, isFavorite }: { id: string; isFavorite: boolean }) => patchPhotoInStores(id, { isFavorite }))
 
       toast.error('操作失败，请重试')
     }
-  }, [selectedArr, photos, updatePhoto, queryClient])
+  }, [selectedArr, entities, queryClient])
 
   const handleDelete = useCallback(async () => {
     if (selectedArr.length === 0) return
@@ -327,7 +329,7 @@ export const BatchActionBar = memo(function BatchActionBar({ allIds, totalCount 
     if (!ok) return
     try {
       await api.photos.delete(selectedArr)
-      removePhotos(selectedArr)
+      removePhotosFromStores(selectedArr)
       exitSelectionMode()
       queryClient.invalidateQueries({ queryKey: ['photos'] })
       toast.success(`已移入回收站`, {
@@ -339,7 +341,7 @@ export const BatchActionBar = memo(function BatchActionBar({ allIds, totalCount 
         },
       })
     } catch { toast.error('删除失败，请重试') }
-  }, [selectedArr, totalCount, exitSelectionMode, removePhotos, queryClient, confirm])
+  }, [selectedArr, totalCount, exitSelectionMode, queryClient, confirm])
 
   const handleSelectAll = useCallback(() => {
     if (isAllSelected) { clearSelection() } else { selectAll(allIds) }

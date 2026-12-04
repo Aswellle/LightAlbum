@@ -23,8 +23,8 @@ import { useTagPhotoQuery } from '@/hooks/useTagPhotoQuery'  // Fix: tag search
 import { useKeyboard } from '@/hooks/useKeyboard'
 import { useLayoutStore, selectMode } from '@/stores/layoutStore'
 
-import { usePhotoStore } from '@/stores/photoStore'
 import { useCollectionStore, selectFacadeCollection } from '@/stores/collectionStore'
+import { removePhotosFromStores } from '@/data/photos/photoMutations'
 import { useSelectionStore } from '@/stores/selectionStore'
 import { useConfirmDialog } from '@/components/common/ConfirmDialog'
 import { api } from '@/services/tauriIpc'
@@ -44,11 +44,10 @@ export function PhotoGrid() {
   const clearSelection = useSelectionStore((s) => s.clearSelection)
   const endDragSelect  = useSelectionStore((s) => s.endDragSelect)   // v2 新增
   const disarmPointerGesture = useSelectionStore((s) => s.disarmPointerGesture)
-  const removePhotos   = usePhotoStore((s) => s.removePhotos)
   const confirm        = useConfirmDialog()
   const queryClient    = useQueryClient()
 
-  // ── 数据查询（同步到 photoStore）──
+  // ── 数据查询（写入规范化集合 store）──
   // Fix: 标签视图使用专用查询 hook，普通视图走 usePhotoQuery
   // 标签视图下禁用基础查询 —— 否则它会以「全部照片」覆盖标签结果，
   //       两个写入方竞争同一个 store 会让内容来回跳变（筛选时闪烁的根因之一）
@@ -98,7 +97,7 @@ export function PhotoGrid() {
 
     try {
       await api.photos.delete(ids)
-      removePhotos(ids)
+      removePhotosFromStores(ids)
       clearSelection()
       queryClient.invalidateQueries({ queryKey: ['photos'] })
       toast.success(`已移入回收站`, {
@@ -112,7 +111,7 @@ export function PhotoGrid() {
     } catch {
       toast.error('删除失败')
     }
-  }, [confirm, removePhotos, clearSelection, queryClient])
+  }, [confirm, clearSelection, queryClient])
 
   useEffect(() => {
     document.addEventListener('grid:delete-selected', handleDeleteSelected)
