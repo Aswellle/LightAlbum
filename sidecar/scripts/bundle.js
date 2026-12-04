@@ -12,6 +12,8 @@
 //                  pkg/所有版本均接受明确的入口文件，无需 "bin" 字段。
 //            同时：通过 --options 传入 sharp asset 目录，
 //                  确保 libvips 原生库被正确嵌入。
+//   v2.0.4  兼容 sharp 0.32 的版本化 vendor 目录；依赖固定为 0.32.6
+//            （sharp 0.33 改为 @img/sharp-* 预编译布局，pkg 无法内嵌其 .node）
 //   v2.0.3  修复 BIN_DIR 路径多跳一级（../../ → ../）
 //            修复 sharp 原生库 Warning：pkg 无法内嵌 .node/.dll，
 //            编译完成后自动将以下两个目录复制到 BIN_DIR 同级：
@@ -129,6 +131,30 @@ function checkPrereqs() {
   return process.platform === 'win32' ? 'pkg.cmd' : 'pkg';
 }
 
+// ── 查找 sharp vendor 库目录 ───────────────────────────────
+//
+// sharp 0.32 把 libvips 放在 vendor/<libvips 版本>/<platform>-<arch>/lib，
+// 旧脚本硬编码 vendor/lib，导致 Linux/macOS 构建漏拷 libvips 动态库。
+// 这里同时兼容两种布局，并返回实际存在的目录。
+
+function findVendorLib() {
+  const vendorRoot = path.join(ROOT_DIR, 'node_modules', 'sharp', 'vendor');
+  const legacy     = path.join(vendorRoot, 'lib');
+  if (fs.existsSync(legacy)) return legacy;
+  if (!fs.existsSync(vendorRoot)) return null;
+
+  for (const version of fs.readdirSync(vendorRoot, { withFileTypes: true })) {
+    if (!version.isDirectory()) continue;
+    const versionDir = path.join(vendorRoot, version.name);
+    for (const platform of fs.readdirSync(versionDir, { withFileTypes: true })) {
+      if (!platform.isDirectory()) continue;
+      const candidate = path.join(versionDir, platform.name, 'lib');
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
 // ── 打包单个平台 ──────────────────────────────────────────
 
 function buildTarget(platformKey, pkgBin) {
@@ -221,14 +247,14 @@ function buildTarget(platformKey, pkgBin) {
       label: 'sharp/build/Release',
     },
     {
-      src:  path.join(ROOT_DIR, 'node_modules', 'sharp', 'vendor', 'lib'),
+      src:  findVendorLib(),
       dest: path.join(BIN_DIR,  'sharp', 'vendor', 'lib'),
       label: 'sharp/vendor/lib',
     },
   ];
 
   for (const lib of sharpLibs) {
-    if (fs.existsSync(lib.src)) {
+    if (lib.src && fs.existsSync(lib.src)) {
       copyDirSync(lib.src, lib.dest);
       const fileCount = countFiles(lib.dest);
       console.log(`    📁 Copied: ${lib.label} (${fileCount} files)`);
@@ -276,7 +302,7 @@ function main() {
     requestedPlatforms = [detectCurrentPlatform()];
   }
 
-  console.log('\n🔧  LightAlbum Sharp Sidecar Builder (v2.0.3)');
+  console.log('\n🔧  LightAlbum Sharp Sidecar Builder (v2.0.4)');
   console.log(`    Platforms: ${requestedPlatforms.join(', ')}`);
   console.log(`    Node:      ${process.version}`);
   console.log(`    Root dir:  ${ROOT_DIR}`);
