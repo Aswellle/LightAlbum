@@ -28,6 +28,8 @@ export interface LayoutAppendRequest {
     newIds: string[]
     entities: Record<string, PhotoEntity>
     generation: number
+    /** newIds[0] 在 orderedIds 中的全局索引 */
+    baseIndex: number
   }
 }
 
@@ -46,6 +48,7 @@ export interface LayoutResult {
     count: number
     generation: number
     columnItems: number[][]
+    globalIndex: ArrayBuffer
   }
 }
 
@@ -65,9 +68,9 @@ ctx.onmessage = (e: MessageEvent<WorkerRequest>) => {
     sendResult(msg.requestId)
   } else if (msg.type === 'append') {
     if (!currentState) return
-    const { newIds, entities, generation } = msg.payload
+    const { newIds, entities, generation, baseIndex } = msg.payload
     const entityLookup = (id: string) => entities[id]
-    currentState = appendInWorker(currentState, newIds, entityLookup, generation)
+    currentState = appendInWorker(currentState, newIds, entityLookup, generation, baseIndex)
     sendResult(msg.requestId)
   }
 }
@@ -77,6 +80,7 @@ function appendInWorker(
   newIds: string[],
   entityLookup: (id: string) => PhotoEntity | undefined,
   generation: number,
+  baseIndex: number,
 ): WaterfallLayoutState {
   if (newIds.length === 0) return state
 
@@ -88,14 +92,17 @@ function appendInWorker(
     const newY = new Float32Array(newCap)
     const newW = new Float32Array(newCap)
     const newH = new Float32Array(newCap)
+    const newGI = new Int32Array(newCap)
     newX.set(state.x)
     newY.set(state.y)
     newW.set(state.width)
     newH.set(state.height)
+    newGI.set(state.globalIndex)
     state.x = newX
     state.y = newY
     state.width = newW
     state.height = newH
+    state.globalIndex = newGI
   }
 
   const { columnHeights, columnItems } = state
@@ -126,6 +133,7 @@ function appendInWorker(
     state.y[idx] = y
     state.width[idx] = state.columnWidth
     state.height[idx] = itemHeight
+    state.globalIndex[idx] = baseIndex + i
 
     const col = columnItems[minCol]
     if (col) col.push(idx)
@@ -147,6 +155,7 @@ function sendResult(requestId: number): void {
   const yBuf = state.y.slice(0, state.count).buffer
   const wBuf = state.width.slice(0, state.count).buffer
   const hBuf = state.height.slice(0, state.count).buffer
+  const giBuf = state.globalIndex.slice(0, state.count).buffer
 
   const result: WorkerResponse = {
     type: 'result',
@@ -161,8 +170,9 @@ function sendResult(requestId: number): void {
       count: state.count,
       generation: state.generation,
       columnItems: state.columnItems.map((col) => [...col]),
+      globalIndex: giBuf,
     },
   }
 
-  ctx.postMessage(result, [xBuf, yBuf, wBuf, hBuf])
+  ctx.postMessage(result, [xBuf, yBuf, wBuf, hBuf, giBuf])
 }
