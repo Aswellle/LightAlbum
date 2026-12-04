@@ -72,8 +72,13 @@ pub fn generate_thumbnails_pair_from_image(
     img: &DynamicImage,
     quality: u8,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
+    // 相机内嵌预览可能高达数千万像素；直接对原图做 Lanczos 缩放会占用
+    // 大量 CPU。先用 box filter 快速缩到目标尺寸的 2 倍以内，再走原有的
+    // Lanczos 裁切，视觉差异很小，但大图会快一个数量级。
+    let prepared = downscale_before_resize(img, ThumbSize::M.pixels());
+
     // S/M 均用 cover（正方形），网格视图需要统一尺寸
-    let medium = resize_cover(img, ThumbSize::M.pixels());
+    let medium = resize_cover(&prepared, ThumbSize::M.pixels());
     let small = resize_cover(&medium, ThumbSize::S.pixels());
 
     let bytes_m = encode_webp(&medium, quality)?;
@@ -88,11 +93,21 @@ pub fn generate_thumbnail_from_image(
     size: ThumbSize,
     quality: u8,
 ) -> Result<Vec<u8>> {
+    let prepared = downscale_before_resize(img, size.pixels());
     let resized = match size {
-        ThumbSize::L => resize_contain(img, size.pixels()), // 修复：L 用 contain
-        _ => resize_cover(img, size.pixels()),              // S/M 保持 cover（正方形）
+        ThumbSize::L => resize_contain(&prepared, size.pixels()), // 修复：L 用 contain
+        _ => resize_cover(&prepared, size.pixels()),              // S/M 保持 cover（正方形）
     };
     encode_webp(&resized, quality)
+}
+
+/// 对超大图先做一次快速 box-filter 预缩放，避免 Lanczos 直接处理数千万像素。
+fn downscale_before_resize(img: &DynamicImage, target: u32) -> DynamicImage {
+    let limit = target.saturating_mul(2);
+    if img.width() <= limit && img.height() <= limit {
+        return img.clone();
+    }
+    img.thumbnail(limit, limit)
 }
 
 // ─────────────────────────────────────────────────────────
