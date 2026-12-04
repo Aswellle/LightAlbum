@@ -28,3 +28,10 @@ Photo grid requires two things that pull in opposite directions:
 - **Good**: `updatePhoto` is O(1) even for 100K+ photo lists.
 - **Bad**: Two sources of truth require careful sync. `usePhotoQuery` must call `photoStore.reset()` before switching views to prevent stale data flash.
 - **Bad**: New developers must understand both layers. This ADR explains why.
+
+## Later revision (2026-12)
+
+The compatibility facade `photoStore`, `usePhotoData` and `useVirtualGrid`
+have been removed. `photoEntityStore` (`byId`) plus `collectionStore`
+(`orderedIds` / `sections`) are now the only client-side photo state; all
+consumers read them directly.

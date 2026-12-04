@@ -43,3 +43,10 @@ Measured causes (all of them painted at least one wrong frame):
 - **Bad**: state synchronisation now depends on `useLayoutEffect` ordering. A future writer that mutates `photoStore` from a post-paint effect reintroduces flicker; new data sources must follow rule 1–3.
 - **Bad**: view switches are instantaneous — there is no transition animation to soften genuinely slow loads. The skeleton (same geometry as the real grid) is the only loading affordance.
 - **Enforcement**: `src/data/events/eventRouter.ts` and `src/hooks/usePhotoData.ts` encode the refetch and single-writer rules; `tests/e2e/flicker.spec.ts` fails any run that paints an intermediate frame (empty state, blank slice, or a skeleton over existing photos).
+
+## Later revision (2026-12)
+
+`usePhotoData` and `photoStore` have been removed. The single-writer rule is
+now implemented by `src/features/library/hooks/usePhotoCollection.ts`
+(normal views) and `src/hooks/useTagPhotoQuery.ts` (tag views), both writing
+`photoEntityStore` + `collectionStore` from a pre-paint `useLayoutEffect`.
