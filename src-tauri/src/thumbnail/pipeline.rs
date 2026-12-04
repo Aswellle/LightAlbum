@@ -4,37 +4,48 @@
 //
 // 架构（对应架构文档 §4.1 Phase 3）：
 //
-//   前端 thumbnail_request IPC
+//   前端 thumbnail_request / thumbnail_get_path IPC
 //       ↓
 //   PipelineTask（优先级 + photo_id + 路径）
-//       ↓ crossbeam_channel::Sender
-//   工作线程（rayon::ThreadPool）
-//       ↓ encoder::generate_thumbnails_pair / sidecar::request_thumbnails
-//   写入磁盘 → 更新 DB → 发送 thumb:ready 事件
+//       ↓
+//   三条独立队列（常规 / RAW / Sidecar）
+//       ↓
+//   常规：rayon 线程池；RAW：少量并行 worker（rawler 显影仍串行）；
+//   Sidecar：单线程串行队列
+//       ↓
+//   写入磁盘 → 更新 DB → 发送 thumb:ready / thumb:failed 事件
+//
+// 为什么分三条队列：
+//   RAW 解码（rawler）和 HEIC/AVIF 解码（Sharp sidecar）是慢操作，
+//   而且 RAW 的显影路径需要串行以避免大内存峰值。如果把它们和普通 JPEG
+//   共用一个 4 线程池，4 个 worker 会全部阻塞在慢格式上，导致网格里
+//   本来几十毫秒就能完成的 JPEG 缩略图也长时间不出现。
 //
 // 优先级策略：
 //   High   — 视口中心区域（用户当前在看）
 //   Normal — overscan 区域（即将滚入）
 //   Low    — 后台批量补全
 //
-// Round-6（F-13）：dispatcher busy-wait sleep(20ms) → select! + recv_blocking()
+// 优先级提升：
+//   后台补全以 Low 入队后，如果用户滚动到该照片，前端会以 High 再次请求。
+//   队列会从 Low 队列中取出同一个任务并放到 High 队列，而不是因为
+//   “已在队列中”直接丢弃——否则可见区域会被后台任务堵住。
 //
 // 并发控制：
-//   - rayon 线程数 = min(CPU核数, 4)，避免影响 UI 线程
-//   - 同一 photo_id 入队去重（pending_set）
-//   - 队列上限 10000 条，超出时丢弃 Low 优先级任务
+//   - 同一 photo_id 入队去重（pending map）
+//   - 每条格式队列最多 10000 个任务，超出时丢弃新的低优先级任务
+//   - L 尺寸请求如果在 S/M 任务运行期间到达，会延迟到当前任务结束后补生成
 
 use crate::db;
 use crate::error::{AppError, Result};
 use crate::thumbnail::{
     self, cache::SharedCache, encoder, raw_preview, sidecar::SidecarHandle, ThumbSize,
 };
-use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 // ─────────────────────────────────────────────────────────
@@ -49,6 +60,16 @@ pub enum Priority {
     Low,    // 后台补全
 }
 
+impl Priority {
+    fn rank(self) -> u8 {
+        match self {
+            Priority::High => 0,
+            Priority::Normal => 1,
+            Priority::Low => 2,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PipelineTask {
     pub photo_id: String,
@@ -60,24 +81,197 @@ pub struct PipelineTask {
 }
 
 // ─────────────────────────────────────────────────────────
-//  ThumbnailPipeline
+//  单条优先级队列
 // ─────────────────────────────────────────────────────────
 
 const QUEUE_CAP: usize = 10_000;
 const WEBP_QUALITY: u8 = 85;
 
+#[derive(Debug, Clone, Copy)]
+struct PendingTask {
+    priority: Priority,
+    /// false = 已出队，正在 worker 中执行
+    queued: bool,
+    need_large: bool,
+}
+
+#[derive(Default)]
+struct LaneInner {
+    high: VecDeque<PipelineTask>,
+    normal: VecDeque<PipelineTask>,
+    low: VecDeque<PipelineTask>,
+    pending: HashMap<String, PendingTask>,
+    /// S/M 任务运行期间收到 L 请求时暂存，任务结束后自动补生成
+    deferred_large: HashMap<String, PipelineTask>,
+}
+
+impl LaneInner {
+    fn queue_mut(&mut self, priority: Priority) -> &mut VecDeque<PipelineTask> {
+        match priority {
+            Priority::High => &mut self.high,
+            Priority::Normal => &mut self.normal,
+            Priority::Low => &mut self.low,
+        }
+    }
+
+    fn pop(&mut self) -> Option<PipelineTask> {
+        if let Some(task) = self.high.pop_front() {
+            return Some(task);
+        }
+        if let Some(task) = self.normal.pop_front() {
+            return Some(task);
+        }
+        self.low.pop_front()
+    }
+}
+
+struct TaskLane {
+    inner: Mutex<LaneInner>,
+    ready: Condvar,
+}
+
+impl TaskLane {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(LaneInner::default()),
+            ready: Condvar::new(),
+        }
+    }
+
+    /// 入队或提升优先级。返回 true 表示任务被加入/重新排序。
+    fn enqueue(&self, task: PipelineTask) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+
+        if let Some(existing) = inner.pending.get(&task.photo_id).copied() {
+            if !existing.queued {
+                // 正在执行：如果它不需要 L，而这次请求需要 L，记下来等当前任务结束。
+                if task.need_large && !existing.need_large {
+                    inner.deferred_large.insert(task.photo_id.clone(), task);
+                }
+                return false;
+            }
+
+            let higher_priority = task.priority.rank() < existing.priority.rank();
+            let needs_large = task.need_large && !existing.need_large;
+            if !higher_priority && !needs_large {
+                return false;
+            }
+
+            // 从旧队列中取出同一个任务，合并优先级 / L 需求后放回对应队列。
+            let old_queue = inner.queue_mut(existing.priority);
+            let Some(position) = old_queue
+                .iter()
+                .position(|queued| queued.photo_id == task.photo_id)
+            else {
+                // 状态不一致（理论上不会发生）：当成正在执行，等待本轮完成。
+                return false;
+            };
+            let mut queued = old_queue.remove(position).expect("position checked");
+            if higher_priority {
+                queued.priority = task.priority;
+            }
+            if task.need_large {
+                queued.need_large = true;
+            }
+            let new_priority = queued.priority;
+            let new_need_large = queued.need_large;
+            inner.queue_mut(new_priority).push_back(queued);
+
+            if let Some(entry) = inner.pending.get_mut(&task.photo_id) {
+                entry.priority = new_priority;
+                entry.need_large = new_need_large;
+            }
+
+            drop(inner);
+            self.ready.notify_one();
+            return true;
+        }
+
+        if inner.pending.len() >= QUEUE_CAP {
+            // 新任务进不来时，优先为可见区域（High/Normal）腾出位置：
+            // 丢弃一个后台 Low 任务；只有连 Low 都没有时才拒绝新任务。
+            if task.priority == Priority::Low {
+                tracing::debug!("Thumbnail lane full, low task dropped: {}", task.photo_id);
+                return false;
+            }
+            if let Some(evicted) = inner.low.pop_front() {
+                inner.pending.remove(&evicted.photo_id);
+            } else {
+                tracing::debug!("Thumbnail lane full, task dropped: {}", task.photo_id);
+                return false;
+            }
+        }
+
+        inner.pending.insert(
+            task.photo_id.clone(),
+            PendingTask {
+                priority: task.priority,
+                queued: true,
+                need_large: task.need_large,
+            },
+        );
+        inner.queue_mut(task.priority).push_back(task);
+
+        drop(inner);
+        self.ready.notify_one();
+        true
+    }
+
+    /// 阻塞等待下一个任务，按 High → Normal → Low 顺序取。
+    fn next(&self, timeout: Duration) -> Option<PipelineTask> {
+        let deadline = Instant::now() + timeout;
+        let mut inner = self.inner.lock().unwrap();
+
+        loop {
+            if let Some(task) = inner.pop() {
+                if let Some(entry) = inner.pending.get_mut(&task.photo_id) {
+                    entry.queued = false;
+                }
+                return Some(task);
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (guard, _) = self
+                .ready
+                .wait_timeout(inner, deadline.saturating_duration_since(now))
+                .ok()?;
+            inner = guard;
+        }
+    }
+
+    /// 任务结束（成功或失败）后清理去重状态；必要时补生成延迟的 L。
+    fn done(&self, photo_id: &str) {
+        let deferred = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.pending.remove(photo_id);
+            inner.deferred_large.remove(photo_id)
+        };
+
+        if let Some(task) = deferred {
+            let _ = self.enqueue(task);
+        }
+    }
+
+    fn len(&self) -> usize {
+        let inner = self.inner.lock().unwrap();
+        inner.high.len() + inner.normal.len() + inner.low.len()
+    }
+}
+
+// ─────────────────────────────────────────────────────────
+//  ThumbnailPipeline
+// ─────────────────────────────────────────────────────────
+
 pub struct ThumbnailPipeline {
-    /// 高优先级通道（容量较小，快速响应）
-    high_tx: Sender<PipelineTask>,
-    high_rx: Receiver<PipelineTask>,
-    /// 普通优先级通道
-    normal_tx: Sender<PipelineTask>,
-    normal_rx: Receiver<PipelineTask>,
-    /// 低优先级通道（后台批量）
-    low_tx: Sender<PipelineTask>,
-    low_rx: Receiver<PipelineTask>,
-    /// 去重集合（避免同一张图重复入队）
-    pending: Arc<Mutex<HashSet<String>>>,
+    /// JPEG / PNG / WebP / BMP 等原生格式
+    fast: TaskLane,
+    /// 相机 RAW（rawler）
+    raw: TaskLane,
+    /// HEIC / HEIF / AVIF（Sharp sidecar）
+    sidecar: TaskLane,
 }
 
 impl Default for ThumbnailPipeline {
@@ -88,45 +282,22 @@ impl Default for ThumbnailPipeline {
 
 impl ThumbnailPipeline {
     pub fn new() -> Self {
-        let (ht, hr) = bounded(500);
-        let (nt, nr) = bounded(2_000);
-        let (lt, lr) = bounded(QUEUE_CAP);
         Self {
-            high_tx: ht,
-            high_rx: hr,
-            normal_tx: nt,
-            normal_rx: nr,
-            low_tx: lt,
-            low_rx: lr,
-            pending: Arc::new(Mutex::new(HashSet::new())),
+            fast: TaskLane::new(),
+            raw: TaskLane::new(),
+            sidecar: TaskLane::new(),
         }
     }
 
-    /// 将任务加入优先级队列（去重）
+    /// 将任务加入对应格式的优先级队列（去重 + 可提升优先级）
     pub fn enqueue(&self, task: PipelineTask) -> bool {
-        let mut pending = self.pending.lock().unwrap();
-        if pending.contains(&task.photo_id) {
-            return false;
-        } // 已在队中
-        pending.insert(task.photo_id.clone());
-        drop(pending);
-
-        let result = match task.priority {
-            Priority::High => self.high_tx.try_send(task),
-            Priority::Normal => self.normal_tx.try_send(task),
-            Priority::Low => self.low_tx.try_send(task),
-        };
-
-        match result {
-            Ok(()) => true,
-            Err(TrySendError::Full(t)) => {
-                // 队满丢弃 — 必须从 pending 集合中移除，否则该 photo_id 永远无法重新入队
-                let mut p = self.pending.lock().unwrap();
-                p.remove(&t.photo_id);
-                tracing::debug!("Pipeline queue full, task dropped: {}", t.photo_id);
-                false
-            }
-            Err(TrySendError::Disconnected(_)) => false,
+        let path = std::path::Path::new(&task.file_path);
+        if thumbnail::is_raw_format(path) {
+            self.raw.enqueue(task)
+        } else if thumbnail::needs_sidecar(path) {
+            self.sidecar.enqueue(task)
+        } else {
+            self.fast.enqueue(task)
         }
     }
 
@@ -161,59 +332,22 @@ impl ThumbnailPipeline {
         }
     }
 
-    /// 任务完成后从 pending 集合中移除
-    fn task_done(&self, photo_id: &str) {
-        let mut p = self.pending.lock().unwrap();
-        p.remove(photo_id);
-    }
-
-    /// F-13：阻塞等待任务，超时后返回 None
-    ///
-    /// 替代原来的 recv_next() + sleep(20ms) 忙等模式：
-    ///   - 先按优先级 try_recv()（维持 High > Normal > Low 语义）
-    ///   - 若三个通道均空，用 select! 真正阻塞线程，直到有任务到来或超时
-    ///   - 线程在等待期间进入睡眠，不占 CPU（操作系统调度到真正有事件时才唤醒）
-    ///
-    /// timeout：建议 5s，足够覆盖"没有任何任务"的空闲窗口，
-    /// 且保留定期唤醒能力（用于未来可能的健康检查、优雅退出等）。
-    fn recv_blocking(&self, timeout: Duration) -> Option<PipelineTask> {
-        // ① 优先非阻塞取高优先级（维持 High > Normal > Low 顺序）
-        if let Ok(task) = self.high_rx.try_recv() {
-            return Some(task);
-        }
-        if let Ok(task) = self.normal_rx.try_recv() {
-            return Some(task);
-        }
-        if let Ok(task) = self.low_rx.try_recv() {
-            return Some(task);
-        }
-
-        // ② 三通道均空 → select! 阻塞等待，直到任一通道有消息或超时
-        //    注意：select! 不保证优先级（随机公平），但此时队列为空，
-        //    优先级差异无意义；下次循环的 try_recv() 会恢复优先级语义
-        crossbeam_channel::select! {
-            recv(self.high_rx)   -> result => result.ok(),
-            recv(self.normal_rx) -> result => result.ok(),
-            recv(self.low_rx)    -> result => result.ok(),
-            default(timeout)     => None,
-        }
-    }
-
     /// 队列中待处理任务总数（近似值）
     pub fn queue_len(&self) -> usize {
-        self.high_rx.len() + self.normal_rx.len() + self.low_rx.len()
+        self.fast.len() + self.raw.len() + self.sidecar.len()
     }
 }
 
 // ─────────────────────────────────────────────────────────
 //  Worker 启动（后台循环）
 //
-//  设计：单独 rayon 线程池，不占用 tokio 工作线程
+//  设计：常规格式使用独立 rayon 池；RAW / Sidecar 各一条串行线程。
+//  这样慢格式不会占满共享线程池，也不会互相嵌套 rayon 造成死锁。
 // ─────────────────────────────────────────────────────────
 
 /// 启动缩略图生成工作线程（应用启动时调用一次）
 ///
-/// - `worker_count`：工作线程数（建议 min(cpu_count, 4)）
+/// - `worker_count`：常规格式工作线程数（建议 min(cpu_count, 4)）
 /// - 返回 `Arc<ThumbnailPipeline>`，调用方持有用于入队
 pub fn start_workers(
     pipeline: Arc<ThumbnailPipeline>,
@@ -230,48 +364,150 @@ pub fn start_workers(
         .build()
         .expect("Failed to build thumbnail thread pool");
 
-    // 将 pool 移入后台 std::thread，pool 本身阻塞等待任务
-    let pipeline_clone = Arc::clone(&pipeline);
-    let db_clone = db.clone();
-    let thumb_dir_c = thumb_dir.clone();
-    let cache_c = Arc::clone(&cache);
-    let sidecar_c = Arc::clone(&sidecar);
-    let app_c = app.clone();
+    // ── 常规格式：dispatcher + rayon 池 ──
+    {
+        let pipeline_c = Arc::clone(&pipeline);
+        let db_c = db.clone();
+        let thumb_c = thumb_dir.clone();
+        let cache_c = Arc::clone(&cache);
+        let sidecar_c = Arc::clone(&sidecar);
+        let app_c = app.clone();
 
-    std::thread::Builder::new()
-        .name("thumb-dispatcher".into())
-        .spawn(move || {
-            tracing::info!("Thumbnail dispatcher started ({worker_count} workers)");
+        std::thread::Builder::new()
+            .name("thumb-dispatcher".into())
+            .spawn(move || {
+                tracing::info!("Thumbnail dispatcher started ({worker_count} workers)");
 
-            loop {
-                // F-13: recv_blocking() 替代 recv_next() + sleep(20ms) 忙等
-                //   - 先 try_recv 三通道（保证 High > Normal > Low 优先级）
-                //   - 均空时用 select! 真正阻塞，CPU 完全让出给其他线程
-                //   - 5s 超时后循环继续（保留定期唤醒点）
-                let task = match pipeline_clone.recv_blocking(Duration::from_secs(5)) {
-                    Some(t) => t,
-                    None => continue, // timeout，继续等待
+                loop {
+                    let Some(task) = pipeline_c.fast.next(Duration::from_secs(5)) else {
+                        continue;
+                    };
+
+                    let photo_id = task.photo_id.clone();
+                    let db_t = db_c.clone();
+                    let thumb_t = thumb_c.clone();
+                    let cache_t = Arc::clone(&cache_c);
+                    let sidecar_t = Arc::clone(&sidecar_c);
+                    let app_t = app_c.clone();
+                    let pipeline_t = Arc::clone(&pipeline_c);
+
+                    pool.spawn(move || {
+                        if let Err(e) =
+                            process_task(&task, &db_t, &thumb_t, &cache_t, &sidecar_t, &app_t)
+                        {
+                            tracing::warn!("Thumbnail task failed for {}: {e}", task.photo_id);
+                            emit_task_failed(&app_t, &task, &e);
+                        }
+                        pipeline_t.fast.done(&photo_id);
+                    });
+                }
+            })
+            .expect("Failed to spawn thumb-dispatcher thread");
+    }
+
+    let lane_context = WorkerContext {
+        db,
+        thumb_dir,
+        cache,
+        sidecar,
+        app,
+    };
+
+    // ── RAW：网格预览主要是内嵌 JPEG 扫描，可以并行；rawler 显影本身
+    //    由 decode_lock 串行，保证不会同时做多个高内存显影。 ──
+    let raw_workers = std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).clamp(1, 3))
+        .unwrap_or(2);
+    start_lane_workers(
+        "thumb-raw-worker",
+        raw_workers,
+        LaneSelector::Raw,
+        Arc::clone(&pipeline),
+        lane_context.clone(),
+    );
+
+    // ── Sidecar：Sharp 进程本身串行，单独一条队列避免阻塞常规格式 ──
+    start_lane_workers(
+        "thumb-sidecar-worker",
+        1,
+        LaneSelector::Sidecar,
+        pipeline,
+        lane_context,
+    );
+}
+
+#[derive(Clone)]
+struct WorkerContext {
+    db: crate::state::DbPool,
+    thumb_dir: PathBuf,
+    cache: SharedCache,
+    sidecar: Arc<Mutex<SidecarHandle>>,
+    app: AppHandle,
+}
+
+#[derive(Clone, Copy)]
+enum LaneSelector {
+    Raw,
+    Sidecar,
+}
+
+fn lane_for(pipeline: &ThumbnailPipeline, selector: LaneSelector) -> &TaskLane {
+    match selector {
+        LaneSelector::Raw => &pipeline.raw,
+        LaneSelector::Sidecar => &pipeline.sidecar,
+    }
+}
+
+fn start_lane_workers(
+    name: &str,
+    count: usize,
+    selector: LaneSelector,
+    pipeline: Arc<ThumbnailPipeline>,
+    context: WorkerContext,
+) {
+    for index in 0..count.max(1) {
+        let pipeline = Arc::clone(&pipeline);
+        let context = context.clone();
+        let thread_name = if count > 1 {
+            format!("{name}-{index}")
+        } else {
+            name.to_string()
+        };
+
+        std::thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || loop {
+                let Some(task) = lane_for(&pipeline, selector).next(Duration::from_secs(5)) else {
+                    continue;
                 };
-
                 let photo_id = task.photo_id.clone();
-                let db_t = db_clone.clone();
-                let thumb_t = thumb_dir_c.clone();
-                let cache_t = Arc::clone(&cache_c);
-                let sidecar_t = Arc::clone(&sidecar_c);
-                let app_t = app_c.clone();
-                let pipeline_t = Arc::clone(&pipeline_clone);
+                if let Err(e) = process_task(
+                    &task,
+                    &context.db,
+                    &context.thumb_dir,
+                    &context.cache,
+                    &context.sidecar,
+                    &context.app,
+                ) {
+                    tracing::warn!("Thumbnail task failed for {}: {e}", task.photo_id);
+                    emit_task_failed(&context.app, &task, &e);
+                }
+                lane_for(&pipeline, selector).done(&photo_id);
+            })
+            .expect("Failed to spawn thumbnail lane thread");
+    }
+}
 
-                pool.spawn(move || {
-                    if let Err(e) =
-                        process_task(&task, &db_t, &thumb_t, &cache_t, &sidecar_t, &app_t)
-                    {
-                        tracing::warn!("Thumbnail task failed for {}: {e}", task.photo_id);
-                    }
-                    pipeline_t.task_done(&photo_id);
-                });
-            }
-        })
-        .expect("Failed to spawn thumb-dispatcher thread");
+fn emit_task_failed(app: &AppHandle, task: &PipelineTask, error: &AppError) {
+    let size = if task.need_large { "l" } else { "s" };
+    let _ = app.emit(
+        "thumb:failed",
+        serde_json::json!({
+            "photoId": task.photo_id,
+            "size":    size,
+            "error":   error.to_string(),
+        }),
+    );
 }
 
 // ─────────────────────────────────────────────────────────
@@ -291,7 +527,7 @@ fn process_task(
     // BUGFIX: photos_purge / photos_purge_data / trash auto-purge can remove a photo
     // while its thumbnail task is still queued. Without this check the worker would
     // recreate the just-deleted .webp files as orphans — the exact leak we fixed.
-    // A DB lookup failure (e.g. pool exhaustion) must NOT skip; that would permanently
+    // A DB lookup failure (e.g., pool exhaustion) must NOT skip; that would permanently
     // lose legitimate thumbnails. Only a missing (purged) or trashed row is skipped.
     let photo_active = match db.get() {
         Ok(conn) => match crate::db::photo::get_by_id(&conn, &task.photo_id) {
@@ -328,25 +564,29 @@ fn process_task(
     // ── 生成缩略图 ──
     let needs_raw = thumbnail::is_raw_format(source);
     let needs_sidecar = thumbnail::needs_sidecar(source);
-    // RAW 提取一次内嵌预览的成本较高（数百 ms ~ 数秒），首次处理就同时生成 L，
-    // 避免用户打开预览时再完整提取一次。
-    let needs_large = task.need_large || needs_raw;
+    let needs_large = task.need_large;
+    let mut large_error: Option<String> = None;
 
     if needs_raw {
-        // 相机 RAW → rawler 提取内嵌全尺寸 JPEG / 显影预览
-        let image = raw_preview::extract_preview(source)?;
-
+        // S/M 先走容器内的 JPEG 预览扫描（通常是毫秒级），L 再按需用
+        // rawler 解析。这样导入后网格不会因为等待 RAW 解析而整片空白。
         if !s_exists || !m_exists {
+            let grid_image = raw_preview::extract_grid_preview(source)?;
             let (bytes_s, bytes_m) =
-                encoder::generate_thumbnails_pair_from_image(&image, WEBP_QUALITY)?;
+                encoder::generate_thumbnails_pair_from_image(&grid_image, WEBP_QUALITY)?;
             std::fs::write(&path_s, bytes_s)?;
             std::fs::write(&path_m, bytes_m)?;
         }
 
-        if !path_l.exists() {
-            let bytes_l =
-                encoder::generate_thumbnail_from_image(&image, ThumbSize::L, WEBP_QUALITY)?;
-            std::fs::write(&path_l, bytes_l)?;
+        if needs_large && !path_l.exists() {
+            let full_image = raw_preview::extract_preview(source)?;
+            match encoder::generate_thumbnail_from_image(&full_image, ThumbSize::L, WEBP_QUALITY) {
+                Ok(bytes_l) => std::fs::write(&path_l, bytes_l)?,
+                Err(e) => {
+                    tracing::warn!("RAW L thumbnail failed for {}: {e}", task.photo_id);
+                    large_error = Some(e.to_string());
+                }
+            }
         }
     } else if needs_sidecar {
         // HEIC / AVIF → Sharp sidecar
@@ -375,8 +615,13 @@ fn process_task(
         }
 
         if needs_large && !path_l.exists() {
-            let bytes_l = encoder::generate_thumbnail(source, ThumbSize::L, WEBP_QUALITY)?;
-            std::fs::write(&path_l, bytes_l)?;
+            match encoder::generate_thumbnail(source, ThumbSize::L, WEBP_QUALITY) {
+                Ok(bytes_l) => std::fs::write(&path_l, bytes_l)?,
+                Err(e) => {
+                    tracing::warn!("L thumbnail failed for {}: {e}", task.photo_id);
+                    large_error = Some(e.to_string());
+                }
+            }
         }
     }
 
@@ -397,26 +642,40 @@ fn process_task(
         let mut c = cache.lock().unwrap();
         c.insert(&task.photo_id, ThumbSize::S.file_suffix(), path_s.clone());
         c.insert(&task.photo_id, ThumbSize::M.file_suffix(), path_m.clone());
+        if needs_large && path_l.exists() {
+            c.insert(&task.photo_id, ThumbSize::L.file_suffix(), path_l.clone());
+        }
     }
 
     // ── 发送 thumb:ready 事件 ──
-    let _ = app.emit(
-        "thumb:ready",
-        serde_json::json!({
-            "photoId": task.photo_id,
-            "size":    "s",
-        }),
-    );
-    let _ = app.emit(
-        "thumb:ready",
-        serde_json::json!({
-            "photoId": task.photo_id,
-            "size":    "m",
-        }),
-    );
+    emit_task_ready(app, &task.photo_id, "s");
+    emit_task_ready(app, &task.photo_id, "m");
+    if needs_large && path_l.exists() {
+        emit_task_ready(app, &task.photo_id, "l");
+    }
+    if let Some(error) = large_error {
+        let _ = app.emit(
+            "thumb:failed",
+            serde_json::json!({
+                "photoId": task.photo_id,
+                "size":    "l",
+                "error":   error,
+            }),
+        );
+    }
 
     tracing::debug!("Thumbnail done: {}", task.photo_id);
     Ok(())
+}
+
+fn emit_task_ready(app: &AppHandle, photo_id: &str, size: &str) {
+    let _ = app.emit(
+        "thumb:ready",
+        serde_json::json!({
+            "photoId": photo_id,
+            "size":    size,
+        }),
+    );
 }
 
 // ─────────────────────────────────────────────────────────
@@ -502,4 +761,57 @@ pub fn enqueue_pending_all(pipeline: &ThumbnailPipeline, db: &crate::state::DbPo
         });
 
     tracing::info!("Enqueued {} photos for thumbnail generation", count.get());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn task(id: &str, priority: Priority, need_large: bool) -> PipelineTask {
+        PipelineTask {
+            photo_id: id.to_string(),
+            file_path: format!("/tmp/{id}.jpg"),
+            file_hash: id.to_string(),
+            priority,
+            need_large,
+        }
+    }
+
+    #[test]
+    fn lane_serves_high_before_low() {
+        let lane = TaskLane::new();
+        assert!(lane.enqueue(task("low", Priority::Low, false)));
+        assert!(lane.enqueue(task("high", Priority::High, false)));
+
+        let first = lane.next(Duration::ZERO).expect("high task");
+        assert_eq!(first.photo_id, "high");
+        let second = lane.next(Duration::ZERO).expect("low task");
+        assert_eq!(second.photo_id, "low");
+    }
+
+    #[test]
+    fn lane_promotes_queued_task() {
+        let lane = TaskLane::new();
+        assert!(lane.enqueue(task("photo", Priority::Low, false)));
+        assert!(lane.enqueue(task("photo", Priority::High, false)));
+
+        let promoted = lane.next(Duration::ZERO).expect("promoted task");
+        assert_eq!(promoted.priority, Priority::High);
+        assert_eq!(lane.len(), 0);
+    }
+
+    #[test]
+    fn lane_defers_large_until_running_task_finishes() {
+        let lane = TaskLane::new();
+        assert!(lane.enqueue(task("photo", Priority::Normal, false)));
+
+        let running = lane.next(Duration::ZERO).expect("running task");
+        assert!(!running.need_large);
+        assert!(!lane.enqueue(task("photo", Priority::High, true)));
+
+        lane.done("photo");
+        let deferred = lane.next(Duration::ZERO).expect("deferred L task");
+        assert!(deferred.need_large);
+        assert_eq!(deferred.priority, Priority::High);
+    }
 }
