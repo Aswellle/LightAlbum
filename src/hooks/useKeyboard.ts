@@ -14,7 +14,7 @@
 
 import { useEffect, useCallback } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import { usePreviewStore } from '@/stores/previewStore'
+import { usePreviewController } from '@/features/library/preview/PreviewController'
 import { useSelectionStore } from '@/stores/selectionStore'
 import { usePhotoStore } from '@/stores/photoStore'
 import { api } from '@/services/tauriIpc'
@@ -30,7 +30,7 @@ export function useKeyboard(allIds: string[]) {
                     target.isContentEditable
 
     // ── 预览模式优先 ──────────────────────────────────
-    const preview = usePreviewStore.getState()
+    const preview = usePreviewController.getState()
 
     if (preview.isOpen) {
       if (inInput) return
@@ -50,7 +50,7 @@ export function useKeyboard(allIds: string[]) {
 
         case 'f': case 'F': {
           e.preventDefault()
-          const photoId = preview.currentPhotoId
+          const photoId = preview.photoId
           if (!photoId) return
           const photos = usePhotoStore.getState().photos
           const photo  = photos.find((p) => p.id === photoId)
@@ -100,7 +100,7 @@ export function useKeyboard(allIds: string[]) {
         if (!focusedId) break
         // 焦点格子的矩形用于飞入动画起点（无格子时不做飞入）
         const cell = document.querySelector(`[data-photo-id="${focusedId}"]`)
-        usePreviewStore.getState().open(
+        usePreviewController.getState().open(
           focusedId,
           allIds,
           cell instanceof HTMLElement ? cell.getBoundingClientRect() : undefined,

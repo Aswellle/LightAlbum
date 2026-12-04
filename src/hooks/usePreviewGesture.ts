@@ -24,13 +24,12 @@
 
 import {
   useRef,
-  useState,
   useCallback,
   useEffect,
   useLayoutEffect,
   type RefObject,
 } from 'react'
-import { usePreviewStore } from '@/stores/previewStore'
+import { usePreviewController } from '@/features/library/preview/PreviewController'
 
 // ─────────────────────────────────────────────────────────
 //  常量
@@ -92,25 +91,20 @@ export function usePreviewGesture(
   imgNaturalSize: { width: number; height: number } | null,
 ): UsePreviewGestureResult {
   const containerRef = useRef<HTMLDivElement>(null)
-  const next         = usePreviewStore((s) => s.next)
-  const prev         = usePreviewStore((s) => s.prev)
+  const next         = usePreviewController((s) => s.next)
+  const prev         = usePreviewController((s) => s.prev)
+  const scale        = usePreviewController((s) => s.scale)
+  const offset       = usePreviewController((s) => s.offset)
+  const setTransform = usePreviewController((s) => s.setTransform)
 
-  // ── 状态（ref 驱动 transform，setState 触发渲染）──
-  const scaleRef     = useRef(1)
-  const offsetRef    = useRef({ x: 0, y: 0 })
-  const [state, setState] = useState<GestureState>({
-    scale:  1,
-    offset: { x: 0, y: 0 },
-    isFit:  true,
-  })
+  // ── 状态：ref 用于手势计算，store 用于渲染 ──
+  //   指针移动时更新 ref 并提交到控制器；订阅 scale/offset 的只有 PreviewImage。
+  const scaleRef  = useRef(scale)
+  const offsetRef = useRef(offset)
 
   const commit = useCallback(() => {
-    setState({
-      scale:  scaleRef.current,
-      offset: { ...offsetRef.current },
-      isFit:  scaleRef.current <= MIN_SCALE + 0.01,
-    })
-  }, [])
+    setTransform(scaleRef.current, offsetRef.current)
+  }, [setTransform])
 
   const reset = useCallback(() => {
     scaleRef.current  = 1
@@ -281,11 +275,22 @@ export function usePreviewGesture(
   }, [commit, clampOffset, next, prev])
 
   // ── 切换照片时重置手势状态（必须绘制前完成）──
-  // 原实现用 useEffect：新照片会先按上一张的缩放/偏移绘制一帧，随后才跳回适应尺寸 —— 可见的跳动。
-  const currentPhotoId = usePreviewStore((s) => s.currentPhotoId)
+  // 控制器在 next/prev/goTo/open 时已把 scale/offset 复位；这里同步手势 ref，
+  // 避免新照片的第一帧仍按上一张的缩放/偏移计算。
+  const currentPhotoId = usePreviewController((s) => s.photoId)
   useLayoutEffect(() => {
-    reset()
-  }, [currentPhotoId, reset])
+    scaleRef.current  = 1
+    offsetRef.current = { x: 0, y: 0 }
+  }, [currentPhotoId])
 
-  return { gestureState: state, containerRef, reset, setScale }
+  return {
+    gestureState: {
+      scale,
+      offset,
+      isFit: scale <= MIN_SCALE + 0.01,
+    },
+    containerRef,
+    reset,
+    setScale,
+  }
 }
