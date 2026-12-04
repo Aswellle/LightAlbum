@@ -6,14 +6,16 @@
  *   - 布局数据使用 Float32Array（内存减少 ~80%）
  *   - 增量追加 O(N_new × columnCount)，不重算已有布局
  *   - 视口查询使用列内二分查找 O(C log(N/C) + V)
- *   - 不再为每个 item 创建完整 JS 对象
+ *   - 单格只订阅自身实体，不再从整表数组查找
  *
- * 视觉输出与旧版完全一致。
+ * 视觉与交互与旧版 WaterfallGrid 一致（缩略图淡入抑制、收藏角标、
+ * 选中描边、双击开关），并保留 data-testid / data-grid-state 观测点。
  */
 
-import { memo, useMemo } from 'react'
+import { memo, useCallback, useMemo, useRef } from 'react'
 import { motion } from 'framer-motion'
 import { useWaterfallLayout } from '../hooks/useWaterfallLayout'
+import { usePhotoEntity } from '../hooks/usePhotoEntity'
 import { useScrollVelocity } from '@/hooks/useScrollVelocity'
 import { useThumbnail } from '@/hooks/useThumbnail'
 import { useLayoutStore, selectGridConfig } from '@/stores/layoutStore'
@@ -22,6 +24,9 @@ import { usePreviewStore } from '@/stores/previewStore'
 import { useSelectionStore, selectIsSelected } from '@/stores/selectionStore'
 import type { PhotoCollection } from '@/stores/collectionStore'
 import type { WaterfallItem } from '../layout/waterfallLayout'
+import { Icon } from '@/components/common/Icon'
+import { GridSkeleton } from '@/components/grid/GridSkeleton'
+import { GridEmptyState } from '@/components/grid/GridEmptyState'
 
 // ─────────────────────────────────────────────────────────
 //  单个瀑布流项目
@@ -35,14 +40,18 @@ interface WaterfallItemProps {
 
 const WaterfallCell = memo(function WaterfallCell({ item, allIds, photoId }: WaterfallItemProps) {
   const { x, y, width, height } = item
+  const photo = usePhotoEntity(photoId)
   const { url } = useThumbnail(photoId, 'm', 'normal')
+
+  // 挂载时缩略图已缓存 → 不淡入（避免滚动回收/切换视图时整屏重复淡入）
+  const hasThumbAtMount = useRef(url != null).current
 
   const isSelected = useSelectionStore(selectIsSelected(photoId))
   const select = useSelectionStore((s) => s.select)
   const toggle = useSelectionStore((s) => s.toggle)
   const rangeSelect = useSelectionStore((s) => s.rangeSelect)
   const openPreview = usePreviewStore((s) => s.open)
-  const photoIds = allIds
+
   // 「双击进入预览」开关：开启时单击只选中，双击才打开
   const openOnDoubleClick = useUiStore((s) => s.previewOnDoubleClick)
 
@@ -54,15 +63,15 @@ const WaterfallCell = memo(function WaterfallCell({ item, allIds, photoId }: Wat
     } else {
       select(photoId)
       if (!openOnDoubleClick) {
-        openPreview(photoId, photoIds, e.currentTarget.getBoundingClientRect())
+        openPreview(photoId, allIds, e.currentTarget.getBoundingClientRect())
       }
     }
   }
 
   const handleDoubleClick = (e: React.MouseEvent<HTMLElement>) => {
-    if (!openOnDoubleClick) return   // 单击已经打开，避免重复触发
+    if (!openOnDoubleClick) return // 单击已经打开，避免重复触发
     select(photoId)
-    openPreview(photoId, photoIds, e.currentTarget.getBoundingClientRect())
+    openPreview(photoId, allIds, e.currentTarget.getBoundingClientRect())
   }
 
   return (
@@ -72,45 +81,62 @@ const WaterfallCell = memo(function WaterfallCell({ item, allIds, photoId }: Wat
       onDoubleClick={handleDoubleClick}
       whileHover={{ scale: 1.02 }}
       transition={{ duration: 0.15 }}
+      className="la-grid-item"
       style={{
         position: 'absolute',
         left: x,
         top: y,
         width,
         height,
-        borderRadius: 8,
+        borderRadius: 6,
         overflow: 'hidden',
-        cursor: 'pointer',
-        boxShadow: isSelected
-          ? '0 0 0 3px var(--la-accent)'
-          : 'none',
+        cursor: 'default',
+        outline: isSelected ? '2px solid var(--la-accent)' : 'none',
+        outlineOffset: '-2px',
       }}
     >
-      <div
-        style={{
-          width: '100%',
-          height: '100%',
-          backgroundColor: 'var(--la-bg-raised)',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-        }}
-      >
-        {url ? (
-          <img
-            src={url}
-            alt=""
-            loading="lazy"
-            style={{
-              width: '100%',
-              height: '100%',
-              objectFit: 'cover',
-            }}
-          />
-        ) : (
-          <div style={{ color: 'var(--la-text-muted)', fontSize: 12 }}>...</div>
-        )}
-      </div>
+      {url ? (
+        <motion.img
+          src={url}
+          alt={photo?.fileName ?? ''}
+          initial={hasThumbAtMount ? false : { opacity: 0 }}
+          animate={{ opacity: 1 }}
+          transition={{ duration: 0.2 }}
+          style={{
+            width: '100%',
+            height: '100%',
+            objectFit: 'cover',
+            display: 'block',
+            pointerEvents: 'none',
+          }}
+          draggable={false}
+        />
+      ) : (
+        <div
+          style={{
+            width: '100%',
+            height: '100%',
+            backgroundColor: 'var(--la-bg-overlay)',
+            backgroundImage:
+              'linear-gradient(90deg, var(--la-bg-overlay) 0%, var(--la-bg-hover) 50%, var(--la-bg-overlay) 100%)',
+            backgroundSize: '200% 100%',
+            animation: 'la-shimmer 1.5s linear infinite',
+          }}
+        />
+      )}
+
+      {photo?.isFavorite && (
+        <div
+          style={{
+            position: 'absolute',
+            top: 6,
+            right: 6,
+            filter: 'drop-shadow(0 1px 2px rgba(0,0,0,0.5))',
+          }}
+        >
+          <Icon name="heart-fill" size={14} color="var(--la-favorite)" />
+        </div>
+      )}
     </motion.div>
   )
 })
@@ -121,13 +147,25 @@ const WaterfallCell = memo(function WaterfallCell({ item, allIds, photoId }: Wat
 
 interface WaterfallGridV2Props {
   collection: PhotoCollection | null
+  isLoading?: boolean
+  /** 内容是否已对应当前视图（false 时不得渲染集合中的旧照片） */
+  isSynced?: boolean
+  /** 视图键：变化时滚动回顶部（切换视图从第一张照片开始） */
+  viewKey?: string
+  onLoadMore?: () => void
+  hasMore?: boolean
 }
 
 export const WaterfallGridV2 = memo(function WaterfallGridV2({
   collection,
+  isLoading = false,
+  isSynced = true,
+  viewKey,
+  onLoadMore,
+  hasMore = false,
 }: WaterfallGridV2Props) {
   const gridConfig = useLayoutStore(selectGridConfig)
-  const { onScroll } = useScrollVelocity()
+  const { onScroll: onScrollVelocity } = useScrollVelocity()
 
   const config = useMemo(() => {
     if (!gridConfig) return null
@@ -138,38 +176,41 @@ export const WaterfallGridV2 = memo(function WaterfallGridV2({
     }
   }, [gridConfig])
 
-  const {
-    containerRef,
-    totalHeight,
-    visibleItems,
-    allPhotoIds,
-  } = useWaterfallLayout({ collection, config })
+  const { containerRef, totalHeight, visibleItems, allPhotoIds } = useWaterfallLayout({
+    collection,
+    config,
+    resetKey: viewKey,
+  })
+
+  // ── 滚动：速度上报 + 触底加载更多 ──
+  const handleScroll = useCallback(
+    (e: React.UIEvent<HTMLDivElement>) => {
+      onScrollVelocity(e)
+      if (!onLoadMore || !hasMore) return
+      const { scrollTop, scrollHeight, clientHeight } = e.currentTarget
+      if (scrollTop + clientHeight >= scrollHeight * 0.85) {
+        onLoadMore()
+      }
+    },
+    [onScrollVelocity, onLoadMore, hasMore],
+  )
 
   if (!config) return null
 
-  const isLoading = collection?.loading === true
-  const isEmpty = !isLoading && (collection?.orderedIds.length === 0)
-
-  if (isLoading) {
-    return (
-      <div style={{ height: '100%', overflowY: 'auto', overflowX: 'hidden' }}>
-        <WaterfallSkeleton columns={config.columnCount} itemSize={config.columnWidth} gap={config.gap} />
-      </div>
-    )
-  }
-
-  if (isEmpty) {
-    return (
-      <div style={{ height: '100%', overflowY: 'auto', overflowX: 'hidden' }}>
-        <WaterfallEmptyState />
-      </div>
-    )
-  }
+  // ── 三态互斥（与固定网格一致）──
+  const { columnCount, columnWidth, gap } = config
+  const orderedIds = collection?.orderedIds ?? []
+  const hasContent = isSynced && orderedIds.length > 0
+  const showSkeleton = !hasContent && (isLoading || !isSynced)
+  const showEmpty = !hasContent && !isLoading && isSynced
 
   return (
     <div
       ref={containerRef}
-      onScroll={onScroll}
+      onScroll={handleScroll}
+      data-testid="photo-grid"
+      // 三态标记：E2E 逐帧断言「不出现空白网格 / 空态闪烁」的观测点
+      data-grid-state={hasContent ? 'content' : showSkeleton ? 'skeleton' : 'empty'}
       style={{
         height: '100%',
         overflowY: 'auto',
@@ -178,67 +219,27 @@ export const WaterfallGridV2 = memo(function WaterfallGridV2({
         backgroundColor: 'var(--la-bg-app)',
       }}
     >
-      <div style={{ height: totalHeight, position: 'relative' }}>
-        {visibleItems.map((item) => (
-          <WaterfallCell
-            key={item.photoId}
-            item={item}
-            allIds={allPhotoIds}
-            photoId={item.photoId}
-          />
-        ))}
-      </div>
-    </div>
-  )
-})
+      {/* 加载骨架屏（与固定网格共用，避免首屏/切换时出现空白内容区） */}
+      {showSkeleton && (
+        <GridSkeleton columns={columnCount} itemSize={columnWidth} gap={gap} />
+      )}
 
-// ─────────────────────────────────────────────────────────
-//  骨架屏
-// ─────────────────────────────────────────────────────────
+      {/* 空态 */}
+      {showEmpty && <GridEmptyState />}
 
-function WaterfallSkeleton({ columns, itemSize, gap }: { columns: number; itemSize: number; gap: number }) {
-  return (
-    <div style={{ padding: `0 ${gap}px`, display: 'flex', gap }}>
-      {Array.from({ length: columns }).map((_, colIdx) => (
-        <div key={colIdx} style={{ display: 'flex', flexDirection: 'column', gap, width: itemSize }}>
-          {Array.from({ length: 3 }).map((_, rowIdx) => (
-            <div
-              key={rowIdx}
-              style={{
-                width: itemSize,
-                height: itemSize,
-                borderRadius: 8,
-                backgroundColor: 'var(--la-bg-raised)',
-                animation: 'pulse 1.5s ease-in-out infinite',
-              }}
+      {/* 内容 */}
+      {hasContent && (
+        <div style={{ height: totalHeight, position: 'relative' }}>
+          {visibleItems.map((item) => (
+            <WaterfallCell
+              key={item.photoId}
+              item={item}
+              allIds={allPhotoIds}
+              photoId={item.photoId}
             />
           ))}
         </div>
-      ))}
+      )}
     </div>
   )
-}
-
-// ─────────────────────────────────────────────────────────
-//  空态
-// ─────────────────────────────────────────────────────────
-
-function WaterfallEmptyState() {
-  return (
-    <div
-      style={{
-        display: 'flex',
-        flexDirection: 'column',
-        alignItems: 'center',
-        justifyContent: 'center',
-        height: '100%',
-        color: 'var(--la-text-muted)',
-        gap: 12,
-      }}
-    >
-      <div style={{ fontSize: 48 }}>📷</div>
-      <div style={{ fontSize: 16, fontWeight: 500 }}>暂无照片</div>
-      <div style={{ fontSize: 13, opacity: 0.7 }}>导入文件夹开始管理你的照片库</div>
-    </div>
-  )
-}
+})

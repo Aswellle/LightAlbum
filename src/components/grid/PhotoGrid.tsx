@@ -24,18 +24,22 @@ import { useKeyboard } from '@/hooks/useKeyboard'
 import { useLayoutStore, selectMode } from '@/stores/layoutStore'
 
 import { usePhotoStore, selectPhotos } from '@/stores/photoStore'
+import { useCollectionStore, selectFacadeCollection } from '@/stores/collectionStore'
 import { useSelectionStore } from '@/stores/selectionStore'
 import { useConfirmDialog } from '@/components/common/ConfirmDialog'
 import { api } from '@/services/tauriIpc'
 import { toast } from '@/stores/uiStore'
-import { VirtualGrid } from './VirtualGrid'
-import { WaterfallGrid } from './WaterfallGrid'
+import { VirtualPhotoGrid } from '@/features/library/grid/VirtualPhotoGrid'
+import { WaterfallGridV2 } from '@/features/library/grid/WaterfallGridV2'
 import { useQueryClient } from '@tanstack/react-query'
 
 export function PhotoGrid() {
   const mode           = useLayoutStore(selectMode)
   const photos         = usePhotoStore(selectPhotos)
   const allIds         = photos.map((p) => p.id)
+  // V2 视图层直接消费规范化集合（orderedIds + sections），
+  // 不再等待 facade 派生 groups[]。
+  const collection     = useCollectionStore(selectFacadeCollection)
   const clearSelection = useSelectionStore((s) => s.clearSelection)
   const endDragSelect  = useSelectionStore((s) => s.endDragSelect)   // v2 新增
   const removePhotos   = usePhotoStore((s) => s.removePhotos)
@@ -110,15 +114,25 @@ export function PhotoGrid() {
     return () => document.removeEventListener('grid:delete-selected', handleDeleteSelected)
   }, [handleDeleteSelected])
 
-  // ── 布局路由 ──
+  // ── 布局路由（V2 视图层）──
   // viewKey / isSynced 下传 —— 内容区据此区分「骨架屏 / 内容 / 空态」，
   //       并在切换视图时重置滚动位置（切换选项卡不再出现空白网格）
   if (mode === 'waterfall') {
-    return <WaterfallGrid isLoading={isLoading} isSynced={isSynced} viewKey={viewKey} />
+    return (
+      <WaterfallGridV2
+        collection={collection}
+        isLoading={isLoading}
+        isSynced={isSynced}
+        viewKey={viewKey}
+        onLoadMore={loadMore}
+        hasMore={hasMore}
+      />
+    )
   }
 
   return (
-    <VirtualGrid
+    <VirtualPhotoGrid
+      collection={collection}
       isLoading={isLoading}
       isSynced={isSynced}
       viewKey={viewKey}
