@@ -242,7 +242,7 @@ const ImageContent = memo(function ImageContent({
   // 底图：'s' 在网格里通常已缓存 → 切换照片时立即可见；
   // 'm' 更清晰；'l'（1600px）就绪后作为预览级底图。原图加载完成后再覆盖。
   const { url: smallUrl } = useThumbnail(photoId, 's', 'high')
-  const { url: fallbackUrl, currentSize } = useThumbnailWithFallback(photoId, 'm')
+  const { url: fallbackUrl, currentSize, isFailed: previewFailed } = useThumbnailWithFallback(photoId, 'm')
   const largeUrl = currentSize === 'l' ? fallbackUrl ?? null : null
   const mediumUrl = currentSize !== 'l' ? fallbackUrl ?? null : null
 
@@ -419,17 +419,32 @@ const ImageContent = memo(function ImageContent({
         />
       )}
 
-      {/* 两者都不可用：与最终图像同尺寸的骨架占位（原来固定 3:2，替换时会跳尺寸） */}
+      {/* 两者都不可用：可生成时显示骨架，明确失败时显示静态提示 */}
       {!baseUrl && !originalUrl && (
         <div style={{
           width:           placeholderW,
           height:          placeholderH,
           borderRadius:    'var(--la-radius-md)',
           backgroundColor: 'var(--la-bg-overlay)',
-          backgroundImage: 'linear-gradient(90deg, var(--la-bg-overlay) 0%, var(--la-bg-hover) 50%, var(--la-bg-overlay) 100%)',
+          backgroundImage: previewFailed
+            ? undefined
+            : 'linear-gradient(90deg, var(--la-bg-overlay) 0%, var(--la-bg-hover) 50%, var(--la-bg-overlay) 100%)',
           backgroundSize:  '200% 100%',
-          animation:       'la-shimmer 1.5s linear infinite',
-        }} />
+          animation:       previewFailed ? undefined : 'la-shimmer 1.5s linear infinite',
+          display:         'flex',
+          flexDirection:   'column',
+          alignItems:      'center',
+          justifyContent:  'center',
+          gap:             10,
+          color:           'var(--la-text-secondary)',
+        }}>
+          {previewFailed && (
+            <>
+              <Icon name="images" size={28} color="currentColor" />
+              <span style={{ fontSize: 'var(--la-text-sm)' }}>无法生成此格式的预览</span>
+            </>
+          )}
+        </div>
       )}
     </motion.div>
   )

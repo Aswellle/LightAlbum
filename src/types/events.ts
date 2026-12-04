@@ -11,6 +11,7 @@ export type ScanProgressPayload       = ScanProgress
 export interface ScanCompletedPayload { folder: string; totalNew: number; totalUpdated: number; durationMs: number }
 export interface ScanErrorPayload     { path: string; error: string }
 export interface ThumbReadyPayload    { photoId: string; size: 's' | 'm' | 'l' }
+export interface ThumbFailedPayload   { photoId: string; size: 's' | 'm' | 'l'; error?: string }
 export interface ThumbBatchDonePayload { count: number; remaining: number }
 
 /**
@@ -35,6 +36,7 @@ export interface TauriEventMap {
   'scan:completed':  ScanCompletedPayload
   'scan:error':      ScanErrorPayload
   'thumb:ready':     ThumbReadyPayload
+  'thumb:failed':    ThumbFailedPayload
   'thumb:batch_done': ThumbBatchDonePayload
   'library:changed': LibraryChangedPayload
   'photo:updated':   PhotoUpdatedPayload
@@ -49,6 +51,7 @@ export const TAURI_EVENTS = {
   SCAN_COMPLETED:  'scan:completed',
   SCAN_ERROR:      'scan:error',
   THUMB_READY:     'thumb:ready',
+  THUMB_FAILED:    'thumb:failed',
   THUMB_BATCH_DONE:'thumb:batch_done',
   LIBRARY_CHANGED: 'library:changed',
   PHOTO_UPDATED:   'photo:updated',

@@ -37,6 +37,7 @@ import { useEffect, useRef, useCallback } from 'react'
 import {
   loadThumbnail,
   preloadThumbnails,
+  isThumbFailed,
   isThumbNotReady,
   type ThumbPriority,
 } from '@/services/thumbnailLoader'
@@ -71,6 +72,12 @@ export interface ThumbnailState {
    * 此时应渲染骨架屏并等待 thumb:ready 事件后自动重试
    */
   isNotGenerated: boolean
+
+  /**
+   * true = 后端明确报告该尺寸生成失败（例如损坏/不支持的 RAW）。
+   * 此时应停止轮询并显示静态占位，而不是永久骨架屏。
+   */
+  isFailed: boolean
 
   /** 原始 TanStack Query 结果（用于高级场景） */
   query: UseQueryResult<string>
@@ -108,9 +115,11 @@ export function useThumbnail(
     staleTime: Infinity,           // 本地文件路径永不过期（由 eventBus 手动 invalidate）
     gcTime:    30 * 60 * 1000,     // 30 分钟无访问后 GC
 
-    // ThumbNotReadyError 不应被视为"错误"态（不重试，等 thumb:ready 事件）
+    // ThumbNotReadyError 不应被视为"错误"态（不重试，等 thumb:ready 事件）；
+    // ThumbFailedError 是后端明确失败（损坏/不支持的格式），重试只会反复
+    // 触发同一张图的解码和失败事件。
     retry: (failureCount, error) => {
-      if (isThumbNotReady(error)) return false
+      if (isThumbNotReady(error) || isThumbFailed(error)) return false
       return failureCount < 2
     },
 
@@ -120,12 +129,26 @@ export function useThumbnail(
 
   const isNotGenerated =
     query.isError && isThumbNotReady(query.error)
+  const isFailed =
+    query.isError && isThumbFailed(query.error)
+
+  // 兜底轮询：thumb:ready 事件可能因为调度器竞态/监听时机而错过。
+  // 只在“后端说还没生成”时轮询可见格子；生成失败或成功后立即停止。
+  const refetch = query.refetch
+  useEffect(() => {
+    if (!isNotGenerated || !photoId) return
+    const timer = window.setInterval(() => {
+      void refetch()
+    }, 1500)
+    return () => window.clearInterval(timer)
+  }, [isNotGenerated, photoId, refetch])
 
   return {
     url:            query.data,
     isLoading:      query.isLoading || query.isFetching,
     isReady:        query.isSuccess && Boolean(query.data),
     isNotGenerated,
+    isFailed,
     query,
   }
 }
@@ -143,6 +166,8 @@ export interface ThumbnailWithFallbackState {
   isLargeReady:  boolean
   /** 还在等待任何尺寸的加载 */
   isLoading:     boolean
+  /** 两个尺寸都不可用且后端明确报错（损坏/不支持的格式） */
+  isFailed:      boolean
 }
 
 /**
@@ -182,6 +207,7 @@ export function useThumbnailWithFallback(
     currentSize,
     isLargeReady: large.isReady,
     isLoading:    !medium.isReady && !large.isReady,
+    isFailed:     !large.isReady && medium.isFailed,
   }
 }
 
