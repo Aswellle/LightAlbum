@@ -32,7 +32,7 @@ import {
   type WaterfallLayoutState,
   type WaterfallItem,
 } from '../layout/waterfallLayout'
-import { queryVisibleWaterfallItems } from '../layout/spatialIndex'
+import { queryVisibleWaterfallItems, findCenterWaterfallItem } from '../layout/spatialIndex'
 
 interface UseWaterfallLayoutOptions {
   collection: PhotoCollection | null
@@ -45,6 +45,10 @@ interface UseWaterfallLayoutResult {
   containerRef: React.RefObject<HTMLDivElement | null>
   totalHeight: number
   visibleItems: WaterfallItem[]
+  /** 可见（含 overscan）照片 ID，供缩略图批量预取 */
+  visiblePhotoIds: string[]
+  /** 视口垂直中心最近的照片 ID，供 high 优先级调度 */
+  centerPhotoId: string | null
   allPhotoIds: string[]
 }
 
@@ -198,6 +202,20 @@ export function useWaterfallLayout({
       }))
   }, [layout, viewport.scrollTop, viewport.height])
 
+  const visiblePhotoIds = useMemo(
+    () => visibleItems.map((item) => item.photoId),
+    [visibleItems],
+  )
+
+  const centerPhotoId = useMemo(() => {
+    const center = findCenterWaterfallItem(
+      visibleItems,
+      viewport.scrollTop,
+      viewport.height,
+    )
+    return center?.photoId ?? null
+  }, [visibleItems, viewport.scrollTop, viewport.height])
+
   const totalHeight = layout?.state.totalHeight ?? 0
   const allPhotoIds = useMemo(() => [...orderedIds], [orderedIds])
 
@@ -205,6 +223,8 @@ export function useWaterfallLayout({
     containerRef,
     totalHeight,
     visibleItems,
+    visiblePhotoIds,
+    centerPhotoId,
     allPhotoIds,
   }
 }

@@ -17,6 +17,9 @@
  *     → 批量预加载，不返回 URL（纯副作用）
  *     → 由 VirtualGrid 在 overscan 区域提前预取
  *
+ *   useThumbnailPriority(centerPhotoId, size, enabled)
+ *     → 把视口中心照片提升到 high 优先级（纯副作用）
+ *
  * 与 thumbnailLoader 的关系：
  *   - thumbnailLoader 是纯函数模块，处理队列/缓存/IPC
  *   - 本文件将其包装为 React 生命周期友好的 Hook
@@ -255,6 +258,35 @@ export function usePreloadThumbnails(
       'low',
     )
   }, [photoIds, size, skip])
+}
+
+// ─────────────────────────────────────────────────────────
+//  useThumbnailPriority — 视口中心 high 优先级
+// ─────────────────────────────────────────────────────────
+
+/**
+ * 把视口垂直中心附近照片的缩略图提升到 `high` 优先级。
+ *
+ * 可见格子自身以 `normal` 请求；这个 Hook 只负责「用户最可能注视的那一张」，
+ * 让它在与其它可见请求竞争时先完成。快速滚动时中心不断变化，传入
+ * `enabled=false` 跳过提升，停止滚动后再补一次。
+ */
+export function useThumbnailPriority(
+  photoId: string | null,
+  size: ThumbSize = 's',
+  enabled = true,
+): void {
+  const lastKeyRef = useRef('')
+
+  useEffect(() => {
+    if (!enabled || !photoId) return
+    const key = `${photoId}:${size}`
+    if (lastKeyRef.current === key) return
+    lastKeyRef.current = key
+
+    // 失败由 useThumbnail 的查询状态负责展示，预取本身静默。
+    loadThumbnail(photoId, size, 'high').catch(() => {})
+  }, [photoId, size, enabled])
 }
 
 // ─────────────────────────────────────────────────────────

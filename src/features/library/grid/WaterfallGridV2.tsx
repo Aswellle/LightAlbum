@@ -17,7 +17,11 @@ import { motion } from 'framer-motion'
 import { useWaterfallLayout } from '../hooks/useWaterfallLayout'
 import { usePhotoEntity } from '../hooks/usePhotoEntity'
 import { useScrollVelocity } from '@/hooks/useScrollVelocity'
-import { useThumbnail } from '@/hooks/useThumbnail'
+import {
+  useThumbnail,
+  usePreloadThumbnails,
+  useThumbnailPriority,
+} from '@/hooks/useThumbnail'
 import { useLayoutStore, selectGridConfig } from '@/stores/layoutStore'
 import { useUiStore } from '@/stores/uiStore'
 import { usePreviewController } from '@/features/library/preview/PreviewController'
@@ -165,7 +169,7 @@ export const WaterfallGridV2 = memo(function WaterfallGridV2({
   hasMore = false,
 }: WaterfallGridV2Props) {
   const gridConfig = useLayoutStore(selectGridConfig)
-  const { onScroll: onScrollVelocity } = useScrollVelocity()
+  const { isFast, onScroll: onScrollVelocity } = useScrollVelocity()
 
   const config = useMemo(() => {
     if (!gridConfig) return null
@@ -176,11 +180,22 @@ export const WaterfallGridV2 = memo(function WaterfallGridV2({
     }
   }, [gridConfig])
 
-  const { containerRef, totalHeight, visibleItems, allPhotoIds } = useWaterfallLayout({
+  const {
+    containerRef,
+    totalHeight,
+    visibleItems,
+    visiblePhotoIds,
+    centerPhotoId,
+    allPhotoIds,
+  } = useWaterfallLayout({
     collection,
     config,
     resetKey: viewKey,
   })
+
+  // 可见项（含 overscan）以 low 预取；快速滚动时跳过，中心项停止滚动后提升到 high
+  usePreloadThumbnails(visiblePhotoIds, 'm', isFast)
+  useThumbnailPriority(centerPhotoId, 'm', !isFast)
 
   // ── 滚动：速度上报 + 触底加载更多 ──
   const handleScroll = useCallback(
