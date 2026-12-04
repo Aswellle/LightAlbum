@@ -129,6 +129,12 @@ export function useEventBus(): void {
         thumbReadyCallbacks.forEach((cb) => cb(photoId, size))
       }),
 
+      // ── thumb:failed ──────────────────────────────────────
+      listenTyped('thumb:failed', ({ photoId, size, error }) => {
+        console.warn(`[Thumb] Failed: ${photoId} (${size}) — ${error ?? 'unknown error'}`)
+        thumbFailedCallbacks.forEach((cb) => cb(photoId, size))
+      }),
+
       // ── thumb:batch_done ──────────────────────────────────
       listenTyped('thumb:batch_done', ({ count, remaining }) => {
         console.debug(`[Thumb] Batch done: ${count} done, ${remaining} remaining`)
@@ -210,6 +216,15 @@ const thumbReadyCallbacks = new Set<ThumbReadyCallback>()
 export function onThumbReady(cb: ThumbReadyCallback): () => void {
   thumbReadyCallbacks.add(cb)
   return () => thumbReadyCallbacks.delete(cb)
+}
+
+type ThumbFailedCallback = (photoId: string, size: 's' | 'm' | 'l') => void
+
+const thumbFailedCallbacks = new Set<ThumbFailedCallback>()
+
+export function onThumbFailed(cb: ThumbFailedCallback): () => void {
+  thumbFailedCallbacks.add(cb)
+  return () => thumbFailedCallbacks.delete(cb)
 }
 
 // ─────────────────────────────────────────────────────────

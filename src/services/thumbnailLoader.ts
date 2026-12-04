@@ -10,13 +10,15 @@ import type { ThumbSize } from '@/types/photo'
 import {
   getThumbnailScheduler,
   ThumbNotReadyError,
+  ThumbFailedError,
   isThumbNotReady,
+  isThumbFailed,
   type ThumbPriority,
 } from './thumbnail/ThumbnailScheduler'
 
 // ── 重新导出类型（保持兼容性）──
 export type { ThumbPriority }
-export { ThumbNotReadyError, isThumbNotReady }
+export { ThumbNotReadyError, ThumbFailedError, isThumbNotReady, isThumbFailed }
 
 /**
  * 加载缩略图 URL（优先级调度 + LRU 缓存）
@@ -65,8 +67,15 @@ export function getCacheSize(): number {
 // ── thumb:ready 事件集成 ──
 // 当缩略图生成完毕，清除缓存让下次请求拿到最新路径
 
-import { onThumbReady } from './eventBus'
+import { onThumbFailed, onThumbReady } from './eventBus'
 
 onThumbReady((photoId, size) => {
   invalidateThumbnail(photoId, size as ThumbSize)
+})
+
+onThumbFailed((photoId, size) => {
+  const scheduler = getThumbnailScheduler()
+  scheduler.notifyFailed(photoId, size as ThumbSize)
+  // S/M 是同一次解码生成的；S 失败时 M 也不可能成功。
+  if (size === 's') scheduler.notifyFailed(photoId, 'm')
 })

@@ -114,6 +114,8 @@ export class ThumbnailScheduler {
   private cache: LruCache<string, string>
   private taskMap = new Map<string, ThumbTask>()
   private keyGeneration = new Map<string, number>()
+  /** 后端已明确失败的 key；避免轮询不断重新请求同一张损坏图片 */
+  private failedKeys = new Set<string>()
 
   private highQueue = new Deque<ThumbTask>()
   private normalQueue = new Deque<ThumbTask>()
@@ -140,6 +142,9 @@ export class ThumbnailScheduler {
 
     const cached = this.cache.get(key)
     if (cached) return Promise.resolve(cached)
+    if (this.failedKeys.has(key)) {
+      return Promise.reject(new ThumbFailedError(photoId))
+    }
 
     const existing = this.taskMap.get(key)
     if (existing) {
@@ -189,20 +194,46 @@ export class ThumbnailScheduler {
     const key = this.cacheKey(photoId, size)
     const existing = this.taskMap.get(key)
     if (existing && existing.state === 'queued') {
-      existing.state = 'cancelled'
-      this.taskMap.delete(key)
+      this.detach(existing, 'cancelled')
+      existing.reject(new ThumbNotReadyError(photoId))
     }
   }
 
+  /**
+   * 标记某个尺寸的缩略图已更新/需要重新读取路径。
+   *
+   * 关键：running 任务也必须从 taskMap 摘除。旧实现只取消 queued 任务，
+   * 新请求会挂在仍在运行的旧任务上，并继承它即将产生的失败/旧结果。
+   * 这里同时 reject 旧任务，让已经在等待的查询立即结束并触发一次重取。
+   */
   invalidate(photoId: string, size: ThumbSize): void {
     const key = this.cacheKey(photoId, size)
     this.cache.delete(key)
+    // 成功事件优先于旧的失败标记（例如用户重新扫描后修复了图片）。
+    this.failedKeys.delete(key)
     this.keyGeneration.set(key, (this.keyGeneration.get(key) ?? 0) + 1)
 
     const existing = this.taskMap.get(key)
-    if (existing && existing.state === 'queued') {
-      existing.state = 'cancelled'
-      this.taskMap.delete(key)
+    if (existing) {
+      this.detach(existing, 'cancelled')
+      existing.reject(new ThumbNotReadyError(photoId))
+    }
+  }
+
+  /**
+   * 后端明确告知缩略图生成失败（例如损坏的 RAW）：停止轮询并让 UI 显示
+   * 一个静态占位，而不是永远闪烁骨架屏。
+   */
+  notifyFailed(photoId: string, size: ThumbSize): void {
+    const key = this.cacheKey(photoId, size)
+    this.cache.delete(key)
+    this.failedKeys.add(key)
+    this.keyGeneration.set(key, (this.keyGeneration.get(key) ?? 0) + 1)
+
+    const existing = this.taskMap.get(key)
+    if (existing) {
+      this.detach(existing, 'failed')
+      existing.reject(new ThumbFailedError(photoId))
     }
   }
 
@@ -223,6 +254,7 @@ export class ThumbnailScheduler {
     this.cache.clear()
     this.taskMap.clear()
     this.keyGeneration.clear()
+    this.failedKeys.clear()
     this.highQueue.clear()
     this.normalQueue.clear()
     this.lowQueue.clear()
@@ -235,6 +267,17 @@ export class ThumbnailScheduler {
 
   private cacheKey(photoId: string, size: ThumbSize): string {
     return `${photoId}:${size}`
+  }
+
+  /**
+   * 只有当 taskMap 仍然指向这个任务时才摘除，避免旧任务的迟到回调
+   * 删掉同 key 的新任务。
+   */
+  private detach(task: ThumbTask, state: ThumbTaskState): boolean {
+    if (this.taskMap.get(task.key) !== task) return false
+    task.state = state
+    this.taskMap.delete(task.key)
+    return true
   }
 
   private bucketFor(priority: ThumbPriority): Deque<ThumbTask> {
@@ -274,8 +317,11 @@ export class ThumbnailScheduler {
 
     const task = this.dequeueNext()
     if (!task) return
-    if (task.state === 'cancelled') {
-      this.taskMap.delete(task.key)
+    if (task.state !== 'queued') {
+      // promoteExisting 会在旧队列里留下一个 cancelled 副本，notifyFailed
+      // 也可能留下 failed 副本；它们可能和新任务共用 key，不能无条件
+      // taskMap.delete，否则会删掉新任务。
+      if (this.taskMap.get(task.key) === task) this.taskMap.delete(task.key)
       this.scheduleNext()
       return
     }
@@ -295,39 +341,47 @@ export class ThumbnailScheduler {
     try {
       const cached = this.cache.get(key)
       if (cached) {
-        task.state = 'fulfilled'
-        this.taskMap.delete(key)
-        task.resolve(cached)
+        if (this.detach(task, 'fulfilled')) task.resolve(cached)
         return
       }
 
       const currentGen = this.keyGeneration.get(key) ?? 0
       if (task.generation !== currentGen) {
-        task.state = 'cancelled'
-        this.taskMap.delete(key)
-        task.reject(new ThumbNotReadyError(task.photoId))
+        if (this.detach(task, 'cancelled')) {
+          task.reject(new ThumbNotReadyError(task.photoId))
+        }
         return
       }
 
       const filePath = await api.thumbnails.getPath(task.photoId, task.size)
 
+      // 等待 IPC 期间可能收到 thumb:ready / thumb:failed / invalidate。
+      // 此时旧结果必须丢弃，且不能影响同 key 的新任务。
+      if (task.state === 'cancelled') return
+      const latestGen = this.keyGeneration.get(key) ?? 0
+      if (task.generation !== latestGen) {
+        if (this.detach(task, 'cancelled')) {
+          task.reject(new ThumbNotReadyError(task.photoId))
+        }
+        return
+      }
+
       if (!filePath) {
-        task.state = 'failed'
-        this.taskMap.delete(key)
-        task.reject(new ThumbNotReadyError(task.photoId))
+        if (this.detach(task, 'failed')) {
+          task.reject(new ThumbNotReadyError(task.photoId))
+        }
         return
       }
 
       const url = convertFileSrc(filePath)
       this.cache.set(key, url)
-      task.state = 'fulfilled'
-      this.taskMap.delete(key)
-      task.resolve(url)
-      this.onResult?.(task.photoId, task.size, url)
+      if (this.detach(task, 'fulfilled')) {
+        task.resolve(url)
+        this.onResult?.(task.photoId, task.size, url)
+      }
     } catch (err) {
-      task.state = 'failed'
-      this.taskMap.delete(key)
-      task.reject(err)
+      if (task.state === 'cancelled') return
+      if (this.detach(task, 'failed')) task.reject(err)
     }
   }
 }
@@ -341,6 +395,17 @@ export class ThumbNotReadyError extends Error {
 
 export function isThumbNotReady(err: unknown): err is ThumbNotReadyError {
   return err instanceof ThumbNotReadyError
+}
+
+export class ThumbFailedError extends Error {
+  constructor(public photoId: string) {
+    super(`Thumbnail generation failed: ${photoId}`)
+    this.name = 'ThumbFailedError'
+  }
+}
+
+export function isThumbFailed(err: unknown): err is ThumbFailedError {
+  return err instanceof ThumbFailedError
 }
 
 let instance: ThumbnailScheduler | null = null

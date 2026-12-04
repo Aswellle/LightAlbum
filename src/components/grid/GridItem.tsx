@@ -76,6 +76,36 @@ function SkeletonCell({ size }: { size: number }) {
   )
 }
 
+/** 缩略图生成失败时的静态占位（不再无限闪烁骨架屏） */
+function FailedCell({ size, fileName }: { size: number; fileName: string }) {
+  const ext = fileName.split('.').pop()?.toUpperCase() ?? ''
+  return (
+    <div style={{
+      width:           size,
+      height:          size,
+      display:         'flex',
+      flexDirection:   'column',
+      alignItems:      'center',
+      justifyContent:  'center',
+      gap:             6,
+      backgroundColor: 'var(--la-bg-overlay)',
+      color:           'var(--la-text-secondary)',
+      userSelect:      'none',
+    }}>
+      <Icon name="images" size={22} color="currentColor" />
+      {ext && (
+        <span style={{
+          fontSize:   'var(--la-text-xs)',
+          fontWeight: 'var(--la-weight-medium)',
+          opacity:    0.75,
+        }}>
+          {ext}
+        </span>
+      )}
+    </div>
+  )
+}
+
 // ─────────────────────────────────────────────────────────
 //  CheckboxOverlay — 选择模式下的圆形 checkbox
 // ─────────────────────────────────────────────────────────
@@ -148,7 +178,7 @@ export const GridItem = memo(function GridItem({ photo, size, allIds }: GridItem
   const { albumId, isPrivateAlbum, removeFromAlbum } = useAlbumContext()
   const openTagEditor = useTagEditor()  // Phase-B M-12
 
-  const { url: thumbUrl } = useThumbnail(photo.id, 's', 'normal')
+  const { url: thumbUrl, isFailed: thumbFailed } = useThumbnail(photo.id, 's', 'normal')
 
   // 挂载时缩略图缓存已命中 → 直接显示，不做淡入。
   //       否则虚拟化回收 / 切换视图等重挂载场景下每张照片都会重新淡入一次，
@@ -495,6 +525,8 @@ export const GridItem = memo(function GridItem({ photo, size, allIds }: GridItem
           }}
           draggable={false}
         />
+      ) : thumbFailed ? (
+        <FailedCell size={size} fileName={photo.fileName} />
       ) : (
         <SkeletonCell size={size} />
       )}
