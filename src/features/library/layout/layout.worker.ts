@@ -6,7 +6,7 @@ import {
   type WaterfallLayoutState,
 } from './waterfallLayout'
 import {
-  type PhotoEntity,
+  type LayoutEntity,
   getDisplayAspectRatio,
 } from '@/domain/photo/photoTypes'
 
@@ -15,7 +15,7 @@ export interface LayoutBuildRequest {
   requestId: number
   payload: {
     orderedIds: string[]
-    entities: Record<string, PhotoEntity>
+    entities: Record<string, LayoutEntity>
     config: WaterfallConfig
     generation: number
   }
@@ -26,7 +26,7 @@ export interface LayoutAppendRequest {
   requestId: number
   payload: {
     newIds: string[]
-    entities: Record<string, PhotoEntity>
+    entities: Record<string, LayoutEntity>
     generation: number
     /** newIds[0] 在 orderedIds 中的全局索引 */
     baseIndex: number
@@ -78,7 +78,7 @@ ctx.onmessage = (e: MessageEvent<WorkerRequest>) => {
 function appendInWorker(
   state: WaterfallLayoutState,
   newIds: string[],
-  entityLookup: (id: string) => PhotoEntity | undefined,
+  entityLookup: (id: string) => LayoutEntity | undefined,
   generation: number,
   baseIndex: number,
 ): WaterfallLayoutState {

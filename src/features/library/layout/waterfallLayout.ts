@@ -9,7 +9,7 @@
  *   - 视口查询使用列内二分查找，O(C log(N/C) + V)
  */
 
-import type { PhotoEntity } from '@/domain/photo/photoTypes'
+import type { LayoutEntity } from '@/domain/photo/photoTypes'
 import { getDisplayAspectRatio } from '@/domain/photo/photoTypes'
 
 // ─────────────────────────────────────────────────────────
@@ -123,7 +123,7 @@ function ensureCapacity(state: WaterfallLayoutState, required: number): void {
  */
 export function buildWaterfallLayout(
   orderedIds: string[],
-  entityLookup: (id: string) => PhotoEntity | undefined,
+  entityLookup: (id: string) => LayoutEntity | undefined,
   config: WaterfallConfig,
   generation: number = 0,
 ): WaterfallLayoutState {
@@ -185,7 +185,7 @@ export function buildWaterfallLayout(
 export function appendWaterfallLayout(
   state: WaterfallLayoutState,
   newIds: string[],
-  entityLookup: (id: string) => PhotoEntity | undefined,
+  entityLookup: (id: string) => LayoutEntity | undefined,
   baseIndex: number = 0,
 ): WaterfallLayoutState {
   if (newIds.length === 0) return state

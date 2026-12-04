@@ -121,8 +121,11 @@ export function buildGroupLabel(key: string): string {
 const EXIF_ROTATED_MIN = 5
 const EXIF_ROTATED_MAX = 8
 
+/** 布局只需要几何字段，避免把完整实体克隆进 Worker */
+export type LayoutEntity = Pick<PhotoEntity, 'width' | 'height' | 'orientation'>
+
 /** 从 ISO 时间戳计算月份分组键（UTC）*/
-export function getDisplayAspectRatio(entity: PhotoEntity): number {
+export function getDisplayAspectRatio(entity: LayoutEntity): number {
   const ar = entity.width / entity.height
   if (entity.orientation >= EXIF_ROTATED_MIN && entity.orientation <= EXIF_ROTATED_MAX) {
     return 1 / ar
