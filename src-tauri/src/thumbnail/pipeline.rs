@@ -849,6 +849,7 @@ mod tests {
             file_hash: id.to_string(),
             priority,
             need_large,
+            need_xl: false,
         }
     }
 
