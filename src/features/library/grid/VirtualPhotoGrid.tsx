@@ -6,73 +6,45 @@
  *   - 不再创建全量 rows 对象（100K 照片 → 0 个对象）
  *   - 使用 FixedGridIndex 轻量索引 + 二分查找定位可见行
  *   - 仅创建 visible row 对象（通常 < 20 个）
- *   - scroll handler 不做 Array filter
+ *   - 单元格直接订阅自身实体（O(1)），不再从整表数组查找
  *
- * 视觉输出与旧版完全一致，可无缝替换。
+ * 视觉输出与旧版 VirtualGrid 一致（行高、间距、分组标题、三态互斥），
+ * 并保留 E2E 依赖的 data-testid / data-grid-state 观测点。
  */
 
 import { useCallback, memo } from 'react'
 import { useVirtualCollection } from '../hooks/useVirtualCollection'
+import { usePhotoEntity } from '../hooks/usePhotoEntity'
 import { useScrollVelocity } from '@/hooks/useScrollVelocity'
 import { usePreloadThumbnails } from '@/hooks/useThumbnail'
 import { useLayoutStore, selectGridConfig } from '@/stores/layoutStore'
-import { usePhotoEntityStore } from '@/stores/photoEntityStore'
 import type { PhotoCollection } from '@/stores/collectionStore'
 import type { VisibleGridRow } from '../layout/types'
-import type { PhotoEntity } from '@/domain/photo/photoTypes'
 import { DateGroup } from '@/components/grid/DateGroup'
 import { GridItem } from '@/components/grid/GridItem'
+import { GridSkeleton } from '@/components/grid/GridSkeleton'
+import { GridEmptyState } from '@/components/grid/GridEmptyState'
 
 // ─────────────────────────────────────────────────────────
-//  加载态骨架屏
+//  EntityCell — 单实体订阅，实体变化只重渲染自身
 // ─────────────────────────────────────────────────────────
 
-function GridSkeleton({ columns, itemSize, gap }: { columns: number; itemSize: number; gap: number }) {
-  return (
-    <div style={{ padding: `0 ${gap}px`, display: 'flex', flexDirection: 'column', gap }}>
-      {Array.from({ length: 8 }).map((_, rowIdx) => (
-        <div key={rowIdx} style={{ display: 'flex', gap }}>
-          {Array.from({ length: columns }).map((_, colIdx) => (
-            <div
-              key={colIdx}
-              style={{
-                width: itemSize,
-                height: itemSize,
-                borderRadius: 8,
-                backgroundColor: 'var(--la-bg-raised)',
-                animation: 'pulse 1.5s ease-in-out infinite',
-              }}
-            />
-          ))}
-        </div>
-      ))}
-    </div>
-  )
+interface EntityCellProps {
+  id: string
+  size: number
+  allIds: string[]
 }
 
-// ─────────────────────────────────────────────────────────
-//  空态
-// ─────────────────────────────────────────────────────────
+const EntityCell = memo(function EntityCell({ id, size, allIds }: EntityCellProps) {
+  const photo = usePhotoEntity(id)
 
-function EmptyState() {
-  return (
-    <div
-      style={{
-        display: 'flex',
-        flexDirection: 'column',
-        alignItems: 'center',
-        justifyContent: 'center',
-        height: '100%',
-        color: 'var(--la-text-muted)',
-        gap: 12,
-      }}
-    >
-      <div style={{ fontSize: 48 }}>📷</div>
-      <div style={{ fontSize: 16, fontWeight: 500 }}>暂无照片</div>
-      <div style={{ fontSize: 13, opacity: 0.7 }}>导入文件夹开始管理你的照片库</div>
-    </div>
-  )
-}
+  if (!photo) {
+    // 实体暂时缺失（删除事件先于集合更新）时保留占位，避免行内格子移位
+    return <div style={{ width: size, height: size, flexShrink: 0 }} />
+  }
+
+  return <GridItem photo={photo} size={size} allIds={allIds} />
+})
 
 // ─────────────────────────────────────────────────────────
 //  RowRenderer — 渲染单行
@@ -95,14 +67,8 @@ const RowRenderer = memo(function RowRenderer({
   orderedIds,
   allIds,
 }: RowRendererProps) {
-  const entities = usePhotoEntityStore((s) => s.byId)
-
   if (row.isHeader) {
-    const groupPhotoIds: string[] = []
-    for (let i = row.photoStart; i < row.photoEnd; i++) {
-      const id = orderedIds[i]
-      if (id) groupPhotoIds.push(id)
-    }
+    const groupPhotoIds = orderedIds.slice(row.photoStart, row.photoEnd)
     return (
       <DateGroup
         label={row.sectionLabel ?? ''}
@@ -112,25 +78,19 @@ const RowRenderer = memo(function RowRenderer({
     )
   }
 
-  const photos: PhotoEntity[] = []
+  const ids: string[] = []
   for (let i = row.photoStart; i < row.photoEnd; i++) {
     const id = orderedIds[i]
-    const entity = id ? entities[id] : undefined
-    if (entity) photos.push(entity)
+    if (id) ids.push(id)
   }
 
   return (
     <div style={{ display: 'flex', gap }}>
-      {photos.map((photo) => (
-        <GridItem
-          key={photo.id}
-          photo={photo}
-          size={itemSize}
-          allIds={allIds}
-        />
+      {ids.map((id) => (
+        <EntityCell key={id} id={id} size={itemSize} allIds={allIds} />
       ))}
-      {photos.length < columns &&
-        Array.from({ length: columns - photos.length }).map((_, i) => (
+      {ids.length < columns &&
+        Array.from({ length: columns - ids.length }).map((_, i) => (
           <div key={`pad-${i}`} style={{ width: itemSize, height: itemSize, flexShrink: 0 }} />
         ))}
     </div>
@@ -144,6 +104,10 @@ const RowRenderer = memo(function RowRenderer({
 interface VirtualPhotoGridProps {
   collection: PhotoCollection | null
   isLoading?: boolean
+  /** 内容是否已对应当前视图（false 时不得渲染集合中的旧照片） */
+  isSynced?: boolean
+  /** 视图键：变化时滚动回顶部（切换视图从第一张照片开始） */
+  viewKey?: string
   onLoadMore?: () => void
   hasMore?: boolean
 }
@@ -151,6 +115,8 @@ interface VirtualPhotoGridProps {
 export const VirtualPhotoGrid = memo(function VirtualPhotoGrid({
   collection,
   isLoading = false,
+  isSynced = true,
+  viewKey,
   onLoadMore,
   hasMore = false,
 }: VirtualPhotoGridProps) {
@@ -167,11 +133,15 @@ export const VirtualPhotoGrid = memo(function VirtualPhotoGrid({
     allPhotoIds,
   } = useVirtualCollection({
     collection,
-    config: config ? { columns: config.columns, itemSize: config.itemSize, gap: config.gap } : null,
+    config: config
+      ? { columns: config.columns, itemSize: config.itemSize, gap: config.gap }
+      : null,
+    resetKey: viewKey,
   })
 
   usePreloadThumbnails(visiblePhotoIds, 's', isFast)
 
+  // ── 滚动触底加载更多 ──
   const handleScroll = useCallback(
     (e: React.UIEvent<HTMLDivElement>) => {
       onScrollVelocity(e)
@@ -184,14 +154,21 @@ export const VirtualPhotoGrid = memo(function VirtualPhotoGrid({
     [onScrollVelocity, onLoadMore, hasMore],
   )
 
+  // ── 内容 / 骨架屏 / 空态（三态互斥，判定与旧版一致）──
   if (!config) return null
   const { columns, itemSize, gap } = config
-  const isEmpty = !collection || (collection.orderedIds.length === 0 && !isLoading)
+  const orderedIds = collection?.orderedIds ?? []
+  const hasContent = isSynced && orderedIds.length > 0
+  const showSkeleton = !hasContent && (isLoading || !isSynced)
+  const showEmpty = !hasContent && !isLoading && isSynced
 
   return (
     <div
       ref={containerRef}
       onScroll={handleScroll}
+      data-testid="photo-grid"
+      // 三态标记：E2E 逐帧断言「不出现空白网格 / 空态闪烁」的观测点
+      data-grid-state={hasContent ? 'content' : showSkeleton ? 'skeleton' : 'empty'}
       style={{
         height: '100%',
         overflowY: 'auto',
@@ -200,12 +177,19 @@ export const VirtualPhotoGrid = memo(function VirtualPhotoGrid({
         backgroundColor: 'var(--la-bg-app)',
       }}
     >
-      {isLoading && <GridSkeleton columns={columns} itemSize={itemSize} gap={gap} />}
-      {isEmpty && <EmptyState />}
+      {/* 加载骨架屏 */}
+      {showSkeleton && <GridSkeleton columns={columns} itemSize={itemSize} gap={gap} />}
 
-      {!isLoading && !isEmpty && (
+      {/* 空态 */}
+      {showEmpty && <GridEmptyState />}
+
+      {/* 虚拟化内容区 */}
+      {hasContent && (
         <div style={{ height: totalHeight, position: 'relative' }}>
+          {/* 上方占位 */}
           <div style={{ height: offsetTop }} />
+
+          {/* 可见行 */}
           <div style={{ padding: `0 ${gap}px` }}>
             {visibleRows.map((row) => (
               <div
@@ -220,13 +204,14 @@ export const VirtualPhotoGrid = memo(function VirtualPhotoGrid({
                   columns={columns}
                   itemSize={itemSize}
                   gap={gap}
-                  orderedIds={collection?.orderedIds ?? []}
-
+                  orderedIds={orderedIds}
                   allIds={allPhotoIds}
                 />
               </div>
             ))}
           </div>
+
+          {/* 下方占位 */}
           <div style={{ height: offsetBottom }} />
         </div>
       )}
