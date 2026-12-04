@@ -24,7 +24,7 @@ import { memo, useCallback, useRef } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { useQueryClient, useQuery } from '@tanstack/react-query'
 import { useThumbnail } from '@/hooks/useThumbnail'
-import { usePreviewStore } from '@/stores/previewStore'
+import { usePreviewController } from '@/features/library/preview/PreviewController'
 import {
   useSelectionStore,
   selectIsSelected,
@@ -140,7 +140,7 @@ export const GridItem = memo(function GridItem({ photo, size, allIds }: GridItem
 
   // updatePhoto removed - handled via optimistic mutations in handleFavorite
 
-  const openPreview = usePreviewStore((s) => s.open)
+  const openPreview = usePreviewController((s) => s.open)
   const openOnDoubleClick = useUiStore((s) => s.previewOnDoubleClick)
   const openCtxMenu = useUiStore((s) => s.openContextMenu)
   const photoIds    = usePhotoStore(selectPhotos).map((p) => p.id)
