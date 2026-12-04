@@ -48,6 +48,7 @@ import {
 import {
   filePathToPreviewUrl,
   resolvePreviewSource,
+  shouldLoadOriginal,
   supportsOriginalPreview,
 } from '@/features/library/preview/previewSource'
 import { usePhotoStore } from '@/stores/photoStore'
@@ -235,9 +236,12 @@ const ImageContent = memo(function ImageContent({
 
   // Tauri asset:// 协议 URL → 浏览器直接读磁盘原文件。
   // HEIC/RAW/TIFF 等 WebView 无法解码的格式不加载原图，改用后端 L 预览图。
+  // 即便格式支持，也只在用户放大后才请求原图：打开预览先用 M/L 出图。
   const canUseOriginal = supportsOriginalPreview(photo?.format, photo?.fileName)
   const originalUrl =
-    canUseOriginal && photo?.filePath ? filePathToPreviewUrl(photo.filePath) : undefined
+    shouldLoadOriginal(scale, canUseOriginal) && photo?.filePath
+      ? filePathToPreviewUrl(photo.filePath)
+      : undefined
 
   // 底图：'s' 在网格里通常已缓存 → 切换照片时立即可见；
   // 'm' 更清晰；'l'（1600px）就绪后作为预览级底图。原图加载完成后再覆盖。
@@ -261,8 +265,11 @@ const ImageContent = memo(function ImageContent({
   const [originalLoaded, setOriginalLoaded] = useState(false)
   const imgRef = useRef<HTMLImageElement>(null)
 
-  // 原图已在缓存中（complete）时无需等待 onLoad 事件
+  // 原图已在缓存中（complete）时无需等待 onLoad 事件。
+  // URL 变化（进入/退出放大、切换照片）时先复位，避免旧的原图状态
+  // 让控制器把已经卸载的原图当成当前图源。
   useEffect(() => {
+    setOriginalLoaded(false)
     const img = imgRef.current
     if (img?.complete && img.naturalWidth > 0) {
       const size = { w: img.naturalWidth, h: img.naturalHeight }
