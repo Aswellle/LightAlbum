@@ -46,6 +46,9 @@ lru                 = "0.18.2"
 image = "0.25"
 webp  = "0.3"
 
+# 相机 RAW 内嵌预览提取（CR2/CR3/NEF/ARW/DNG/ORF/RW2/RAF …）
+rawler = "0.8"
+
 # EXIF 解析
 kamadak-exif = "0.5"
 
