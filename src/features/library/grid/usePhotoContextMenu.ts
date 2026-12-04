@@ -8,7 +8,7 @@ import type { QueryClient } from '@tanstack/react-query'
 import { api } from '@/services/tauriIpc'
 import { toast } from '@/stores/uiStore'
 import type { ContextMenuItem } from '@/stores/uiStore'
-import { usePhotoStore } from '@/stores/photoStore'
+import { patchPhotoInStores } from '@/data/photos/photoMutations'
 import { useSelectionStore } from '@/stores/selectionStore'
 import type { PhotoThumb } from '@/types/photo'
 import type { AlbumSummary } from '@/types/album'
@@ -127,7 +127,7 @@ export function usePhotoContextMenu({
                   icon: 'heart' as const,
                   onClick: () => {
                     selectedIds.forEach((id) =>
-                      usePhotoStore.getState().updatePhoto(id, { isFavorite: true }),
+                      patchPhotoInStores(id, { isFavorite: true }),
                     )
                     Promise.all(selectedIds.map((id) => api.photos.setFavorite(id, true)))
                       .then(() => {
@@ -136,7 +136,7 @@ export function usePhotoContextMenu({
                       })
                       .catch(() => {
                         selectedIds.forEach((id) =>
-                          usePhotoStore.getState().updatePhoto(id, { isFavorite: false }),
+                          patchPhotoInStores(id, { isFavorite: false }),
                         )
                         toast.error('操作失败')
                       })
@@ -216,9 +216,7 @@ export function usePhotoContextMenu({
                     | 'heart',
                   onClick: () => {
                     const newFav = !photo.isFavorite
-                    usePhotoStore
-                      .getState()
-                      .updatePhoto(photo.id, { isFavorite: newFav })
+                    patchPhotoInStores(photo.id, { isFavorite: newFav })
                     api.photos
                       .setFavorite(photo.id, newFav)
                       .then(() => {
@@ -226,9 +224,7 @@ export function usePhotoContextMenu({
                         queryClient.invalidateQueries({ queryKey: ['stats'] })
                       })
                       .catch(() => {
-                        usePhotoStore
-                          .getState()
-                          .updatePhoto(photo.id, { isFavorite: photo.isFavorite })
+                        patchPhotoInStores(photo.id, { isFavorite: photo.isFavorite })
                         toast.error('操作失败')
                       })
                   },

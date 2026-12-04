@@ -18,8 +18,8 @@ import { useCallback, memo, useMemo } from 'react'
 
 import { motion, AnimatePresence } from 'framer-motion'
 import { useQueryClient } from '@tanstack/react-query'
-import { usePhotoStore, selectPhotos } from '@/stores/photoStore'
 import { useCollectionStore, selectFacadeCollection } from '@/stores/collectionStore'
+import { removePhotosFromStores } from '@/data/photos/photoMutations'
 import { VirtualPhotoGrid } from '@/features/library/grid/VirtualPhotoGrid'
 import {
   useSelectionStore,
@@ -126,8 +126,8 @@ function TrashBtn({ onClick, label, icon, danger, disabled, active, compact }: T
 // ─────────────────────────────────────────────────────────
 
 const TrashActionBar = memo(function TrashActionBar() {
-  const photos          = usePhotoStore(selectPhotos)
-  const allIds          = photos.map((p) => p.id)
+  const collection      = useCollectionStore(selectFacadeCollection)
+  const allIds          = useMemo(() => collection?.orderedIds ?? [], [collection])
   const selectedIds     = useSelectionStore(selectSelectedIds)
   const selectedCount   = useSelectionStore(selectSelectedCount)
   const isSelectionMode = useSelectionStore(selectIsSelectionMode)
@@ -135,7 +135,7 @@ const TrashActionBar = memo(function TrashActionBar() {
   const clearSelection  = useSelectionStore((s) => s.clearSelection)
   const enterSelection  = useSelectionStore((s) => s.enterSelectionMode)
   const exitSelection   = useSelectionStore((s) => s.exitSelectionMode)
-  const removePhotos    = usePhotoStore((s) => s.removePhotos)
+  
   const confirm         = useConfirmDialog()
   const queryClient     = useQueryClient()
 
@@ -166,12 +166,12 @@ const TrashActionBar = memo(function TrashActionBar() {
     if (!ok) return
     try {
       await api.photos.restore(ids)
-      removePhotos(ids)
+      removePhotosFromStores(ids)
       exitSelection()
       queryClient.resetQueries({ queryKey: ['photos'] })
       toast.success(`已恢复 ${ids.length} 张照片`)
     } catch { toast.error('恢复失败，请重试') }
-  }, [getTargetIds, hasSelection, confirm, removePhotos, exitSelection, queryClient])
+  }, [getTargetIds, hasSelection, confirm, exitSelection, queryClient])
 
   // ── 清除记录（不删磁盘文件）──
   const handlePurgeData = useCallback(async () => {
@@ -187,12 +187,12 @@ const TrashActionBar = memo(function TrashActionBar() {
     if (!ok) return
     try {
       await api.photos.purgeData(ids)
-      removePhotos(ids)
+      removePhotosFromStores(ids)
       exitSelection()
       queryClient.resetQueries({ queryKey: ['photos'] })
       toast.success(`已从程序中清除 ${ids.length} 张照片（磁盘文件保留）`)
     } catch { toast.error('清除失败，请重试') }
-  }, [getTargetIds, confirm, removePhotos, exitSelection, queryClient])
+  }, [getTargetIds, confirm, exitSelection, queryClient])
 
   // ── 彻底删除（同时删除磁盘文件）──
   const handlePurge = useCallback(async () => {
@@ -208,12 +208,12 @@ const TrashActionBar = memo(function TrashActionBar() {
     if (!ok) return
     try {
       await api.photos.purge(ids)
-      removePhotos(ids)
+      removePhotosFromStores(ids)
       exitSelection()
       queryClient.resetQueries({ queryKey: ['photos'] })
       toast.success(`已永久删除 ${ids.length} 张照片`)
     } catch { toast.error('删除失败，请重试') }
-  }, [getTargetIds, confirm, removePhotos, exitSelection, queryClient])
+  }, [getTargetIds, confirm, exitSelection, queryClient])
 
   return (
     <div style={{

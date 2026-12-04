@@ -8,7 +8,7 @@
  *  └────────────────────────────┴──────────────────┴─────────────────┘
  *
  * 左侧：
- *   - "12,345 张照片"（来自 photoStore.total）
+ *   - "12,345 张照片"（来自当前集合的 total）
  *   - 有选中时追加 "· 3 张已选中"
  *   - 搜索视图时追加 "· 搜索结果"
  *
@@ -28,7 +28,7 @@
 
 import { memo } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
-import { usePhotoStore, selectTotal } from '@/stores/photoStore'
+import { useCollectionStore, selectFacadeCollection } from '@/stores/collectionStore'
 import { useSelectionStore, selectSelectedCount } from '@/stores/selectionStore'
 import { useUiStore, selectIsScanning, selectScanProgress, selectCurrentView, selectIsPrivateAlbumUnlocked } from '@/stores/uiStore'
 import { useLayoutStore, selectMode, selectDensity, selectDensityLabel } from '@/stores/layoutStore'
@@ -40,7 +40,8 @@ import type { ScanPhase } from '@/types/photo'
 // ─────────────────────────────────────────────────────────
 
 const PhotoCountLabel = memo(function PhotoCountLabel() {
-  const total                   = usePhotoStore(selectTotal)
+  const collection              = useCollectionStore(selectFacadeCollection)
+  const total                   = collection?.total ?? 0
   const selectedCount           = useSelectionStore(selectSelectedCount)
   const currentView             = useUiStore(selectCurrentView)
   const isPrivateAlbumUnlocked  = useUiStore(selectIsPrivateAlbumUnlocked)

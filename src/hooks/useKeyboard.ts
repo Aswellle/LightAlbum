@@ -9,14 +9,15 @@
  *
  * v2 变更（保留）：
  *   - F 键收藏逻辑：全部已收藏→全部取消，否则→全部收藏
- *   - 乐观更新 photoStore + invalidate QueryClient
+ *   - 乐观更新实体 store + invalidate QueryClient
  */
 
 import { useEffect, useCallback } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { usePreviewController } from '@/features/library/preview/PreviewController'
 import { useSelectionStore } from '@/stores/selectionStore'
-import { usePhotoStore } from '@/stores/photoStore'
+import { usePhotoEntityStore } from '@/stores/photoEntityStore'
+import { patchPhotoInStores } from '@/data/photos/photoMutations'
 import { api } from '@/services/tauriIpc'
 import { toast } from '@/stores/uiStore'
 
@@ -52,12 +53,11 @@ export function useKeyboard(allIds: string[]) {
           e.preventDefault()
           const photoId = preview.photoId
           if (!photoId) return
-          const photos = usePhotoStore.getState().photos
-          const photo  = photos.find((p) => p.id === photoId)
+          const photo  = usePhotoEntityStore.getState().byId[photoId]
           const newFav = !(photo?.isFavorite ?? false)
           api.photos.setFavorite(photoId, newFav)
             .then(() => {
-              usePhotoStore.getState().updatePhoto(photoId, { isFavorite: newFav })
+              patchPhotoInStores(photoId, { isFavorite: newFav })
               queryClient.invalidateQueries({ queryKey: ['photos'] })
               toast.success(newFav ? '已添加到收藏' : '已取消收藏')
             })
@@ -148,14 +148,13 @@ export function useKeyboard(allIds: string[]) {
           : []
         if (ids.length === 0) break
 
-        const photos   = usePhotoStore.getState().photos
-        const allFaved = ids.every((id) => photos.find((p) => p.id === id)?.isFavorite === true)
+        const byId     = usePhotoEntityStore.getState().byId
+        const allFaved = ids.every((id) => byId[id]?.isFavorite === true)
         const newFav   = !allFaved
 
         Promise.all(ids.map((id) => api.photos.setFavorite(id, newFav)))
           .then(() => {
-            const store = usePhotoStore.getState()
-            ids.forEach((id) => store.updatePhoto(id, { isFavorite: newFav }))
+            ids.forEach((id) => patchPhotoInStores(id, { isFavorite: newFav }))
             queryClient.invalidateQueries({ queryKey: ['photos'] })
             toast.success(
               newFav

@@ -23,7 +23,11 @@ import {
   selectIsExifOpen,
   selectIsUiHidden,
 } from '@/features/library/preview/PreviewController'
-import { usePhotoStore } from '@/stores/photoStore'
+import { usePhotoEntityStore } from '@/stores/photoEntityStore'
+import {
+  patchPhotoInStores,
+  removePhotosFromStores,
+} from '@/data/photos/photoMutations'
 import { ConfirmDialog, type ConfirmDialogOptions } from '@/components/common/ConfirmDialog'
 import { Icon } from '@/components/common/Icon'
 import { api } from '@/services/tauriIpc'
@@ -182,8 +186,7 @@ export const PreviewToolbar = memo(function PreviewToolbar({ photoId }: PreviewT
   const currentIndex = usePreviewController((s) => s.index)
   const totalCount   = usePreviewController((s) => s.orderedIds.length)
 
-  const photos       = usePhotoStore((s) => s.photos)
-  const currentPhoto = photos.find((p) => p.id === photoId)
+  const currentPhoto = usePhotoEntityStore((s) => s.byId[photoId] ?? null)
 
   const queryClient = useQueryClient()
 
@@ -218,13 +221,13 @@ export const PreviewToolbar = memo(function PreviewToolbar({ photoId }: PreviewT
   const favMutation = useMutation({
     mutationFn: (fav: boolean) => api.photos.setFavorite(photoId, fav),
     onMutate: (fav) => {
-      const prev = usePhotoStore.getState().photos.find((p) => p.id === photoId)?.isFavorite
-      usePhotoStore.getState().updatePhoto(photoId, { isFavorite: fav })
+      const prev = usePhotoEntityStore.getState().byId[photoId]?.isFavorite
+      patchPhotoInStores(photoId, { isFavorite: fav })
       return { prev }
     },
     onError: (_, __, context) => {
       if (context?.prev !== undefined) {
-        usePhotoStore.getState().updatePhoto(photoId, { isFavorite: context.prev })
+        patchPhotoInStores(photoId, { isFavorite: context.prev })
       }
       toast.error('操作失败')
     },
@@ -247,7 +250,7 @@ export const PreviewToolbar = memo(function PreviewToolbar({ photoId }: PreviewT
     if (!ok) return
     try {
       await api.photos.delete([photoId])
-      usePhotoStore.getState().removePhotos([photoId])
+      removePhotosFromStores([photoId])
       queryClient.invalidateQueries({ queryKey: ['photos'] })
       close()
       toast.success('已移入回收站', {

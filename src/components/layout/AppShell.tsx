@@ -36,7 +36,7 @@ import {
   selectIsSidebarCollapsed,
 } from '@/stores/uiStore'
 import { useLayoutStore } from '@/stores/layoutStore'
-import { usePhotoStore, selectPhotos } from '@/stores/photoStore'
+import { useCollectionStore, selectFacadeCollection } from '@/stores/collectionStore'
 import { useQuery } from '@tanstack/react-query'
 import { api } from '@/services/tauriIpc'
 import type { ViewState } from '@/types/layout'
@@ -163,7 +163,7 @@ function MainContent({ view }: { view: ViewState }) {
   //   这段时间里内容区必然出现「空态提示 / 空白网格」的中间帧，而且整棵网格
   //   （虚拟化范围、滚动位置、缩略图元素）都要重新挂载一次，视觉上就是闪烁。
   //
-  //   现在保持同一棵子树挂载：照片内容的替换完全由 photoStore 的视图键原子切换
+  //   现在保持同一棵子树挂载：照片内容的替换完全由集合 store 的视图键原子切换
   //   在绘制前完成，切换选项卡在同一帧内得到最终画面。
   return (
     <div
@@ -219,9 +219,9 @@ export function AppShell() {
   const isSidebarResizing    = useUiStore((s) => s.isSidebarResizing)
   const setContainerWidth    = useLayoutStore((s) => s.setContainerWidth)
 
-  const photos     = usePhotoStore(selectPhotos)
-  const allIds     = photos.map((p) => p.id)
-  const totalCount = photos.length
+  const collection = useCollectionStore(selectFacadeCollection)
+  const allIds     = collection?.orderedIds ?? []
+  const totalCount = collection?.total ?? 0
 
   const [isSettingsOpen, setIsSettingsOpen] = useState(false)
 
