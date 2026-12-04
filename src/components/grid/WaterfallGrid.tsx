@@ -15,7 +15,7 @@ import { useThumbnail } from '@/hooks/useThumbnail'
 import { useLayoutStore, selectGridConfig } from '@/stores/layoutStore'
 import { useUiStore } from '@/stores/uiStore'
 import { usePhotoStore, selectPhotos } from '@/stores/photoStore'
-import { usePreviewStore } from '@/stores/previewStore'
+import { usePreviewController } from '@/features/library/preview/PreviewController'
 import { useSelectionStore, selectIsSelected } from '@/stores/selectionStore'
 import { Icon } from '@/components/common/Icon'
 import { GridEmptyState } from './GridEmptyState'
@@ -42,7 +42,7 @@ const WaterfallItem = memo(function WaterfallItem({ item, allIds }: WaterfallIte
   const select      = useSelectionStore((s) => s.select)
   const toggle      = useSelectionStore((s) => s.toggle)
   const rangeSelect = useSelectionStore((s) => s.rangeSelect)
-  const openPreview = usePreviewStore((s) => s.open)
+  const openPreview = usePreviewController((s) => s.open)
   const photoIds    = usePhotoStore(selectPhotos).map((p) => p.id)
 
   // 「双击进入预览」开关：开启时单击只选中，双击才打开（此前该开关无人消费）

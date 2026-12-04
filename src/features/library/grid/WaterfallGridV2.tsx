@@ -20,7 +20,7 @@ import { useScrollVelocity } from '@/hooks/useScrollVelocity'
 import { useThumbnail } from '@/hooks/useThumbnail'
 import { useLayoutStore, selectGridConfig } from '@/stores/layoutStore'
 import { useUiStore } from '@/stores/uiStore'
-import { usePreviewStore } from '@/stores/previewStore'
+import { usePreviewController } from '@/features/library/preview/PreviewController'
 import { useSelectionStore, selectIsSelected } from '@/stores/selectionStore'
 import type { PhotoCollection } from '@/stores/collectionStore'
 import type { WaterfallItem } from '../layout/waterfallLayout'
@@ -50,7 +50,7 @@ const WaterfallCell = memo(function WaterfallCell({ item, allIds, photoId }: Wat
   const select = useSelectionStore((s) => s.select)
   const toggle = useSelectionStore((s) => s.toggle)
   const rangeSelect = useSelectionStore((s) => s.rangeSelect)
-  const openPreview = usePreviewStore((s) => s.open)
+  const openPreview = usePreviewController((s) => s.open)
 
   // 「双击进入预览」开关：开启时单击只选中，双击才打开
   const openOnDoubleClick = useUiStore((s) => s.previewOnDoubleClick)
