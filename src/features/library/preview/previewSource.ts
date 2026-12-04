@@ -105,6 +105,18 @@ export function supportsOriginalPreview(
 }
 
 /**
+ * 原图只在用户放大到超过适配尺寸后才加载。
+ *
+ * 打开预览时先用 M / L 立即出图；50MB 的原始文件不应该在用户只是
+ * 快速翻看时被读入内存。`scale > 1.01` 允许 1% 的浮点误差。
+ */
+export const ORIGINAL_ZOOM_THRESHOLD = 1.01
+
+export function shouldLoadOriginal(scale: number, canUseOriginal: boolean): boolean {
+  return canUseOriginal && scale > ORIGINAL_ZOOM_THRESHOLD
+}
+
+/**
  * 将磁盘文件路径转换为可直接用于 <img src> 的 URL。
  */
 export function filePathToPreviewUrl(filePath: string): string {

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   resolvePreviewSource,
+  shouldLoadOriginal,
   supportsOriginalPreview,
 } from '@/features/library/preview/previewSource'
 
@@ -44,6 +45,21 @@ describe('resolvePreviewSource', () => {
 
   it('所有图源都不可用时返回 null', () => {
     expect(resolvePreviewSource({ thumbnailM: null, original: null })).toBeNull()
+  })
+})
+
+describe('shouldLoadOriginal', () => {
+  it('适配尺寸下不加载原图', () => {
+    expect(shouldLoadOriginal(1, true)).toBe(false)
+    expect(shouldLoadOriginal(0.8, true)).toBe(false)
+  })
+
+  it('放大后才加载原图', () => {
+    expect(shouldLoadOriginal(1.2, true)).toBe(true)
+  })
+
+  it('WebView 无法解码的格式始终不加载原图', () => {
+    expect(shouldLoadOriginal(4, false)).toBe(false)
   })
 })
 
