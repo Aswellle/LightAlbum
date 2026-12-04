@@ -78,6 +78,8 @@ pub struct PipelineTask {
     pub priority: Priority,
     /// 是否需要生成 L 尺寸（大图预览请求时才需要）
     pub need_large: bool,
+    /// 是否需要生成 XL 尺寸（用户放大预览时才需要）
+    pub need_xl: bool,
 }
 
 // ─────────────────────────────────────────────────────────
@@ -93,6 +95,7 @@ struct PendingTask {
     /// false = 已出队，正在 worker 中执行
     queued: bool,
     need_large: bool,
+    need_xl: bool,
 }
 
 #[derive(Default)]
@@ -144,20 +147,30 @@ impl TaskLane {
 
         if let Some(existing) = inner.pending.get(&task.photo_id).copied() {
             if !existing.queued {
-                // 正在执行：如果它不需要 L，而这次请求需要 L，记下来等当前任务结束。
-                if task.need_large && !existing.need_large {
-                    inner.deferred_large.insert(task.photo_id.clone(), task);
+                // 正在执行：如果当前任务缺少 L/XL，而这次请求需要，记下来等它结束。
+                if (task.need_large && !existing.need_large) || (task.need_xl && !existing.need_xl)
+                {
+                    let entry = inner
+                        .deferred_large
+                        .entry(task.photo_id.clone())
+                        .or_insert_with(|| task.clone());
+                    entry.need_large |= task.need_large;
+                    entry.need_xl |= task.need_xl;
+                    if task.priority.rank() < entry.priority.rank() {
+                        entry.priority = task.priority;
+                    }
                 }
                 return false;
             }
 
             let higher_priority = task.priority.rank() < existing.priority.rank();
             let needs_large = task.need_large && !existing.need_large;
-            if !higher_priority && !needs_large {
+            let needs_xl = task.need_xl && !existing.need_xl;
+            if !higher_priority && !needs_large && !needs_xl {
                 return false;
             }
 
-            // 从旧队列中取出同一个任务，合并优先级 / L 需求后放回对应队列。
+            // 从旧队列中取出同一个任务，合并优先级 / L·XL 需求后放回对应队列。
             let old_queue = inner.queue_mut(existing.priority);
             let Some(position) = old_queue
                 .iter()
@@ -170,16 +183,17 @@ impl TaskLane {
             if higher_priority {
                 queued.priority = task.priority;
             }
-            if task.need_large {
-                queued.need_large = true;
-            }
+            queued.need_large |= task.need_large;
+            queued.need_xl |= task.need_xl;
             let new_priority = queued.priority;
             let new_need_large = queued.need_large;
+            let new_need_xl = queued.need_xl;
             inner.queue_mut(new_priority).push_back(queued);
 
             if let Some(entry) = inner.pending.get_mut(&task.photo_id) {
                 entry.priority = new_priority;
                 entry.need_large = new_need_large;
+                entry.need_xl = new_need_xl;
             }
 
             drop(inner);
@@ -208,6 +222,7 @@ impl TaskLane {
                 priority: task.priority,
                 queued: true,
                 need_large: task.need_large,
+                need_xl: task.need_xl,
             },
         );
         inner.queue_mut(task.priority).push_back(task);
@@ -327,6 +342,7 @@ impl ThumbnailPipeline {
                     file_hash: p.file_hash,
                     priority,
                     need_large: false,
+                    need_xl: false,
                 });
             }
         }
@@ -499,7 +515,13 @@ fn start_lane_workers(
 }
 
 fn emit_task_failed(app: &AppHandle, task: &PipelineTask, error: &AppError) {
-    let size = if task.need_large { "l" } else { "s" };
+    let size = if task.need_xl {
+        "xl"
+    } else if task.need_large {
+        "l"
+    } else {
+        "s"
+    };
     let _ = app.emit(
         "thumb:failed",
         serde_json::json!({
@@ -550,12 +572,13 @@ fn process_task(
     let path_s = thumbnail::thumb_path(thumb_dir, &task.file_hash, ThumbSize::S);
     let path_m = thumbnail::thumb_path(thumb_dir, &task.file_hash, ThumbSize::M);
     let path_l = thumbnail::thumb_path(thumb_dir, &task.file_hash, ThumbSize::L);
+    let path_xl = thumbnail::thumb_path(thumb_dir, &task.file_hash, ThumbSize::Xl);
 
     // ── 检查缓存（已存在则更新 DB 后直接返回）──
     let s_exists = path_s.exists();
     let m_exists = path_m.exists();
 
-    if s_exists && m_exists && !task.need_large {
+    if s_exists && m_exists && !task.need_large && !task.need_xl {
         // 缩略图已在磁盘，只需确保 DB 记录同步
         update_db_thumbnails(db, &task.photo_id, &path_s, &path_m, None)?;
         return Ok(());
@@ -565,10 +588,12 @@ fn process_task(
     let needs_raw = thumbnail::is_raw_format(source);
     let needs_sidecar = thumbnail::needs_sidecar(source);
     let needs_large = task.need_large;
+    let needs_xl = task.need_xl;
     let mut large_error: Option<String> = None;
+    let mut xl_error: Option<String> = None;
 
     if needs_raw {
-        // S/M 先走容器内的 JPEG 预览扫描（通常是毫秒级），L 再按需用
+        // S/M 先走容器内的 JPEG 预览扫描（通常是毫秒级），L/XL 再按需用
         // rawler 解析。这样导入后网格不会因为等待 RAW 解析而整片空白。
         if !s_exists || !m_exists {
             let grid_image = raw_preview::extract_grid_preview(source)?;
@@ -578,13 +603,32 @@ fn process_task(
             std::fs::write(&path_m, bytes_m)?;
         }
 
-        if needs_large && !path_l.exists() {
+        if (needs_large && !path_l.exists()) || (needs_xl && !path_xl.exists()) {
             let full_image = raw_preview::extract_preview(source)?;
-            match encoder::generate_thumbnail_from_image(&full_image, ThumbSize::L, WEBP_QUALITY) {
-                Ok(bytes_l) => std::fs::write(&path_l, bytes_l)?,
-                Err(e) => {
-                    tracing::warn!("RAW L thumbnail failed for {}: {e}", task.photo_id);
-                    large_error = Some(e.to_string());
+            if needs_large && !path_l.exists() {
+                match encoder::generate_thumbnail_from_image(
+                    &full_image,
+                    ThumbSize::L,
+                    WEBP_QUALITY,
+                ) {
+                    Ok(bytes_l) => std::fs::write(&path_l, bytes_l)?,
+                    Err(e) => {
+                        tracing::warn!("RAW L thumbnail failed for {}: {e}", task.photo_id);
+                        large_error = Some(e.to_string());
+                    }
+                }
+            }
+            if needs_xl && !path_xl.exists() {
+                match encoder::generate_thumbnail_from_image(
+                    &full_image,
+                    ThumbSize::Xl,
+                    WEBP_QUALITY,
+                ) {
+                    Ok(bytes_xl) => std::fs::write(&path_xl, bytes_xl)?,
+                    Err(e) => {
+                        tracing::warn!("RAW XL thumbnail failed for {}: {e}", task.photo_id);
+                        xl_error = Some(e.to_string());
+                    }
                 }
             }
         }
@@ -596,6 +640,10 @@ fn process_task(
         if needs_large {
             sizes.push(ThumbSize::L);
             outputs.push(path_l.clone());
+        }
+        if needs_xl {
+            sizes.push(ThumbSize::Xl);
+            outputs.push(path_xl.clone());
         }
 
         let mut sc = sidecar.lock().unwrap();
@@ -623,6 +671,16 @@ fn process_task(
                 }
             }
         }
+
+        if needs_xl && !path_xl.exists() {
+            match encoder::generate_thumbnail(source, ThumbSize::Xl, WEBP_QUALITY) {
+                Ok(bytes_xl) => std::fs::write(&path_xl, bytes_xl)?,
+                Err(e) => {
+                    tracing::warn!("XL thumbnail failed for {}: {e}", task.photo_id);
+                    xl_error = Some(e.to_string());
+                }
+            }
+        }
     }
 
     // ── 更新 DB ──
@@ -645,6 +703,9 @@ fn process_task(
         if needs_large && path_l.exists() {
             c.insert(&task.photo_id, ThumbSize::L.file_suffix(), path_l.clone());
         }
+        if needs_xl && path_xl.exists() {
+            c.insert(&task.photo_id, ThumbSize::Xl.file_suffix(), path_xl.clone());
+        }
     }
 
     // ── 发送 thumb:ready 事件 ──
@@ -653,12 +714,25 @@ fn process_task(
     if needs_large && path_l.exists() {
         emit_task_ready(app, &task.photo_id, "l");
     }
+    if needs_xl && path_xl.exists() {
+        emit_task_ready(app, &task.photo_id, "xl");
+    }
     if let Some(error) = large_error {
         let _ = app.emit(
             "thumb:failed",
             serde_json::json!({
                 "photoId": task.photo_id,
                 "size":    "l",
+                "error":   error,
+            }),
+        );
+    }
+    if let Some(error) = xl_error {
+        let _ = app.emit(
+            "thumb:failed",
+            serde_json::json!({
+                "photoId": task.photo_id,
+                "size":    "xl",
                 "error":   error,
             }),
         );
@@ -755,6 +829,7 @@ pub fn enqueue_pending_all(pipeline: &ThumbnailPipeline, db: &crate::state::DbPo
                     file_hash,
                     priority: Priority::Low,
                     need_large: false,
+                    need_xl: false,
                 });
                 count.set(count.get() + 1);
             }

@@ -23,9 +23,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThumbSize {
-    S, // 200×200  —— 网格密集视图
-    M, // 600×600  —— 标准网格 / 瀑布流 / 大图预览过渡帧
-    L, // 1600×1600 —— 大图预览（按需生成）
+    S,  // 200×200  —— 网格密集视图
+    M,  // 600×600  —— 标准网格 / 瀑布流 / 大图预览过渡帧
+    L,  // 1600×1600 —— 大图预览（按需生成）
+    Xl, // 2560×2560 —— 放大查看的高清预览（仅磁盘，不入 DB）
 }
 
 impl ThumbSize {
@@ -35,6 +36,7 @@ impl ThumbSize {
             ThumbSize::S => 200,
             ThumbSize::M => 600,
             ThumbSize::L => 1600,
+            ThumbSize::Xl => 2560,
         }
     }
 
@@ -44,6 +46,8 @@ impl ThumbSize {
             ThumbSize::S => "thumbnail_s",
             ThumbSize::M => "thumbnail_m",
             ThumbSize::L => "thumbnail_l",
+            // XL 按 hash 路径查找，不落 DB 列（避免为可选预览扩表）
+            ThumbSize::Xl => "thumbnail_xl",
         }
     }
 
@@ -53,6 +57,7 @@ impl ThumbSize {
             ThumbSize::S => "s",
             ThumbSize::M => "m",
             ThumbSize::L => "l",
+            ThumbSize::Xl => "xl",
         }
     }
 }
