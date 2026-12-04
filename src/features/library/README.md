@@ -16,14 +16,14 @@
 |---|---|
 | `grid/VirtualPhotoGrid.tsx` | 固定网格渲染器，props 为 `{ collection, isLoading, isSynced, viewKey, onLoadMore, hasMore }`，保留 `data-testid="photo-grid"` / `data-grid-state` |
 | `grid/WaterfallGridV2.tsx` | 瀑布流渲染器，props 同固定网格；`layoutId` 按 `photo-${id}` 设定，可与共享元素动画配合 |
-| `hooks/usePhotoCollection.ts` | 独立查询 → 归一化写入 `collectionStore`（当前生产路径未使用；生产数据由 `usePhotoData` / `useTagPhotoQuery` 写入 facade 集合） |
+| `hooks/usePhotoCollection.ts` | 生产查询层：分页 → 归一化写入 `photoEntityStore` / `collectionStore`，并设置当前活跃集合 |
 | `hooks/usePhotoEntity.ts` | 单实体订阅（避免整表重渲染） |
 | `hooks/useVirtualCollection.ts` | 可见范围计算（行/偏移/总高），支持 `resetKey` 滚动复位 |
 | `hooks/useWaterfallLayout.ts` | 瀑布流布局状态封装，按 `collection.epoch` 区分重建与增量追加，并输出可见/中心 ID 供缩略图分层调度 |
 | `layout/fixedGridLayout.ts` | 固定网格布局算法（几何与现役 `VirtualGrid` 对齐） |
 | `layout/waterfallLayout.ts` | 贪心最短列瀑布流算法 + `globalIndex` 映射 |
 | `layout/spatialIndex.ts` | 可见项空间索引 |
-| `layout/layout.worker.ts` | 布局 worker（**尚未被实例化**：仓库内没有 `new Worker(...)`） |
+| `layout/layout.worker.ts` | 瀑布流全量重建 Worker（超过 2000 项时由 `useWaterfallLayout` 实例化） |
 | `layout/types.ts` | 布局类型 |
 | `preview/PreviewController.ts` | 预览状态机（打开/切换/关闭、飞入矩形、信息面板、胶片条、UI 隐藏、缩放、图源阶段）——生产预览的唯一状态源 |
 | `preview/previewSource.ts` | 预览图源解析（M 缩略图 → L/XL → original 阶梯；原图仅在放大后加载，HEIC/RAW/TIFF 只到 L） |
@@ -39,8 +39,9 @@
   `PreviewImage` 把当前可用的最高质量图源写入控制器（`setSource` / `setLoadingStage`），
   手势缩放通过 `setTransform` 回写。旧 `stores/previewStore.ts` 已删除。
 
-## 为什么保留 `usePhotoCollection`
+## 数据层现状
 
-生产视图暂时仍由 `usePhotoData` / `useTagPhotoQuery` 写 facade 集合（其他组件——
-预览、批量操作栏、状态栏——仍依赖 `photoStore`）。`usePhotoCollection` 是将来
-去掉 facade 时使用的查询层；当前不要让它与 `usePhotoData` 同时写同一个集合。
+生产视图已由 `usePhotoCollection`（普通视图）与 `useTagPhotoQuery`（标签视图）
+写入 `collectionStore`；`photoStore` 只作为兼容 facade 派生 `photos[] / groups[]`，
+供预览、批量操作栏、状态栏等旧组件读取。`usePhotoData`、旧 `VirtualGrid` /
+`WaterfallGrid` 及其布局 Hook 已删除。
