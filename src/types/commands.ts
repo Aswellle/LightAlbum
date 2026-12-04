@@ -35,12 +35,22 @@ export interface ExportSummary {
   failures:  Array<{ name: string; reason: string }>
 }
 
+export interface LibrarySyncSnapshot {
+  revision:     number
+  photoCount:   number
+  deletedCount: number
+  lastScanAt:   string | null
+}
+
 export interface IpcCommands {
   // ── 扫描 ──
   import_scan:        (args: { path: string }) => ScanProgress
   import_scan_status: () => { isScanning: boolean; progress: ScanProgress | null }
   folders_list:       () => WatchedFolder[]
   folders_remove:     (args: { path: string; deletePhotos?: boolean }) => void
+
+  // ── 图库同步 ──
+  library_get_sync_state: () => LibrarySyncSnapshot
 
   // ── 照片查询 ──
   photos_list:        (args: { filter: PhotoFilter; cursor?: string; limit?: number }) => PhotoPage

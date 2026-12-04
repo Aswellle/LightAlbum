@@ -15,9 +15,11 @@ import { useQueryClient } from '@tanstack/react-query'
 import type { TauriEventMap } from '@/types/events'
 import { useUiStore, toast } from '@/stores/uiStore'
 import { getEventRouter } from '@/data/events/eventRouter'
-import { useLibrarySyncStore } from '@/data/events/librarySync'
+import { readStoredRevision, useLibrarySyncStore } from '@/data/events/librarySync'
+import { photoQueryKeys } from '@/data/photos/photoQueries'
 import { shouldNotifyScanComplete } from '@/services/scanNotifications'
 import { usePreviewController } from '@/features/library/preview/PreviewController'
+import { api } from '@/services/tauriIpc'
 
 // ─────────────────────────────────────────────────────────
 //  类型安全的 listen 封装
@@ -41,6 +43,19 @@ let eventSeqCounter = 0
 
 function nextSeq(): number {
   return ++eventSeqCounter
+}
+
+/**
+ * 用后端 payload 携带的 revision 推进本地状态。
+ *
+ * 老版本后端/事件没有 revision 时退回当前已知值，信封仍然可用。
+ */
+function applyRevision(revision: number | undefined): number {
+  if (revision != null && revision > 0) {
+    useLibrarySyncStore.getState().setRevision(revision)
+    return revision
+  }
+  return useLibrarySyncStore.getState().latestRevision
 }
 
 // ─────────────────────────────────────────────────────────
@@ -84,7 +99,7 @@ export function useEventBus(): void {
       }),
 
       // ── scan:completed ────────────────────────────────────
-      listenTyped('scan:completed', ({ folder, totalNew, totalUpdated, durationMs }) => {
+      listenTyped('scan:completed', ({ folder, totalNew, totalUpdated, durationMs, revision }) => {
         setScanProgress(null)
         setIsScanning(false)
 
@@ -92,7 +107,7 @@ export function useEventBus(): void {
           version: 1,
           type: 'scan:completed',
           seq: nextSeq(),
-          revision: 0,
+          revision: applyRevision(revision),
           emittedAt: Date.now(),
           payload: { folder, totalNew, totalUpdated, durationMs },
         })
@@ -144,7 +159,7 @@ export function useEventBus(): void {
       }),
 
       // ── library:changed ───────────────────────────────────
-      listenTyped('library:changed', ({ added, modified, removed }) => {
+      listenTyped('library:changed', ({ added, modified, removed, revision }) => {
         console.info(
           `[Library] Changed — added:${added.length} modified:${modified.length} removed:${removed.length}`,
         )
@@ -152,7 +167,7 @@ export function useEventBus(): void {
           version: 1,
           type: 'library:changed',
           seq: nextSeq(),
-          revision: useLibrarySyncStore.getState().latestRevision,
+          revision: applyRevision(revision),
           emittedAt: Date.now(),
           payload: { added, modified, removed },
         })
@@ -203,6 +218,37 @@ export function useEventBus(): void {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  // ── 启动同步：对比上次保存的 revision ──
+  //
+  // 事件只在应用运行时送达。若关闭期间扫描/文件监听改动了图库，
+  // 内存中的 revision 已经不可信，必须重新拉取当前挂载的视图。
+  useEffect(() => {
+    let cancelled = false
+    void (async () => {
+      try {
+        const stored = readStoredRevision()
+        const snapshot = await api.library.getSyncState()
+        if (cancelled) return
+
+        useLibrarySyncStore.getState().syncRevision(snapshot.revision)
+        if (stored !== snapshot.revision) {
+          console.info(
+            `[Library] Revision changed while closed: ${stored} → ${snapshot.revision}`,
+          )
+          await queryClient.invalidateQueries({
+            queryKey: photoQueryKeys.all,
+            refetchType: 'active',
+          })
+        }
+      } catch (err) {
+        console.warn('[EventBus] Library sync state unavailable:', err)
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [queryClient])
 }
 
 // ─────────────────────────────────────────────────────────

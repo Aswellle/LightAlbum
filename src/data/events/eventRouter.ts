@@ -12,6 +12,7 @@ import type { QueryClient } from '@tanstack/react-query'
 import { usePhotoEntityStore } from '@/stores/photoEntityStore'
 import { useCollectionStore } from '@/stores/collectionStore'
 import { photoQueryKeys } from '@/data/photos/photoQueries'
+import { useLibrarySyncStore } from './librarySync'
 import type { V2EventEnvelope, V2EventType } from './eventTypes'
 
 let globalSeq = 0
@@ -22,16 +23,16 @@ export function getGlobalSeq(): number {
 
 export class EventRouter {
   private seq = 0
-  private latestRevision = 0
   constructor(private queryClient: QueryClient) {}
 
   getLatestRevision(): number {
-    return this.latestRevision
+    return useLibrarySyncStore.getState().latestRevision
   }
 
   updateLatestRevision(value: number): void {
-    this.latestRevision = Math.max(this.latestRevision, value)
+    useLibrarySyncStore.getState().setRevision(value)
   }
+
   handleEvent(envelope: V2EventEnvelope): boolean {
     if (envelope.seq <= this.seq && envelope.type !== 'scan:progress') {
       return false
@@ -40,13 +41,14 @@ export class EventRouter {
     globalSeq = envelope.seq
 
     if (envelope.revision > 0) {
-      if (envelope.revision < this.latestRevision && this.isIdempotent(envelope.type)) {
+      const latestRevision = useLibrarySyncStore.getState().latestRevision
+      if (envelope.revision < latestRevision && this.isIdempotent(envelope.type)) {
         return false
       }
-      if (envelope.revision > this.latestRevision + 1) {
-        this.handleRevisionGap(this.latestRevision, envelope.revision)
+      if (envelope.revision > latestRevision + 1) {
+        this.handleRevisionGap(latestRevision, envelope.revision)
       }
-      this.latestRevision = Math.max(this.latestRevision, envelope.revision)
+      useLibrarySyncStore.getState().setRevision(envelope.revision)
     }
 
     switch (envelope.type) {
