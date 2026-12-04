@@ -16,6 +16,8 @@ import type { TauriEventMap } from '@/types/events'
 import { useUiStore, toast } from '@/stores/uiStore'
 import { getEventRouter } from '@/data/events/eventRouter'
 import { useLibrarySyncStore } from '@/data/events/librarySync'
+import { shouldNotifyScanComplete } from '@/services/scanNotifications'
+import { usePreviewController } from '@/features/library/preview/PreviewController'
 
 // ─────────────────────────────────────────────────────────
 //  类型安全的 listen 封装
@@ -96,7 +98,14 @@ export function useEventBus(): void {
         })
 
         const sec = (durationMs / 1000).toFixed(1)
-        if (totalNew > 0 || totalUpdated > 0) {
+        // 扫描是后台任务，完成时间不可控。用户正在看图或刚刚删除照片时，
+        // 不再用 toast 覆盖内容区；扫描结果仍会通过照片列表刷新体现。
+        const previewOpen = usePreviewController.getState().isOpen
+        if (
+          (totalNew > 0 || totalUpdated > 0) &&
+          !previewOpen &&
+          shouldNotifyScanComplete()
+        ) {
           toast.success(`扫描完成：新增 ${totalNew} 张，更新 ${totalUpdated} 张（用时 ${sec}s）`)
         }
         console.info(`[Scan] Completed: ${folder} — new=${totalNew} updated=${totalUpdated}`)

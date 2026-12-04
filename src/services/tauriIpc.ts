@@ -24,6 +24,7 @@ import type {
 import { isIpcError } from '@/types/ipc'
 import { toast } from '@/stores/uiStore'
 import { locale } from '@/locales'
+import { notePhotoMutation } from '@/services/scanNotifications'
 
 const DEV = import.meta.env.DEV
 
@@ -112,12 +113,21 @@ export const api = {
     getBatch:    (ids: string[]) => ipc('photos_get_batch', { ids }),
     update:      (id: string, params: PhotoUpdateParams) => ipc('photos_update', { id, params }),
     setFavorite: (id: string, value: boolean) => ipc('photos_favorite', { id, value }),
-    delete:      (ids: string[]) => ipc('photos_delete', { ids }),
+    delete:      (ids: string[]) => {
+      notePhotoMutation()
+      return ipc('photos_delete', { ids })
+    },
     restore:     (ids: string[]) => ipc('photos_restore', { ids }),
     /** 永久删除（同时删除磁盘原文件）*/
-    purge:       (ids: string[]) => ipc('photos_purge', { ids }),
+    purge:       (ids: string[]) => {
+      notePhotoMutation()
+      return ipc('photos_purge', { ids })
+    },
     /** v2 新增：仅从程序清除（不删磁盘文件）*/
-    purgeData:   (ids: string[]) => ipc('photos_purge_data', { ids }),
+    purgeData:   (ids: string[]) => {
+      notePhotoMutation()
+      return ipc('photos_purge_data', { ids })
+    },
     /** Phase-D：批量切换收藏，原子 undo_log，支持 Ctrl+Z 一次性回滚整批 */
     setFavoriteBatch: (ids: string[], value: boolean) =>
       ipc('photos_favorite_batch', { ids, value }),
