@@ -33,7 +33,7 @@ import {
   selectIsDragSelecting,
 } from '@/stores/selectionStore'
 import { useUiStore } from '@/stores/uiStore'
-import { usePhotoStore, selectPhotos } from '@/stores/photoStore'
+import { usePhotoStore } from '@/stores/photoStore'
 import { useAlbumContext } from '@/components/album/AlbumView'
 import { Icon } from '@/components/common/Icon'
 import { api } from '@/services/tauriIpc'
@@ -47,21 +47,14 @@ import { useTagEditor } from '@/components/common/TagEditor'  // Phase-B M-12
 //  骨架屏
 // ─────────────────────────────────────────────────────────
 
-// ── 选择模式拖拽标志（模块级，所有 GridItem 实例共享）──────────────
+// ── 选择模式拖拽标志 ───────────────────────────────────────
 //
-// 修复：多选模式下单击无法选中
-//   根因：handlePointerDown 在选择模式下立即调用 beginDragSelect(id)，
-//   将照片加入 selectedIds，随后 handleClick 的 toggle(id) 又将其移出，
-//   单击净效果为零，照片看起来没有被选中。
-//
-// 修复方案：
-//   selModePointerHeld = true 表示"左键已按下且尚未释放，可能开始拖拽"。
-//   仅在 handlePointerEnter 检测到指针移入 **其他** 格子时才调用
-//   beginDragSelect（真正开始拖拽）。纯单击则由 handleClick 的 toggle 处理。
-//   dragEverStarted = true 表示本次按压-释放周期中确实发生了跨格拖拽，
-//   click 事件中据此跳过 toggle（避免取消拖选的最后一格）。
-let selModePointerHeld = false
-let dragEverStarted    = false
+// 状态保存在 selectionStore（pointerHeld / dragStartedAt）。以前是模块级变量，
+// 所有 GridItem 实例共享；HMR 或多份模块实例下会出现状态残留，组件卸载后
+// 也无法清理。语义保持不变：
+//   pointerHeld   = 左键已按下但尚未释放，可能开始拖拽
+//   dragStartedAt = 本次按压周期内确实发生了跨格拖拽，click 时据此跳过 toggle
+//                   （避免取消拖选的最后一格）
 
 function SkeletonCell({ size }: { size: number }) {
   return (
@@ -167,13 +160,16 @@ export const GridItem = memo(function GridItem({ photo, size, allIds }: GridItem
   const beginDragSelect = useSelectionStore((s) => s.beginDragSelect)     // v4 新增
   const dragSelectOver  = useSelectionStore((s) => s.dragSelectOver)      // v4 新增
   const endDragSelect   = useSelectionStore((s) => s.endDragSelect)       // v4 新增
+  const armPointerGesture    = useSelectionStore((s) => s.armPointerGesture)
+  const disarmPointerGesture = useSelectionStore((s) => s.disarmPointerGesture)
+  const tryBeginDragSelect   = useSelectionStore((s) => s.tryBeginDragSelect)
+  const consumeDragStarted   = useSelectionStore((s) => s.consumeDragStarted)
 
   // updatePhoto removed - handled via optimistic mutations in handleFavorite
 
   const openPreview = usePreviewController((s) => s.open)
   const openOnDoubleClick = useUiStore((s) => s.previewOnDoubleClick)
   const openCtxMenu = useUiStore((s) => s.openContextMenu)
-  const photoIds    = usePhotoStore(selectPhotos).map((p) => p.id)
 
   const { albumId, isPrivateAlbum, removeFromAlbum } = useAlbumContext()
   const openTagEditor = useTagEditor()  // Phase-B M-12
@@ -209,11 +205,9 @@ export const GridItem = memo(function GridItem({ photo, size, allIds }: GridItem
     isLongPressed.current = false
 
     if (isSelectionMode) {
-      // 修复：不在此处调用 beginDragSelect。
-      // 仅设置标志，等待 pointerEnter 移入其他格子时才真正开始拖拽框选。
-      // 若用户直接松开（纯单击），由 handleClick 的 toggle 完成选中/取消。
-      selModePointerHeld = true
-      dragEverStarted    = false
+      // 不在此处调用 beginDragSelect：只标记按压，等待 pointerEnter
+      // 移入其他格子时才真正开始拖拽框选。纯单击由 handleClick 的 toggle 处理。
+      armPointerGesture()
       return
     }
 
@@ -225,14 +219,14 @@ export const GridItem = memo(function GridItem({ photo, size, allIds }: GridItem
       beginDragSelect(photo.id)
       if ('vibrate' in navigator) navigator.vibrate(10)
     }, 500)
-  }, [isSelectionMode, photo.id, enterSelection, select, beginDragSelect])
+  }, [isSelectionMode, photo.id, enterSelection, select, beginDragSelect, armPointerGesture])
 
   // ── v4+：PointerUp — 结束拖拽框选，清除标志 ──
   const handlePointerUp = useCallback(() => {
-    selModePointerHeld = false
+    disarmPointerGesture()
     cancelLongPress()
     endDragSelect()
-  }, [cancelLongPress, endDragSelect])
+  }, [cancelLongPress, endDragSelect, disarmPointerGesture])
 
   // ── v4+：PointerEnter — 开始或继续拖拽框选 ──
   const handlePointerEnter = useCallback(() => {
@@ -241,13 +235,9 @@ export const GridItem = memo(function GridItem({ photo, size, allIds }: GridItem
       dragSelectOver(photo.id)
       return
     }
-    if (selModePointerHeld) {
-      // 指针按住并移入其他格子：真正开始拖拽
-      selModePointerHeld = false
-      dragEverStarted    = true
-      beginDragSelect(photo.id)
-    }
-  }, [isDragSelecting, photo.id, dragSelectOver, beginDragSelect])
+    // 指针按住并移入其他格子：真正开始拖拽（未按下时该 action 是 no-op）
+    tryBeginDragSelect(photo.id)
+  }, [isDragSelecting, photo.id, dragSelectOver, tryBeginDragSelect])
 
 
   // ── v4 Fix 1：Click — 选择模式下单击=选中，正常模式=预览 ──
@@ -264,10 +254,9 @@ export const GridItem = memo(function GridItem({ photo, size, allIds }: GridItem
 
     // 选择模式下：单击 → toggle / Shift+单击 → rangeSelect（不进入预览）
     if (isSelectionMode) {
-      if (dragEverStarted) {
+      if (consumeDragStarted()) {
         // 本次交互发生了跨格拖拽：拖拽已更新了选中集合，不再 toggle
         // （避免松开鼠标时把最后经过的格子反向取消选中）
-        dragEverStarted = false
         return
       }
       if (e.shiftKey) {
@@ -286,7 +275,7 @@ export const GridItem = memo(function GridItem({ photo, size, allIds }: GridItem
     // 「双击进入预览」开关（设置页此前是个死开关：无论开关，单击都会打开）
     if (isDoubleClick) {
       if (openOnDoubleClick) {
-        openPreview(photo.id, photoIds, divRef.current?.getBoundingClientRect())
+        openPreview(photo.id, allIds, divRef.current?.getBoundingClientRect())
       }
       return
     }
@@ -298,11 +287,11 @@ export const GridItem = memo(function GridItem({ photo, size, allIds }: GridItem
     } else {
       select(photo.id)
       if (!openOnDoubleClick) {
-        openPreview(photo.id, photoIds, divRef.current?.getBoundingClientRect())
+        openPreview(photo.id, allIds, divRef.current?.getBoundingClientRect())
       }
     }
   }, [
-    photo.id, photoIds, allIds, isSelectionMode,
+    photo.id, allIds, isSelectionMode, consumeDragStarted,
     select, toggle, rangeSelect, openPreview, cancelLongPress, openOnDoubleClick,
   ])
 
@@ -407,7 +396,7 @@ export const GridItem = memo(function GridItem({ photo, size, allIds }: GridItem
       : [
           {
             id: 'open', label: '在大图中查看', icon: 'eye' as const,
-            onClick: () => openPreview(photo.id, photoIds, divRef.current?.getBoundingClientRect()),
+            onClick: () => openPreview(photo.id, allIds, divRef.current?.getBoundingClientRect()),
           },
           // 仅单张照片时提供：在系统文件管理器中定位原始文件
           {
@@ -470,7 +459,7 @@ export const GridItem = memo(function GridItem({ photo, size, allIds }: GridItem
 
 
   }, [
-    photo.id, photo.isFavorite, photoIds, albumId, isPrivateAlbum,
+    photo.id, photo.isFavorite, allIds, albumId, isPrivateAlbum,
     select, openPreview, openCtxMenu, removeFromAlbum, queryClient,
     cancelLongPress, endDragSelect, openTagEditor,
   ])

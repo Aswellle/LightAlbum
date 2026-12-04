@@ -54,6 +54,17 @@ interface SelectionStore {
   /** v2 新增：是否正在拖拽框选 */
   isDragSelecting: boolean
 
+  /**
+   * 选择模式下左键已按下、尚未释放（可能开始拖拽）。
+   *
+   * 以前是 GridItem 模块级变量；放进 store 后 HMR / 多实例下状态一致，
+   * 也不会在组件卸载后残留。
+   */
+  pointerHeld: boolean
+
+  /** 本次按压周期内发生跨格拖拽的时间戳；click 时消费 */
+  dragStartedAt: number | null
+
   // ── 只读派生 ──
 
   /** 是否处于多选状态（≥ 2 项被选中）*/
@@ -83,6 +94,26 @@ interface SelectionStore {
 
   /** 结束拖拽框选（pointerUp 触发）*/
   endDragSelect: () => void
+
+  // ── 选择模式手势会话 ──
+
+  /** 选择模式下 pointerDown：标记「已按下，等待可能的跨格拖拽」 */
+  armPointerGesture: () => void
+
+  /** pointerUp / 全局 pointerup：清除按压标志（保留 dragStartedAt 供 click 消费） */
+  disarmPointerGesture: () => void
+
+  /**
+   * pointerEnter：若处于按压状态，则真正开始拖拽框选并选中进入的格子。
+   * 未按下时是 no-op。
+   */
+  tryBeginDragSelect: (id: string) => void
+
+  /**
+   * click：消费本次按压周期是否发生过跨格拖拽。
+   * 只认最近 1 秒内的拖拽，避免外部松开后残留标志吞掉下一次点击。
+   */
+  consumeDragStarted: () => boolean
 
   // ── 原有写操作（不变）──
 
@@ -134,6 +165,8 @@ export const useSelectionStore = create<SelectionStore>()(
     focusedId:       null,
     isSelectionMode: false,   // v2 新增
     isDragSelecting: false,   // v2 新增
+    pointerHeld:     false,
+    dragStartedAt:   null,
 
     get isMultiSelect() {
       return get().selectedIds.size >= 2
@@ -148,6 +181,8 @@ export const useSelectionStore = create<SelectionStore>()(
       set({
         isSelectionMode: false,
         isDragSelecting: false,
+        pointerHeld:     false,
+        dragStartedAt:   null,
         selectedIds:     new Set(),
         lastClickedId:   null,
         focusedId:       null,
@@ -174,6 +209,27 @@ export const useSelectionStore = create<SelectionStore>()(
 
     endDragSelect: () =>
       set({ isDragSelecting: false }),
+
+    // ── 选择模式手势会话 ──
+
+    armPointerGesture: () =>
+      set({ pointerHeld: true, dragStartedAt: null }),
+
+    disarmPointerGesture: () =>
+      set({ pointerHeld: false }),
+
+    tryBeginDragSelect: (id) => {
+      if (!get().pointerHeld) return
+      set({ pointerHeld: false, dragStartedAt: Date.now() })
+      get().beginDragSelect(id)
+    },
+
+    consumeDragStarted: () => {
+      const startedAt = get().dragStartedAt
+      if (startedAt == null) return false
+      set({ dragStartedAt: null })
+      return Date.now() - startedAt < 1000
+    },
 
     // ── 原有选中逻辑（完全不变）──
 
@@ -292,6 +348,8 @@ export const useSelectionStore = create<SelectionStore>()(
         focusedId:       null,
         isSelectionMode: false,   // v2 新增
         isDragSelecting: false,   // v2 新增
+        pointerHeld:     false,
+        dragStartedAt:   null,
       }),
   })),
 )

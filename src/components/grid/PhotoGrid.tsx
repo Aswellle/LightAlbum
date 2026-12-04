@@ -42,6 +42,7 @@ export function PhotoGrid() {
   const collection     = useCollectionStore(selectFacadeCollection)
   const clearSelection = useSelectionStore((s) => s.clearSelection)
   const endDragSelect  = useSelectionStore((s) => s.endDragSelect)   // v2 新增
+  const disarmPointerGesture = useSelectionStore((s) => s.disarmPointerGesture)
   const removePhotos   = usePhotoStore((s) => s.removePhotos)
   const confirm        = useConfirmDialog()
   const queryClient    = useQueryClient()
@@ -72,10 +73,13 @@ export function PhotoGrid() {
   // isDragSelecting 无法被清除，后续任何 hover 都会追加选中。
   // 全局监听确保任意位置松开鼠标都能正确结束拖拽。
   useEffect(() => {
-    const handlePointerUp = () => endDragSelect()
+    const handlePointerUp = () => {
+      disarmPointerGesture()
+      endDragSelect()
+    }
     window.addEventListener('pointerup', handlePointerUp)
     return () => window.removeEventListener('pointerup', handlePointerUp)
-  }, [endDragSelect])
+  }, [endDragSelect, disarmPointerGesture])
 
   // ── 监听删除事件（由 GridItem 右键 / Delete 键触发）──
   const handleDeleteSelected = useCallback(async (e: Event) => {
