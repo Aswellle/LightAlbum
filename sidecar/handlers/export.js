@@ -30,11 +30,11 @@
 //   - 目标文件的父目录由调用方（Rust）保证存在
 //   - 目标文件同名覆盖与否由调用方决定（Rust 侧保证不覆盖）
 
-const sharp = require('sharp');
 const path  = require('path');
 const log   = require('../lib/logger');
 const { exportSem }      = require('../lib/concurrency');
 const { checkExportReq } = require('../lib/validate');
+const { createPipeline } = require('../lib/image');
 
 const DEFAULT_QUALITY = 90;
 
@@ -49,11 +49,7 @@ async function handle(req) {
   return exportSem.run(async () => {
     try {
       // ── Step 1: 解码 + EXIF 转正（与 decode/thumbnail 同一路径）──
-      let pipeline = sharp(src, {
-        failOnError:      false,
-        limitInputPixels: false,
-        sequentialRead:   true,
-      }).rotate();
+      let pipeline = await createPipeline(src);
 
       // ── Step 2: 可选等比缩放（最长边 ≤ maxDim，不放大）──
       if (typeof maxDim === 'number' && maxDim > 0) {

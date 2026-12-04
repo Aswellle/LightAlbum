@@ -54,6 +54,7 @@ const fs       = require('fs');
 const log      = require('../lib/logger');
 const { thumbSem } = require('../lib/concurrency');
 const { checkThumbnailReq } = require('../lib/validate');
+const { decodeToRaw } = require('../lib/image');
 
 // WEBP encode effort 级别（0=最快，6=最慢/最小）
 // 4 = 速度与压缩率的合理平衡
@@ -77,14 +78,7 @@ async function handle(req) {
       //   这样 data.length 才等于 width × height × channels，
       //   后续 sharp(data, { raw: {...} }) 才能正确工作。
       //
-      const { data, info } = await sharp(input, {
-        failOnError:     false,
-        limitInputPixels: false,
-        sequentialRead:  true,
-      })
-        .rotate()
-        .raw()                              // ← 修复核心：强制输出 raw 像素 Buffer
-        .toBuffer({ resolveWithObject: true });
+      const { data, info } = await decodeToRaw(input);
 
       log.debug('Decoded', {
         file:   path.basename(input),
@@ -123,7 +117,8 @@ async function handle(req) {
             },
           })
             .resize(size, size, {
-              fit:                'cover',
+              // L（1600px）是预览底图，必须保留原始宽高比；S/M 是网格方块，居中裁切。
+              fit:                size >= 1200 ? 'inside' : 'cover',
               position:           'centre',
               withoutEnlargement: false,
             })

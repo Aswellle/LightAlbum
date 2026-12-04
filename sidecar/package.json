@@ -13,6 +13,7 @@
     "lint": "node -e \"require('.'); console.log('Syntax OK');\""
   },
   "dependencies": {
+    "heic-decode": "2.1.0",
     "sharp": "0.32.6"
   },
   "devDependencies": {
