@@ -30,7 +30,7 @@ export type PhotoFormat =
   | string  // 允许未来扩展，不做 exhaustive check
 
 /** 缩略图尺寸等级 */
-export type ThumbSize = 's' | 'm' | 'l'
+export type ThumbSize = 's' | 'm' | 'l' | 'xl'
 
 /** 照片排序字段 */
 export type PhotoSortField = 'created_at' | 'imported_at' | 'file_name' | 'file_size'

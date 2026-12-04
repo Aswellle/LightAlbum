@@ -41,7 +41,7 @@ export interface SearchQuery {
   sessionToken?: string
 }
 
-export type ThumbSize = 's' | 'm' | 'l'
+export type ThumbSize = 's' | 'm' | 'l' | 'xl'
 
 export interface PhotoUpdateParams {
   isFavorite?: boolean

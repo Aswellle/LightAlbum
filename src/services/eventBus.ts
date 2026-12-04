@@ -264,7 +264,7 @@ export function onThumbReady(cb: ThumbReadyCallback): () => void {
   return () => thumbReadyCallbacks.delete(cb)
 }
 
-type ThumbFailedCallback = (photoId: string, size: 's' | 'm' | 'l') => void
+type ThumbFailedCallback = (photoId: string, size: 's' | 'm' | 'l' | 'xl') => void
 
 const thumbFailedCallbacks = new Set<ThumbFailedCallback>()
 
