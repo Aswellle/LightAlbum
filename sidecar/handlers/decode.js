@@ -34,12 +34,12 @@
 //
 // 注意：base64 模式传输大图会占用大量 IPC 内存，建议优先使用 outputPath 文件模式。
 
-const sharp      = require('sharp');
 const fs         = require('fs');
 const path       = require('path');
 const log        = require('../lib/logger');
 const { decodeSem }  = require('../lib/concurrency');
 const { checkInput } = require('../lib/validate');
+const { createPipeline } = require('../lib/image');
 
 const DEFAULT_MAX_DIM = 3840;  // 4K 上限（大多数显示器）
 const ABSOLUTE_MAX    = 8192;  // 安全上限（超此值拒绝，防 OOM）
@@ -70,16 +70,11 @@ async function handle(req) {
     const t0 = Date.now();
     try {
       // ── 构建 Sharp pipeline ────────────────────────────
-      const pipeline = sharp(input, {
-        failOnError:     false,
-        limitInputPixels:false,
-        sequentialRead:  true,
-      })
-        .rotate()           // 自动 EXIF 方向校正
-        .resize(limit, limit, {
-          fit:                'inside',   // 等比例缩放，不裁切
-          withoutEnlargement: true,       // 原图已小于 limit 时不放大
-        });
+      // createPipeline 负责 HEIC/HEIF 的 WASM 解码回退与 EXIF 方向。
+      const pipeline = (await createPipeline(input)).resize(limit, limit, {
+        fit:                'inside',   // 等比例缩放，不裁切
+        withoutEnlargement: true,       // 原图已小于 limit 时不放大
+      });
 
       // 应用格式
       let formatted;
