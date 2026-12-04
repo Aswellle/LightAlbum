@@ -150,8 +150,9 @@ pub fn run() {
                     std::thread::sleep(std::time::Duration::from_secs(30));
                     let removed = app_handle.state::<AppState>().run_trash_purge();
                     // BUGFIX: purge mutates the library (rows + files), so the frontend
-                    // must be told or TanStack Query (staleTime Infinity) + photoStore
-                    // keep ghost entries for photos that no longer exist.
+                    // must be told or TanStack Query (staleTime Infinity) and the
+                    // entity/collection stores keep ghost entries for photos that no
+                    // longer exist.
                     if !removed.is_empty() {
                         let revision = app_handle.state::<AppState>().bump_revision();
                         let _ = app_handle.emit(

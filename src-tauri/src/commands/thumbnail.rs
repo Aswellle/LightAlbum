@@ -36,7 +36,7 @@ use tauri::State;
 ///
 /// Bugfix（DB pool 耗尽）：
 ///   原实现在一次调用内最多执行 3 次 state.conn()（每次都从 r2d2 pool 取连接），
-///   当前端 thumbnailLoader 6 个并发槽同时调用时，加上 scan:completed 触发的
+///   当前端 ThumbnailScheduler 的 6 个并发槽同时调用时，加上 scan:completed 触发的
 ///   photos_list/search_stats/folders_list 并发查询，5 个连接的 pool 极易耗尽，
 ///   导致其他 IPC 命令超时并弹出"数据库操作失败"Toast。
 ///   修复：合并为单次 conn() 调用，在同一连接上完成所有 DB 读写后再释放。

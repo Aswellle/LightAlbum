@@ -22,7 +22,7 @@ describe('createFixedGridIndex', () => {
     expect(computeVisibleRows(index, 0, 800, 3)).toEqual([])
   })
 
-  it('行高与总高度与现役 VirtualGrid 的几何一致', () => {
+  it('行高与总高度与 VirtualPhotoGrid 的几何一致', () => {
     const index = createFixedGridIndex(SECTIONS, CONFIG)
 
     // 照片行自身高 = itemSize + gap，行间再留一个 gap
