@@ -29,6 +29,7 @@ use crate::error::{AppError, Result};
 use crate::query::filter::PhotoFilter;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 // ─────────────────────────────────────────────────────────
@@ -318,6 +319,55 @@ pub fn update_metadata_batch(conn: &Connection, photos: &[NewPhoto]) -> Result<u
                 p.exposure_comp,
                 p.file_path,
             ],
+        )?;
+        updated += rows;
+    }
+    tx.commit()?;
+    Ok(updated)
+}
+
+/// 读取一批路径已存的内容哈希（hash-on-uncertainty）。
+///
+/// 扫描器只在 size / mtime 变化时进入更新候选；内容是否真的变化要等
+/// 重新哈希后才能确定。这里一次 `IN (...)` 取出旧哈希，供调用方把
+/// 「元数据变了但字节相同」的文件降级为只刷新统计列。
+pub fn load_file_hashes(conn: &Connection, paths: &[String]) -> Result<HashMap<String, String>> {
+    if paths.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let placeholders = (1..=paths.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql =
+        format!("SELECT file_path, file_hash FROM photos WHERE file_path IN ({placeholders})");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(paths.iter()), |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut map = HashMap::with_capacity(paths.len());
+    for row in rows {
+        let (path, hash) = row?;
+        map.insert(path, hash);
+    }
+    Ok(map)
+}
+
+/// 只刷新文件大小与 mtime，不重新提取 EXIF、不更新哈希。
+///
+/// 用于「size / mtime 变化但内容哈希相同」的文件：把它们的新 stat 写回，
+/// 下一次扫描就不会再次因同一组 stat 进入哈希流程；因为内容没变，
+/// 不产生 modified 事件，也不重建缩略图。
+pub fn refresh_file_stats(conn: &Connection, stats: &[(String, i64, String)]) -> Result<usize> {
+    if stats.is_empty() {
+        return Ok(0);
+    }
+    let tx = conn.unchecked_transaction()?;
+    let mut updated = 0usize;
+    for (path, size, modified_at) in stats {
+        let rows = tx.execute(
+            "UPDATE photos SET file_size = ?1, modified_at = ?2 WHERE file_path = ?3 AND is_deleted = 0",
+            params![size, modified_at, path],
         )?;
         updated += rows;
     }
