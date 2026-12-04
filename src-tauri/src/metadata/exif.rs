@@ -333,7 +333,8 @@ pub fn normalize_format(ext: &str) -> &'static str {
     match ext.to_lowercase().as_str() {
         "jpg" | "jpeg" => "jpeg",
         "tif" | "tiff" => "tiff",
-        "heif" => "heic",
+        "heic" | "heif" => "heic",
+        "avif" => "avif",
         "png" => "png",
         "webp" => "webp",
         "bmp" => "bmp",
@@ -346,5 +347,25 @@ pub fn normalize_format(ext: &str) -> &'static str {
         "rw2" => "rw2",
         "raf" => "raf",
         _ => "unknown",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_format;
+
+    #[test]
+    fn normalize_heic_and_avif_extensions() {
+        assert_eq!(normalize_format("heic"), "heic");
+        assert_eq!(normalize_format("HEIC"), "heic");
+        assert_eq!(normalize_format("heif"), "heic");
+        assert_eq!(normalize_format("avif"), "avif");
+    }
+
+    #[test]
+    fn normalize_raw_extensions() {
+        for ext in ["cr2", "cr3", "nef", "arw", "dng", "orf", "rw2", "raf"] {
+            assert_eq!(normalize_format(ext), ext);
+        }
     }
 }
