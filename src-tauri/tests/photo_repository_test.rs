@@ -120,11 +120,11 @@ fn test_soft_delete_and_restore() {
     let page = repo.list(&PhotoFilter::default(), None, 10).unwrap();
     let id = page.items[0].id.clone();
 
-    repo.soft_delete(&[id.clone()]).unwrap();
+    repo.soft_delete(std::slice::from_ref(&id)).unwrap();
     let after_delete = repo.list(&PhotoFilter::default(), None, 10).unwrap();
     assert_eq!(after_delete.total, 0);
 
-    repo.restore(&[id.clone()]).unwrap();
+    repo.restore(std::slice::from_ref(&id)).unwrap();
     let after_restore = repo.list(&PhotoFilter::default(), None, 10).unwrap();
     assert_eq!(after_restore.total, 1);
 }
@@ -220,4 +220,47 @@ fn test_purge_old_trash_skips_watcher_missing() {
 
     let conn = pool.get().unwrap();
     assert!(photo_db::get_by_id(&conn, &id).unwrap().is_some());
+}
+
+#[test]
+fn test_hash_lookup_and_stat_refresh_keep_content_hash() {
+    use light_album_lib::db::photo as photo_db;
+
+    let (_dir, repo, pool) = make_repo();
+    let photos = vec![sample_photo("/photos/a.jpg"), sample_photo("/photos/b.jpg")];
+    repo.insert_batch(&photos).unwrap();
+
+    let conn = pool.get().unwrap();
+    let paths = vec![
+        "/photos/a.jpg".to_string(),
+        "/photos/missing.jpg".to_string(),
+    ];
+    let hashes = photo_db::load_file_hashes(&conn, &paths).unwrap();
+    assert_eq!(hashes.len(), 1);
+    assert_eq!(
+        hashes.get("/photos/a.jpg"),
+        Some(&photos[0].file_hash),
+        "only indexed paths are returned"
+    );
+
+    let stats = vec![(
+        "/photos/a.jpg".to_string(),
+        2048,
+        "2025-01-01T00:00:00Z".to_string(),
+    )];
+    assert_eq!(photo_db::refresh_file_stats(&conn, &stats).unwrap(), 1);
+
+    let (size, modified_at, hash): (i64, String, String) = conn
+        .query_row(
+            "SELECT file_size, modified_at, file_hash FROM photos WHERE file_path = '/photos/a.jpg'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(size, 2048);
+    assert_eq!(modified_at, "2025-01-01T00:00:00Z");
+    assert_eq!(
+        hash, photos[0].file_hash,
+        "stat refresh must not replace the content hash"
+    );
 }

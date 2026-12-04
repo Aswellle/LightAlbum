@@ -334,11 +334,56 @@ fn run_scan(
             }
         }
 
-        // ── 已有文件：并行更新 EXIF 元数据 ──
+        // ── 已有文件：先确认内容是否真的变化，再决定是否重新提取元数据 ──
+        //
+        // hash-on-uncertainty：size / mtime 只是「可能变了」的信号。被 touch
+        // 过的文件、或同步工具改写了 mtime 的文件，字节往往完全相同；此时
+        // 重新解析 EXIF / 尺寸并写回毫无意义。这里一次查询取回旧哈希，只有
+        // 哈希不同才进入元数据更新；哈希相同则只刷新 stat 列，不下发
+        // modified 事件，也不重建缩略图。
+        let update_paths: Vec<String> = to_update
+            .iter()
+            .map(|entry| entry.path.to_string_lossy().to_string())
+            .collect();
+        let existing_hashes = match db.get() {
+            Ok(conn) => photo_db::load_file_hashes(&conn, &update_paths).unwrap_or_else(|e| {
+                tracing::warn!("[Scan] Load existing hashes failed: {e}");
+                Default::default()
+            }),
+            Err(e) => {
+                tracing::error!("[Scan] DB pool during hash lookup: {e}");
+                Default::default()
+            }
+        };
+
+        enum UpdatedFile {
+            // NewPhoto 带有完整的 EXIF 字符串字段；装箱避免整个枚举维持最大变体尺寸。
+            Metadata(Box<NewPhoto>),
+            StatOnly {
+                path: String,
+                file_size: i64,
+                modified_at: String,
+            },
+        }
+
         // F-06：to_update 并行 EXIF 提取（rayon），单次 pool.get() 批量 UPDATE
-        let updated_photos: Vec<NewPhoto> = to_update
+        let outcomes: Vec<UpdatedFile> = to_update
             .par_iter()
             .filter_map(|entry| {
+                let path = entry.path.to_string_lossy().to_string();
+                let modified_at = entry.modified_at.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                let hash = hasher::hash_file(&entry.path).ok();
+
+                if let (Some(new_hash), Some(stored)) = (&hash, existing_hashes.get(&path)) {
+                    if !new_hash.is_empty() && new_hash == stored {
+                        return Some(UpdatedFile::StatOnly {
+                            path,
+                            file_size: entry.file_size as i64,
+                            modified_at,
+                        });
+                    }
+                }
+
                 let mut exif = exif_meta::extract(&entry.path).unwrap_or_default();
                 exif_meta::enrich_dimensions(&mut exif, &entry.path);
                 let ext = entry
@@ -346,20 +391,17 @@ fn run_scan(
                     .extension()
                     .and_then(|e| e.to_str())
                     .unwrap_or("unknown");
-                let hash = hasher::hash_file(&entry.path).unwrap_or_default();
-                Some(NewPhoto {
-                    file_path: entry.path.to_string_lossy().to_string(),
+                Some(UpdatedFile::Metadata(Box::new(NewPhoto {
+                    file_path: path.clone(),
                     file_name: entry.file_name.clone(),
                     file_size: entry.file_size as i64,
-                    file_hash: hash,
+                    file_hash: hash.unwrap_or_default(),
                     width: exif.width.unwrap_or(0) as i32,
                     height: exif.height.unwrap_or(0) as i32,
                     orientation: exif.orientation,
                     format: exif_meta::normalize_format(ext).to_string(),
-                    created_at: exif.created_at.unwrap_or_else(|| {
-                        entry.modified_at.format("%Y-%m-%dT%H:%M:%SZ").to_string()
-                    }),
-                    modified_at: entry.modified_at.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                    created_at: exif.created_at.unwrap_or_else(|| modified_at.clone()),
+                    modified_at,
                     folder_path: path.clone(),
                     gps_lat: exif.gps_lat,
                     gps_lng: exif.gps_lng,
@@ -371,9 +413,33 @@ fn run_scan(
                     shutter_speed: exif.shutter_speed,
                     iso: exif.iso,
                     exposure_comp: exif.exposure_comp,
-                })
+                })))
             })
             .collect();
+
+        let mut updated_photos: Vec<NewPhoto> = Vec::new();
+        let mut stat_only: Vec<(String, i64, String)> = Vec::new();
+        for outcome in outcomes {
+            match outcome {
+                UpdatedFile::Metadata(photo) => updated_photos.push(*photo),
+                UpdatedFile::StatOnly {
+                    path,
+                    file_size,
+                    modified_at,
+                } => stat_only.push((path, file_size, modified_at)),
+            }
+        }
+
+        // 内容未变的文件只刷新 size / mtime，不计入 modified，避免前端重建。
+        if !stat_only.is_empty() {
+            match db.get() {
+                Ok(conn) => match photo_db::refresh_file_stats(&conn, &stat_only) {
+                    Ok(n) => tracing::debug!("[Scan] Refreshed stats for {n} unchanged files"),
+                    Err(e) => tracing::warn!("[Scan] refresh_file_stats error: {e}"),
+                },
+                Err(e) => tracing::error!("[Scan] DB pool during stat refresh: {e}"),
+            }
+        }
 
         if !updated_photos.is_empty() {
             let conn = match db.get() {
