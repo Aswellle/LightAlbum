@@ -1,7 +1,15 @@
 # ADR-003: Sharp sidecar for HEIC/RAW decoding
 
-**Status**: Accepted  
+**Status**: Accepted, amended 2026-12-04  
 **Date**: 2026-04-26
+
+> **2026-12-04 修订**：sharp 预编译 libvips 只带 AV1 解码，不能解 HEVC 的
+> HEIC/HEIF，也没有相机 RAW loader。当前实现改为：
+> - HEIC/HEIF/AVIF 仍走 sidecar，HEIC/HEIF 使用 `heic-decode`（libheif-js WASM）
+>   做 HEVC 解码，再交给 sharp 缩放/编码；
+> - RAW 改由 Rust 的 `rawler` 提取内嵌预览（失败时扫描容器内嵌 JPEG），不再走
+>   sidecar；
+> - 预览层对 HEIC/RAW/TIFF 跳过原图，直接使用 L 缩略图。
 
 ## Context
 

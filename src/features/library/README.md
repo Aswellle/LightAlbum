@@ -4,7 +4,8 @@
 > `src/components/grid/PhotoGrid.tsx` 渲染 `VirtualPhotoGrid` / `WaterfallGridV2`，
 > 数据直接来自 `collectionStore` 的 facade 集合（`selectFacadeCollection`）。
 > 大图预览统一由 `preview/PreviewController.ts` 驱动，`preview/previewSource.ts`
-> 负责 M → L/XL → original 图源阶梯；旧 `stores/previewStore.ts` 已删除。
+> 负责 M → L/XL → original 图源阶梯；HEIC/RAW/TIFF 跳过 WebView 无法解码的原图，
+> 直接使用后端 L 预览图。旧 `stores/previewStore.ts` 已删除。
 > 布局或预览状态机有改动时，请跑 `src/__tests__/features/library/` 下的对拍测试。
 
 ## 它是什么
@@ -25,7 +26,7 @@
 | `layout/layout.worker.ts` | 布局 worker（**尚未被实例化**：仓库内没有 `new Worker(...)`） |
 | `layout/types.ts` | 布局类型 |
 | `preview/PreviewController.ts` | 预览状态机（打开/切换/关闭、飞入矩形、信息面板、胶片条、UI 隐藏、缩放、图源阶段）——生产预览的唯一状态源 |
-| `preview/previewSource.ts` | 预览图源解析（M 缩略图 → L/XL → original 阶梯） |
+| `preview/previewSource.ts` | 预览图源解析（M 缩略图 → L/XL → original 阶梯；HEIC/RAW/TIFF 只到 L） |
 
 ## 与现状的关系
 
