@@ -15,15 +15,14 @@
  *
  *   usePreloadThumbnails(photoIds, size, priority)
  *     → 批量预加载，不返回 URL（纯副作用）
- *     → 由 VirtualGrid 在 overscan 区域提前预取
+ *     → 由网格/瀑布流在 overscan 区域提前预取
  *
  *   useThumbnailPriority(centerPhotoId, size, enabled)
  *     → 把视口中心照片提升到 high 优先级（纯副作用）
  *
- * 与 thumbnailLoader 的关系：
- *   - thumbnailLoader 是纯函数模块，处理队列/缓存/IPC
- *   - 本文件将其包装为 React 生命周期友好的 Hook
- *   - TanStack Query 负责去重、缓存和状态管理
+ * 与 ThumbnailScheduler 的关系：
+ *   - ThumbnailScheduler 负责队列、URL 缓存与 IPC
+ *   - 本文件将其包装为 React 生命周期友好的 Hook，由 TanStack Query 去重
  *
  * 骨架屏策略：
  *   1. isNotGenerated = true  → 渲染骨架屏动画（shimmer）

@@ -53,7 +53,7 @@ interface AlbumContextValue {
   removeFromAlbum:  (photoIds: string[]) => void
   /** SEC-H3: HMAC session token issued after password verification; null when locked */
   sessionToken:     string | null
-  /** SEC-H3: called by usePhotoData when backend returns TOKEN_REQUIRED */
+  /** SEC-H3: called by usePhotoCollection when backend returns TOKEN_REQUIRED */
   onTokenExpired:   () => void
 }
 

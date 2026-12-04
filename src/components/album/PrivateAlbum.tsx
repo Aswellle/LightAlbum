@@ -460,7 +460,7 @@ export function PrivateAlbumView({ albumId, albumName, hasPassword }: PrivateAlb
     [removeFromPrivateAlbumMutation],
   )
 
-  // SEC-H3: re-lock when backend rejects the session token (called from usePhotoData)
+  // SEC-H3: re-lock when backend rejects the session token (called from usePhotoCollection)
   const handleTokenExpired = useCallback(() => {
     setSessionToken(null)
     setUnlocked(false)

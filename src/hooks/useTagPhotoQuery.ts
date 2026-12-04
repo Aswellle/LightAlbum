@@ -10,8 +10,8 @@
  * 方案：
  *   在 search 视图且 query 以 '#' 开头时：
  *     1. 从 tags 缓存中查找同名标签，取其 id
- *     2. 调用 api.search.query({ tagIds: [tagId] }) 获取带该标签的照片
- *     3. 同步结果到 photoStore（与 usePhotoQuery 接口兼容）
+ *     2. 调用 api.search.query({ tagIds: [tagId] }) 逐页获取照片
+ *     3. 归一化写入实体 store 与标签视图集合（与 usePhotoCollection 同构）
  *   返回 { isTagSearch, isSynced, viewKey } 供外层决定是否替代 usePhotoQuery。
  *
  * 使用方：PhotoGrid 中检测当前是否为标签搜索视图，若是则用本 hook。
@@ -39,7 +39,7 @@ export interface UseTagPhotoQueryResult {
   /** 提取的标签名（不含 #） */
   tagName:     string
   isLoading:   boolean
-  /** photoStore 内容是否已对应当前标签视图 */
+  /** 当前标签视图的集合内容是否已同步到 store */
   isSynced:    boolean
   /** 标签视图键（供内容区判断是否需要重置滚动位置） */
   viewKey:     string

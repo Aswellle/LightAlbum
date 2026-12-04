@@ -105,13 +105,13 @@ LightAlbum 分三层：React 负责界面与交互，Rust 负责索引、缩略�
 #### 一次滚动发生了什么
 
 1. `photos_list` 以 keyset 游标返回一页 100 条，前端 `useInfiniteQuery` 追加到缓存。
-2. `usePhotoData` 在 `useLayoutEffect` 中把数据写入 store——发生在浏览器绘制之前，所以切换视图不会先闪一帧空网格。
+2. `usePhotoCollection` 在 `useLayoutEffect` 中把归一化实体与有序集合写入 store——发生在浏览器绘制之前，所以切换视图不会先闪一帧空网格。
 3. 布局引擎算出可见区间：网格二分查找首个可见行，瀑布流按列贪心打包后按 y 轴切片。
 4. 可见格子按优先级请求缩略图；Rust 生成完成后发出 `thumb:ready`，对应格子淡入。
 
 #### 状态与事件
 
-- **两层状态**：TanStack Query 持有服务端缓存，Zustand 持有视图状态。`photoStore` 是兼容门面，底层是 `byId` 实体表 + `orderedIds` 有序集合，追加一页是 O(pageSize)，不是整表重建。
+- **两层状态**：TanStack Query 持有服务端缓存，Zustand 持有视图状态。`photoEntityStore` 是 `byId` 实体表，`collectionStore` 持有 `orderedIds` 有序集合，追加一页是 O(pageSize)，不是整表重建。
 - **事件路由器**：所有 Rust 事件包成信封，带 `seq` 与 `revision`；重复事件丢弃，版本缺口触发整体重取。小变化小刷新，大变化全刷新。
 - **失效策略**：`staleTime: Infinity` 意味着数据只在显式失效时刷新，因此事件必须带 `refetchType: 'active'`，否则已挂载的视图不会更新（ADR-006）。
 
@@ -122,6 +122,7 @@ LightAlbum 分三层：React 负责界面与交互，Rust 负责索引、缩略�
 | S | 200 px | 网格 |
 | M | 600 px | 瀑布流 / 预览过渡 |
 | L | 1600 px | 大图，按需生成 |
+| XL | 2560 px | 放大查看不支持原图的格式，按需生成 |
 
 - 三档优先级（High 视口中心 / Normal overscan / Low 后台补齐），各自独立队列（500 / 2000 / 10000），同一张照片不会重复入队。
 - rayon 工作线程数为 `min(CPU/2, 4)`，避免与 UI、扫描抢核。
@@ -327,13 +328,13 @@ LightAlbum is three layers: React owns the interface and interaction, Rust owns 
 #### What happens on a scroll
 
 1. `photos_list` returns a 100-item page using a keyset cursor; `useInfiniteQuery` appends it to the cache.
-2. `usePhotoData` writes that page into the store inside `useLayoutEffect` — before the browser paints, so switching views never flashes an empty grid.
+2. `usePhotoCollection` writes normalized entities and the ordered collection inside `useLayoutEffect` — before the browser paints, so switching views never flashes an empty grid.
 3. The layout engine computes the visible range: the grid binary-searches the first visible row, while the waterfall packs columns and slices on the y-axis.
 4. Visible cells request thumbnails by priority; Rust emits `thumb:ready` when a thumbnail lands and the cell fades in.
 
 #### State and events
 
-- **Two state layers** — TanStack Query holds the server cache, Zustand holds view state. `photoStore` is a compatibility facade over a `byId` entity table plus an `orderedIds` collection, so appending a page is O(pageSize) rather than a full rebuild.
+- **Two state layers** — TanStack Query holds the server cache, Zustand holds view state. `photoEntityStore` keeps the `byId` table and `collectionStore` keeps the ordered `orderedIds` collection, so appending a page is O(pageSize) rather than a full rebuild.
 - **Event router** — every Rust event is wrapped in an envelope with `seq` and `revision`. Duplicates are dropped and version gaps trigger a full refetch. Small changes refresh narrowly; large ones refresh everything.
 - **Invalidation policy** — with `staleTime: Infinity`, data only refreshes when explicitly invalidated, so events must pass `refetchType: 'active'` or a mounted view will never update (ADR-006).
 
@@ -344,6 +345,7 @@ LightAlbum is three layers: React owns the interface and interaction, Rust owns 
 | S | 200 px | Grid |
 | M | 600 px | Waterfall / preview transition |
 | L | 1600 px | Full-size preview, generated on demand |
+| XL | 2560 px | Zoomed view for formats without a usable original, generated on demand |
 
 - Three priority levels (High for the viewport center, Normal for overscan, Low for background backfill), each with its own bounded queue (500 / 2,000 / 10,000) and per-photo deduplication.
 - rayon runs `min(CPU/2, 4)` workers so thumbnailing doesn't starve the UI or the scanner.
