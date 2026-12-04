@@ -7,7 +7,7 @@
  *   - 该组照片数量
  *   - 「全选本组」按钮（始终显示，不再仅 hover 时出现）
  *
- * 高度固定 44px（与 useVirtualGrid 中 GROUP_HEADER_HEIGHT 一致）
+ * 高度固定 44px（与 fixedGridLayout 的分组标题高度一致）
  */
 
 import { memo } from 'react'

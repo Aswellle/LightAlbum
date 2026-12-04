@@ -14,7 +14,7 @@
  *   1. 调用 usePhotoQuery 获取当前视图的分页数据
  *   2. 注册全局键盘快捷键（useKeyboard）
  *   3. 监听删除/添加到相册的 CustomEvent（由 GridItem / useKeyboard 发出）
- *   4. 根据 layoutStore.mode 路由到 VirtualGrid 或 WaterfallGrid
+ *   4. 根据 layoutStore.mode 路由到 VirtualPhotoGrid 或 WaterfallGridV2
  */
 
 import { useEffect, useCallback } from 'react'
