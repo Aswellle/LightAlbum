@@ -41,6 +41,7 @@ use crate::thumbnail::pipeline;
 use rayon::prelude::*;
 use serde::Serialize;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tauri::{AppHandle, Emitter, State};
@@ -170,6 +171,7 @@ pub async fn import_scan(
     // 要等到用户滚动到它时才开始生成缩略图。
     let pipeline = state.pipeline.lock().unwrap().clone();
     let scan_status = Arc::clone(&state.scan_status);
+    let revision = Arc::clone(&state.revision);
     let app_clone = app.clone();
     let path_clone = path.clone();
     let task_clone = task_id.clone();
@@ -177,7 +179,14 @@ pub async fn import_scan(
     // Bugfix-C：run_scan 是纯同步函数（BatchIterator 非 Send，不能跨 .await）
     // 通过 spawn_blocking 在独立线程池执行，不阻塞 tokio 工作线程
     tokio::task::spawn_blocking(move || {
-        run_scan(db.clone(), scan_status, app_clone, path_clone, task_clone);
+        run_scan(
+            db.clone(),
+            scan_status,
+            revision,
+            app_clone,
+            path_clone,
+            task_clone,
+        );
         if let Some(pipeline) = pipeline {
             pipeline::enqueue_pending_all(&pipeline, &db);
         }
@@ -193,6 +202,7 @@ pub async fn import_scan(
 fn run_scan(
     db: DbPool,
     scan_status: Arc<std::sync::Mutex<ScanStatus>>,
+    revision: Arc<AtomicU64>,
     app: AppHandle,
     path: String,
     task_id: String,
@@ -204,15 +214,16 @@ fn run_scan(
     let mut total_updated: u64 = 0;
     let mut total_errors: u64 = 0;
     let mut total_indexed: u64 = 0;
+    let mut total_discovered: u64 = 0;
     let mut last_emit = start; // 初始化为 start，首批 force_emit 判断用
 
     // Phase-A：收集新增/更新文件路径，用于末尾 library:changed 数组格式 emit
     let mut added_paths: Vec<String> = Vec::new();
     let mut modified_paths: Vec<String> = Vec::new();
 
-    // 同步统计文件总数（无需 spawn_blocking + .await）
-    let discovered_total = FileWalker::count(std::slice::from_ref(&folder));
-    tracing::info!("[Scan] {path}: discovered {discovered_total} files");
+    // 流式遍历：不再为了精确总数先完整遍历一次目录树。
+    // 进度显示「已发现 / 已索引」，扫描结束后再报告最终总数。
+    tracing::info!("[Scan] {path}: streaming discovery started");
 
     // walker.walk() 返回同步迭代器，整个循环无 .await，无 Send 问题
     for batch_result in walker.walk(std::slice::from_ref(&folder)) {
@@ -232,6 +243,7 @@ fn run_scan(
         };
 
         let batch_len = entries.len() as u64;
+        total_discovered += batch_len;
 
         let diff = {
             let conn = match db.get() {
@@ -409,16 +421,17 @@ fn run_scan(
             .or_else(|| updated_photos.last().map(|p| p.file_name.clone()))
             .or_else(|| entries.last().map(|e| e.file_name.clone()));
 
-        let remaining = discovered_total.saturating_sub(total_indexed);
+        // 尚未遍历完，剩余量只能按「已发现但尚未索引」估算；不为此二次遍历。
+        let remaining = total_discovered.saturating_sub(total_indexed);
         let eta = if speed > 0.0 {
             Some(remaining as f64 / speed)
         } else {
             None
         };
-        let percent = if discovered_total > 0 {
-            (total_indexed as f64 / discovered_total as f64 * 100.0).min(99.0)
+        let percent = if total_discovered > 0 {
+            (total_indexed as f64 / total_discovered as f64 * 100.0).min(99.0)
         } else {
-            50.0
+            0.0
         };
 
         if force_emit {
@@ -427,7 +440,7 @@ fn run_scan(
                 task_id: task_id.clone(),
                 folder: path.clone(),
                 phase: ScanPhase::Indexing,
-                discovered: discovered_total,
+                discovered: total_discovered,
                 indexed: total_indexed,
                 thumbnails_done: 0,
                 errors: total_errors,
@@ -510,6 +523,13 @@ fn run_scan(
          errors={total_errors} ({duration_ms}ms)"
     );
 
+    let revision =
+        if !added_paths.is_empty() || !modified_paths.is_empty() || !removed_paths.is_empty() {
+            revision.fetch_add(1, Ordering::SeqCst) + 1
+        } else {
+            revision.load(Ordering::SeqCst)
+        };
+
     let _ = app.emit(
         "scan:completed",
         serde_json::json!({
@@ -517,6 +537,7 @@ fn run_scan(
             "totalNew":     total_new,
             "totalUpdated": total_updated,
             "durationMs":   duration_ms,
+            "revision":     revision,
         }),
     );
 
@@ -528,6 +549,7 @@ fn run_scan(
             "added":    added_paths,
             "modified": modified_paths,
             "removed":  removed_paths,
+            "revision": revision,
         }),
     );
 }
@@ -612,6 +634,9 @@ pub async fn folders_remove(
         tracing::info!("[Folders] Soft-deleted {affected} photos from {path}");
     }
 
+    // 文件夹被移除本身也是图库结构变化
+    let revision = state.bump_revision();
+
     // Phase-A：空数组格式（与 watcher 保持一致）
     let _ = app.emit(
         "library:changed",
@@ -619,6 +644,7 @@ pub async fn folders_remove(
             "added":    serde_json::Value::Array(vec![]),
             "modified": serde_json::Value::Array(vec![]),
             "removed":  serde_json::Value::Array(vec![]),
+            "revision": revision,
         }),
     );
 

@@ -53,6 +53,8 @@ pub fn run() {
             commands::scan::import_scan_status,
             commands::scan::folders_list,
             commands::scan::folders_remove,
+            // ── 图库同步 ──────────────────────────────────
+            commands::library::library_get_sync_state,
             // ── 照片查询 ──────────────────────────────────
             commands::photo::photos_list,
             commands::photo::photos_get,
@@ -151,12 +153,14 @@ pub fn run() {
                     // must be told or TanStack Query (staleTime Infinity) + photoStore
                     // keep ghost entries for photos that no longer exist.
                     if !removed.is_empty() {
+                        let revision = app_handle.state::<AppState>().bump_revision();
                         let _ = app_handle.emit(
                             "library:changed",
                             serde_json::json!({
                                 "added": [],
                                 "modified": [],
                                 "removed": removed,
+                                "revision": revision,
                             }),
                         );
                     }
