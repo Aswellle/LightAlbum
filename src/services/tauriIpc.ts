@@ -42,7 +42,10 @@ export async function ipc<K extends keyof IpcCommands>(
 ): Promise<Awaited<ReturnType<IpcCommands[K]>>> {
   const { silent = false, errorMessage } = options
 
-  if (DEV) {
+  // 高频命令（缩略图等）传 `silent`：不弹 toast，也不逐条写 DEBUG 日志。
+  // 开发态下每帧几十条 console.debug 会在 DevTools/自动化环境里序列化参数，
+  // 足以让滚动帧耗时翻倍，掩盖真正的渲染开销。
+  if (DEV && !silent) {
     const loggableArgs =
       args != null && SENSITIVE_IPC_COMMANDS.has(command)
         ? { ...(args as Record<string, unknown>), password: '[REDACTED]' }
@@ -55,7 +58,7 @@ export async function ipc<K extends keyof IpcCommands>(
       command,
       args as Record<string, unknown>,
     )
-    if (DEV) console.debug(`[IPC ←] ${command}`, result)
+    if (DEV && !silent) console.debug(`[IPC ←] ${command}`, result)
     return result
   } catch (raw) {
     const err = parseIpcError(raw, command)
@@ -193,7 +196,8 @@ export const api = {
     list:           ()                                    => ipc('tags_list'),
     create:         (name: string, color: string)         => ipc('tags_create', { name, color }),
     delete:         (id: string)                          => ipc('tags_delete', { id }),
-    getForPhoto:    (photoId: string)                     => ipc('photo_tags_get', { photoId }),
+    // 网格每个格子都会读取标签角标：失败静默，避免一次滚动弹出几十个 toast。
+    getForPhoto:    (photoId: string)                     => ipc('photo_tags_get', { photoId }, { silent: true }),
     addToPhoto:     (photoId: string, tagIds: string[])   => ipc('photo_tags_add', { photoId, tagIds }),
     removeFromPhoto:(photoId: string, tagIds: string[])   => ipc('photo_tags_remove', { photoId, tagIds }),
   },
