@@ -45,7 +45,11 @@ import {
   selectIsExifOpen,
   selectPhotoIds,
 } from '@/features/library/preview/PreviewController'
-import { filePathToPreviewUrl, resolvePreviewSource } from '@/features/library/preview/previewSource'
+import {
+  filePathToPreviewUrl,
+  resolvePreviewSource,
+  supportsOriginalPreview,
+} from '@/features/library/preview/previewSource'
 import { usePhotoStore } from '@/stores/photoStore'
 import { api } from '@/services/tauriIpc'
 import { Icon } from '@/components/common/Icon'
@@ -229,8 +233,11 @@ const ImageContent = memo(function ImageContent({
     gcTime:    10 * 60 * 1000,
   })
 
-  // Tauri asset:// 协议 URL → 浏览器直接读磁盘原文件
-  const originalUrl = photo?.filePath ? filePathToPreviewUrl(photo.filePath) : undefined
+  // Tauri asset:// 协议 URL → 浏览器直接读磁盘原文件。
+  // HEIC/RAW/TIFF 等 WebView 无法解码的格式不加载原图，改用后端 L 预览图。
+  const canUseOriginal = supportsOriginalPreview(photo?.format, photo?.fileName)
+  const originalUrl =
+    canUseOriginal && photo?.filePath ? filePathToPreviewUrl(photo.filePath) : undefined
 
   // 底图：'s' 在网格里通常已缓存 → 切换照片时立即可见；
   // 'm' 更清晰；'l'（1600px）就绪后作为预览级底图。原图加载完成后再覆盖。
