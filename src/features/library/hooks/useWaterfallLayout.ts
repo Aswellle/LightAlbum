@@ -23,6 +23,7 @@ import {
 } from 'react'
 import type { PhotoCollection } from '@/stores/collectionStore'
 import { usePhotoEntityStore } from '@/stores/photoEntityStore'
+import type { LayoutEntity } from '@/domain/photo/photoTypes'
 import {
   createWaterfallState,
   buildWaterfallLayout,
@@ -32,7 +33,19 @@ import {
   type WaterfallLayoutState,
   type WaterfallItem,
 } from '../layout/waterfallLayout'
+import type { WorkerResponse } from '../layout/layout.worker'
 import { queryVisibleWaterfallItems, findCenterWaterfallItem } from '../layout/spatialIndex'
+
+/** 超过该数量时全量重建交给 Worker，避免主线程长任务 */
+const WORKER_THRESHOLD = 2000
+
+interface PendingBuild {
+  requestId: number
+  ids: string[]
+  config: WaterfallConfig
+  epoch: number
+  generation: number
+}
 
 interface UseWaterfallLayoutOptions {
   collection: PhotoCollection | null
@@ -69,6 +82,10 @@ export function useWaterfallLayout({
   const prevEpochRef = useRef<number | null>(null)
   const prevCountRef = useRef(0)
   const entityStoreRef = useRef(usePhotoEntityStore.getState())
+  const orderedIdsRef = useRef<string[]>([])
+  const workerRef = useRef<Worker | null>(null)
+  const workerRequestRef = useRef(0)
+  const pendingBuildRef = useRef<PendingBuild | null>(null)
 
   // 订阅 entity store（仅更新 ref，不触发重渲染）
   useEffect(() => {
@@ -76,6 +93,70 @@ export function useWaterfallLayout({
       entityStoreRef.current = state
     })
     return unsub
+  }, [])
+
+  // Worker 返回全量布局：重建 typed arrays，并补上等待期间追加的页。
+  const handleWorkerMessage = useCallback((event: MessageEvent<WorkerResponse>) => {
+    const msg = event.data
+    const pending = pendingBuildRef.current
+    if (!pending || msg.requestId !== pending.requestId) return
+    pendingBuildRef.current = null
+
+    const { payload } = msg
+    let state: WaterfallLayoutState = {
+      columnCount: pending.config.columnCount,
+      columnWidth: pending.config.columnWidth,
+      gap: pending.config.gap,
+      x: new Float32Array(payload.x),
+      y: new Float32Array(payload.y),
+      width: new Float32Array(payload.width),
+      height: new Float32Array(payload.height),
+      globalIndex: new Int32Array(payload.globalIndex),
+      columnItems: payload.columnItems,
+      columnHeights: new Float64Array(payload.columnHeights),
+      totalHeight: payload.totalHeight,
+      count: payload.count,
+      generation: payload.generation,
+    }
+
+    // 布局计算期间 collection 可能又追加了分页
+    const currentIds = orderedIdsRef.current
+    if (currentIds.length > pending.ids.length) {
+      const newIds = currentIds.slice(pending.ids.length)
+      const byId = entityStoreRef.current.byId
+      state = appendWaterfallLayout(
+        state,
+        newIds,
+        (id) => byId[id],
+        pending.ids.length,
+      )
+    }
+
+    layoutStateRef.current = state
+    prevConfigRef.current = pending.config
+    prevEpochRef.current = pending.epoch
+    prevCountRef.current = currentIds.length
+    setLayout({ state, ids: currentIds })
+  }, [])
+
+  const ensureWorker = useCallback((): Worker | null => {
+    if (workerRef.current) return workerRef.current
+    if (typeof Worker === 'undefined') return null
+    const worker = new Worker(
+      new URL('../layout/layout.worker.ts', import.meta.url),
+      { type: 'module' },
+    )
+    worker.onmessage = handleWorkerMessage
+    workerRef.current = worker
+    return worker
+  }, [handleWorkerMessage])
+
+  useEffect(() => {
+    return () => {
+      workerRef.current?.terminate()
+      workerRef.current = null
+      pendingBuildRef.current = null
+    }
   }, [])
 
   const [layout, setLayout] = useState<LayoutSnapshot | null>(null)
@@ -88,6 +169,8 @@ export function useWaterfallLayout({
 
   // ── 当 collection/config 变化时重建/增量更新布局（绘制前完成）──
   useLayoutEffect(() => {
+    orderedIdsRef.current = orderedIds
+
     if (!config || !collection || orderedIds.length === 0) {
       layoutStateRef.current = null
       prevCountRef.current = 0
@@ -108,6 +191,39 @@ export function useWaterfallLayout({
       needsFullRebuild(state, config) ||
       prevEpochRef.current !== epoch
     ) {
+      // 大集合的全量重建交给 Worker；小集合同步构建，避免首帧空网格。
+      const worker = orderedIds.length >= WORKER_THRESHOLD ? ensureWorker() : null
+      if (worker) {
+        const entities: Record<string, LayoutEntity> = {}
+        for (const id of orderedIds) {
+          const entity = byId[id]
+          if (entity) {
+            entities[id] = {
+              width: entity.width,
+              height: entity.height,
+              orientation: entity.orientation,
+            }
+          }
+        }
+
+        const requestId = ++workerRequestRef.current
+        const generation = (state?.generation ?? 0) + 1
+        pendingBuildRef.current = {
+          requestId,
+          ids: orderedIds,
+          config,
+          epoch,
+          generation,
+        }
+        worker.postMessage({
+          type: 'build',
+          requestId,
+          payload: { orderedIds, entities, config, generation },
+        })
+        // 保留旧布局直到 Worker 返回，避免配置变化时内容区瞬间清空
+        return
+      }
+
       // config / 集合结构变化 → full rebuild
       state = buildWaterfallLayout(orderedIds, lookup, config)
       prevConfigRef.current = config
@@ -125,7 +241,7 @@ export function useWaterfallLayout({
 
     layoutStateRef.current = state
     setLayout({ state, ids: orderedIds })
-  }, [orderedIds, config, collection, epoch])
+  }, [orderedIds, config, collection, epoch, ensureWorker])
 
   // ── 视口状态 ──
   const [viewport, setViewport] = useState({ scrollTop: 0, height: 0 })
