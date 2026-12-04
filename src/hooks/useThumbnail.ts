@@ -96,6 +96,7 @@ export interface ThumbnailState {
  * @param photoId   照片 UUID（空字符串时禁用查询）
  * @param size      缩略图尺寸，默认 's'（200×200）
  * @param priority  加载优先级，默认 'normal'
+ * @param enabled   false 时不发起请求（例如 XL 只在放大后需要）
  *
  * @example
  * function GridItem({ photo }: { photo: PhotoThumb }) {
@@ -109,12 +110,13 @@ export function useThumbnail(
   photoId:  string,
   size:     ThumbSize    = 's',
   priority: ThumbPriority = 'normal',
+  enabled = true,
 ): ThumbnailState {
   const query = useQuery<string>({
     queryKey: thumbQueryKey(photoId, size),
     queryFn:  () => loadThumbnail(photoId, size, priority),
 
-    enabled:   Boolean(photoId),
+    enabled:   enabled && Boolean(photoId),
     staleTime: Infinity,           // 本地文件路径永不过期（由 eventBus 手动 invalidate）
     gcTime:    30 * 60 * 1000,     // 30 分钟无访问后 GC
 

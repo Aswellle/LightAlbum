@@ -17,8 +17,8 @@ export interface ScanCompletedPayload {
   revision?: number
 }
 export interface ScanErrorPayload     { path: string; error: string }
-export interface ThumbReadyPayload    { photoId: string; size: 's' | 'm' | 'l' }
-export interface ThumbFailedPayload   { photoId: string; size: 's' | 'm' | 'l'; error?: string }
+export interface ThumbReadyPayload    { photoId: string; size: 's' | 'm' | 'l' | 'xl' }
+export interface ThumbFailedPayload   { photoId: string; size: 's' | 'm' | 'l' | 'xl'; error?: string }
 export interface ThumbBatchDonePayload { count: number; remaining: number }
 
 /**

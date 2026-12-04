@@ -47,6 +47,7 @@ import {
 } from '@/features/library/preview/PreviewController'
 import {
   filePathToPreviewUrl,
+  ORIGINAL_ZOOM_THRESHOLD,
   resolvePreviewSource,
   shouldLoadOriginal,
   supportsOriginalPreview,
@@ -250,6 +251,16 @@ const ImageContent = memo(function ImageContent({
   const largeUrl = currentSize === 'l' ? fallbackUrl ?? null : null
   const mediumUrl = currentSize !== 'l' ? fallbackUrl ?? null : null
 
+  // XL 只服务 WebView 不能直接解码的格式（HEIC/RAW 等）：放大后请求 2560px
+  // 后端预览图；可解码格式放大时直接加载原图，不需要额外的 XL。
+  const wantsZoom = scale > ORIGINAL_ZOOM_THRESHOLD
+  const { url: xlUrl } = useThumbnail(
+    photoId,
+    'xl',
+    'normal',
+    wantsZoom && !canUseOriginal,
+  )
+
   // ── V2 预览控制器：只有当前照片可以写共享的 source / loadingStage ──
   const controllerPhotoId = usePreviewController((s) => s.photoId)
   const isActive = controllerPhotoId === photoId
@@ -298,6 +309,7 @@ const ImageContent = memo(function ImageContent({
     const next = resolvePreviewSource({
       thumbnailM: mediumUrl ?? smallUrl ?? null,
       previewL: largeUrl,
+      previewXL: xlUrl ?? null,
       original: originalLoaded ? originalUrl ?? null : null,
     })
     setSource(next)
@@ -315,6 +327,7 @@ const ImageContent = memo(function ImageContent({
     mediumUrl,
     smallUrl,
     largeUrl,
+    xlUrl,
     originalLoaded,
     originalUrl,
     setSource,
