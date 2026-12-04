@@ -49,6 +49,18 @@
 不在该基准内。Criterion 报告会给出各档中位数与置信区间，用于比较算法或
 依赖升级前后的回归；不同机器的绝对值不可直接比较。
 
+样本（2026-12-05，Windows 开发机，release + LTO，12MP JPEG）：
+
+| 档位 | 中位数 |
+|---|---|
+| S (200px) | ~130ms |
+| M (600px) | ~280ms |
+| L (1600px) | ~1.06s |
+| XL (2560px) | ~2.26s |
+
+耗时主要来自全分辨率解码与 Lanczos 重采样；L/XL 只在预览/放大时按需生成，
+不影响网格首屏。
+
 ```bash
 cd src-tauri
 cargo bench --bench thumbnail_latency
