@@ -23,8 +23,8 @@
  *   - usePhotoQuery 在标签视图下被禁用（enabled=false），避免两个写入方互相覆盖
  */
 
-import { useLayoutEffect, useMemo, useRef } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useCallback, useLayoutEffect, useMemo, useRef } from 'react'
+import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import { api } from '@/services/tauriIpc'
 import { useUiStore, selectCurrentView } from '@/stores/uiStore'
 import { usePhotoEntityStore } from '@/stores/photoEntityStore'
@@ -44,7 +44,13 @@ export interface UseTagPhotoQueryResult {
   /** 标签视图键（供内容区判断是否需要重置滚动位置） */
   viewKey:     string
   totalCount:  number
+  /** 是否还有下一页 */
+  hasMore:     boolean
+  /** 加载下一页 */
+  loadMore:    () => void
 }
+
+const TAG_PAGE_SIZE = 100
 
 /** 从 search view query 中提取标签名（去掉 # 前缀，trim） */
 function extractTagName(query: string): string {
@@ -57,6 +63,7 @@ export function useTagPhotoQuery(): UseTagPhotoQueryResult {
   const ensureCollection = useCollectionStore((s) => s.ensureCollection)
   const setActiveKey = useCollectionStore((s) => s.setActiveKey)
   const replaceFirstPage = useCollectionStore((s) => s.replaceFirstPage)
+  const appendPage = useCollectionStore((s) => s.appendPage)
   const resetSelection = useSelectionStore((s) => s.reset)
 
   // 只在 search 视图且 query 以 '#' 开头时激活
@@ -85,27 +92,42 @@ export function useTagPhotoQuery(): UseTagPhotoQueryResult {
     [allTags, tagName]
   )
 
-  // 用 search_photos 接口按 tagIds 查询照片
-  const { data: searchResult, isLoading: searchLoading } = useQuery({
+  // 用 search_photos 接口按 tagIds 分页查询照片
+  const {
+    data: searchData,
+    isLoading: searchLoading,
+    hasNextPage,
+    fetchNextPage,
+    isFetchingNextPage,
+  } = useInfiniteQuery({
     queryKey: ['tag-photos', matchedTag?.id ?? ''],
-    queryFn:  async () => {
-      if (!matchedTag) return { items: [], nextCursor: null, total: 0 }
-      return api.search.query({
-        tagIds: [matchedTag.id],
-        limit:  500,  // 标签视图一次性加载（标签下照片一般不超过500）
-      })
-    },
-    enabled:   isTagSearch && !!matchedTag,
+    queryFn: ({ pageParam }) =>
+      api.search.query({
+        tagIds: [matchedTag?.id ?? ''],
+        limit: TAG_PAGE_SIZE,
+        cursor: pageParam as string | undefined,
+      }),
+    getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
+    initialPageParam: undefined as string | undefined,
+    enabled: isTagSearch && !!matchedTag,
     staleTime: 30_000,
   })
 
   const isLoading = isTagSearch && (tagsLoading || searchLoading)
+  const hasMore = isTagSearch && (hasNextPage ?? false)
+  const loadMore = useCallback(() => {
+    if (hasNextPage && !isFetchingNextPage) void fetchNextPage()
+  }, [hasNextPage, isFetchingNextPage, fetchNextPage])
 
   // 离开标签视图后作废同步标记，再次进入同一标签时必须重新同步
   const syncedKeyRef = useRef<string | null>(null)
+  const syncedPagesRef = useRef(0)
+  const syncedFirstPageRef = useRef<unknown>(null)
   useLayoutEffect(() => {
     if (isTagSearch) return
     syncedKeyRef.current = null
+    syncedPagesRef.current = 0
+    syncedFirstPageRef.current = null
   }, [isTagSearch])
 
   // 绘制前同步到标签集合 —— 与普通视图共用 collectionStore / facade，
@@ -116,23 +138,58 @@ export function useTagPhotoQuery(): UseTagPhotoQueryResult {
     ensureCollection(viewKey)
     setActiveKey(viewKey)
 
-    if (syncedKeyRef.current !== viewKey) {
+    const keyChanged = syncedKeyRef.current !== viewKey
+    if (keyChanged) {
       syncedKeyRef.current = viewKey
+      syncedPagesRef.current = 0
+      syncedFirstPageRef.current = null
       resetSelection()
     }
 
     if (tagsLoading || searchLoading) return
 
-    if (searchResult) {
-      const items = searchResult.items as PhotoEntity[]
-      upsertMany(items)
-      replaceFirstPage(
-        viewKey,
-        items.map((item) => item.id),
-        items,
-        searchResult.total,
-        null,
-      )
+    const pages = searchData?.pages
+    if (pages && pages.length > 0) {
+      const firstPage = pages[0]
+      const isAppend =
+        !keyChanged &&
+        syncedPagesRef.current > 0 &&
+        pages.length > syncedPagesRef.current &&
+        firstPage === syncedFirstPageRef.current
+
+      if (isAppend) {
+        for (const page of pages.slice(syncedPagesRef.current)) {
+          const items = page.items as PhotoEntity[]
+          upsertMany(items)
+          appendPage(
+            viewKey,
+            items.map((item) => item.id),
+            items,
+            page.nextCursor,
+          )
+        }
+      } else {
+        const allIds: string[] = []
+        const allEntities: PhotoEntity[] = []
+        for (const page of pages) {
+          const items = page.items as PhotoEntity[]
+          upsertMany(items)
+          for (const item of items) {
+            allIds.push(item.id)
+            allEntities.push(item)
+          }
+        }
+        replaceFirstPage(
+          viewKey,
+          allIds,
+          allEntities,
+          firstPage?.total ?? 0,
+          pages[pages.length - 1]?.nextCursor ?? null,
+        )
+      }
+
+      syncedPagesRef.current = pages.length
+      syncedFirstPageRef.current = firstPage
     } else if (!matchedTag) {
       // 标签名未找到 → 空态
       replaceFirstPage(viewKey, [], [], 0, null)
@@ -142,12 +199,13 @@ export function useTagPhotoQuery(): UseTagPhotoQueryResult {
     viewKey,
     tagsLoading,
     searchLoading,
-    searchResult,
+    searchData,
     matchedTag,
     upsertMany,
     ensureCollection,
     setActiveKey,
     replaceFirstPage,
+    appendPage,
     resetSelection,
   ])
 
@@ -157,6 +215,8 @@ export function useTagPhotoQuery(): UseTagPhotoQueryResult {
     isLoading,
     isSynced:   isTagSearch && syncedKeyRef.current === viewKey,
     viewKey,
-    totalCount: searchResult?.total ?? 0,
+    totalCount: searchData?.pages[0]?.total ?? 0,
+    hasMore,
+    loadMore,
   }
 }
