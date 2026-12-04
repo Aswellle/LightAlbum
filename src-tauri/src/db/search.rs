@@ -33,7 +33,7 @@ pub struct TagSuggestion {
 //  搜索请求
 // ─────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchQuery {
     pub text: Option<String>,      // 文件名模糊搜索
