@@ -34,6 +34,7 @@ use crate::thumbnail::{
 };
 use r2d2_sqlite::SqliteConnectionManager;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 // ─────────────────────────────────────────────────────────
@@ -117,6 +118,10 @@ pub struct AppState {
 
     /// SEC-H3: HMAC-SHA256 secret — generated once at startup, tokens invalidated on restart
     pub(crate) hmac_secret: Arc<Vec<u8>>,
+
+    /// 图库数据版本。任何会改变照片集合/元数据的批次完成后 +1；
+    /// 事件信封携带该值，前端据此检测丢失的事件（revision gap）。
+    pub(crate) revision: Arc<AtomicU64>,
 }
 
 impl AppState {
@@ -186,7 +191,18 @@ impl AppState {
             watcher: Mutex::new(None),
             failed_attempts: Arc::new(Mutex::new(std::collections::HashMap::new())),
             hmac_secret,
+            revision: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    /// 当前图库数据版本。
+    pub fn current_revision(&self) -> u64 {
+        self.revision.load(Ordering::SeqCst)
+    }
+
+    /// 图库数据发生一批变化后推进版本，返回新版本。
+    pub fn bump_revision(&self) -> u64 {
+        self.revision.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     pub fn conn(&self) -> Result<DbConn> {
@@ -275,10 +291,11 @@ impl AppState {
         // 5. 克隆后台线程所需的句柄
         let db = self.db.clone();
         let pipeline_opt = self.pipeline.lock().unwrap().clone();
+        let revision = Arc::clone(&self.revision);
 
         // 6. 后台线程：消费 FsChange 事件 → 更新 DB → 入队缩略图 → 通知前端
         std::thread::spawn(move || {
-            handle_watch_events(rx, db, pipeline_opt, app);
+            handle_watch_events(rx, db, pipeline_opt, app, revision);
         });
 
         tracing::info!("Filesystem watcher started for {} folder(s)", folders.len());
@@ -437,6 +454,7 @@ fn handle_watch_events(
     db: DbPool,
     pipeline: Option<Arc<ThumbnailPipeline>>,
     app: tauri::AppHandle,
+    revision: Arc<AtomicU64>,
 ) {
     use crate::db::photo as photo_db;
     use crate::metadata::{exif as exif_meta, hasher};
@@ -642,12 +660,14 @@ fn handle_watch_events(
 
         // ── 批次结束：一次性通知前端刷新（避免多次 invalidate）──
         if !added_paths.is_empty() || !modified_paths.is_empty() || !removed_paths.is_empty() {
+            let revision = revision.fetch_add(1, Ordering::SeqCst) + 1;
             let _ = app.emit(
                 "library:changed",
                 serde_json::json!({
                     "added":    added_paths,
                     "modified": modified_paths,
                     "removed":  removed_paths,
+                    "revision": revision,
                 }),
             );
         }

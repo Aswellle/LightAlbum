@@ -57,19 +57,16 @@ impl FileWalker {
     ///     }
     /// }
     /// ```
-    // ✅ 修复 E0597（lifetime may not live long enough）：
-    //    原代码签名 walk<'a>(&'a self, roots: &'a [PathBuf]) 中，
-    //    flat_map 产生的 entries 迭代器借用了 roots（生命周期 'a），
-    //    但 Box<dyn Iterator> 要求 'static，无法满足。
-    //    修复：移除 lifetime 参数，将遍历结果 .collect() 到 Vec<PathBuf>，
-    //    彻底解除对 roots/self 的借用依赖，之后转为 'static 迭代器。
+    /// 遍历一个或多个根目录，以批次迭代器方式返回支持的图片文件。
+    ///
+    /// 每个 `ignore::Walk` 自身拥有遍历状态，`Vec<Walk>` 不借用 `roots`；
+    /// 因此可以边遍历边产出批次，不再先把整个目录树的路径 `collect()` 到内存。
     pub fn walk(&self, roots: &[PathBuf]) -> impl Iterator<Item = Result<Vec<FileEntry>>> {
         let batch_size = self.batch_size;
 
-        // 先全部收集到 Vec，彻底解除对 roots/self 的生命周期依赖
-        let all_paths: Vec<PathBuf> = roots
+        let walks: Vec<ignore::Walk> = roots
             .iter()
-            .flat_map(|root| {
+            .map(|root| {
                 WalkBuilder::new(root)
                     .hidden(true) // 跳过隐藏文件/目录（.DS_Store, thumbs.db 等）
                     .git_ignore(false) // 照片库不尊重 .gitignore
@@ -78,32 +75,31 @@ impl FileWalker {
                     .follow_links(false) // 不跟随符号链接（防循环）
                     .same_file_system(false) // 跨挂载点也扫描（外置硬盘）
                     .build()
-                    .filter_map(|result| {
-                        let entry = match result {
-                            Ok(e) => e,
-                            Err(e) => {
-                                tracing::debug!("Walk error (skipping): {e}");
-                                return None;
-                            }
-                        };
-
-                        // 只处理文件（跳过目录）
-                        if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
-                            return None;
-                        }
-
-                        let path = entry.into_path();
-                        if is_supported(&path) {
-                            Some(path)
-                        } else {
-                            None
-                        }
-                    })
             })
             .collect();
 
         BatchIterator {
-            inner: Box::new(all_paths.into_iter()),
+            inner: Box::new(walks.into_iter().flatten().filter_map(|result| {
+                let entry = match result {
+                    Ok(e) => e,
+                    Err(e) => {
+                        tracing::debug!("Walk error (skipping): {e}");
+                        return None;
+                    }
+                };
+
+                // 只处理文件（跳过目录）
+                if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+                    return None;
+                }
+
+                let path = entry.into_path();
+                if is_supported(&path) {
+                    Some(path)
+                } else {
+                    None
+                }
+            })),
             batch_size,
         }
     }

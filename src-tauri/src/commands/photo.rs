@@ -24,7 +24,24 @@ use crate::db::search::{LibraryStats, SearchQuery, SearchSuggestions};
 use crate::error::AppError;
 use crate::query::filter::PhotoFilter;
 use crate::state::AppState;
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
+
+/// 照片数据发生写入后推进图库 revision，并通知前端。
+///
+/// 事件不带具体变化（前端已做乐观更新/局部刷新）；它的作用是让
+/// `librarySync` 的 revision 与后端保持一致，后续事件可以检测缺口。
+fn notify_library_changed(app: &AppHandle, state: &AppState) {
+    let revision = state.bump_revision();
+    let _ = app.emit(
+        "library:changed",
+        serde_json::json!({
+            "added":    [],
+            "modified": [],
+            "removed":  [],
+            "revision": revision,
+        }),
+    );
+}
 
 // ─────────────────────────────────────────────────────────
 //  查询
@@ -109,6 +126,7 @@ pub async fn photos_get_batch(
 pub async fn photos_update(
     id: String,
     params: PhotoUpdateParams,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Photo, AppError> {
     if let Some(fav) = params.is_favorite {
@@ -120,10 +138,12 @@ pub async fn photos_update(
         }
         state.photos.set_rating(&id, rating)?;
     }
-    state
+    let photo = state
         .photos
         .get(&id)?
-        .ok_or_else(|| AppError::NotFound(format!("Photo {id} not found")))
+        .ok_or_else(|| AppError::NotFound(format!("Photo {id} not found")))?;
+    notify_library_changed(&app, &state);
+    Ok(photo)
 }
 
 /// 切换单张照片的收藏状态
@@ -135,6 +155,7 @@ pub async fn photos_update(
 pub async fn photos_favorite(
     id: String,
     value: bool,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
     // Phase-A：读取操作前的旧值，记录到 undo_log
@@ -153,7 +174,9 @@ pub async fn photos_favorite(
         }
     }
 
-    state.photos.set_favorite(&id, value)
+    state.photos.set_favorite(&id, value)?;
+    notify_library_changed(&app, &state);
+    Ok(())
 }
 
 /// 批量切换收藏状态（Phase-D M-11）
@@ -173,6 +196,7 @@ pub async fn photos_favorite(
 pub async fn photos_favorite_batch(
     ids: Vec<String>,
     value: bool,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
     if ids.is_empty() {
@@ -204,7 +228,9 @@ pub async fn photos_favorite_batch(
     }
 
     // 3. 批量更新（单事务）
-    state.photos.set_favorite_batch(&ids, value)
+    state.photos.set_favorite_batch(&ids, value)?;
+    notify_library_changed(&app, &state);
+    Ok(())
 }
 
 /// 软删除：将照片移入回收站
@@ -213,7 +239,11 @@ pub async fn photos_favorite_batch(
 /// photos_delete 是 undo_log 最初支持的 action，此处无需修改，
 /// 仅补充注释说明其已正确接入撤销系统。
 #[tauri::command]
-pub async fn photos_delete(ids: Vec<String>, state: State<'_, AppState>) -> Result<(), AppError> {
+pub async fn photos_delete(
+    ids: Vec<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
     if ids.is_empty() {
         return Ok(());
     }
@@ -229,16 +259,24 @@ pub async fn photos_delete(ids: Vec<String>, state: State<'_, AppState>) -> Resu
         tracing::warn!("Undo record failed for photo_delete (operation proceeds): {e}");
     }
 
-    state.photos.soft_delete(&ids)
+    state.photos.soft_delete(&ids)?;
+    notify_library_changed(&app, &state);
+    Ok(())
 }
 
 /// 从回收站恢复
 #[tauri::command]
-pub async fn photos_restore(ids: Vec<String>, state: State<'_, AppState>) -> Result<(), AppError> {
+pub async fn photos_restore(
+    ids: Vec<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
     if ids.is_empty() {
         return Ok(());
     }
-    state.photos.restore(&ids)
+    state.photos.restore(&ids)?;
+    notify_library_changed(&app, &state);
+    Ok(())
 }
 
 /// 永久删除（同时删除磁盘原文件 + 缩略图文件）
@@ -248,7 +286,11 @@ pub async fn photos_restore(ids: Vec<String>, state: State<'_, AppState>) -> Res
 /// 5GB 时才会驱逐——小于该阈值的孤儿文件永远不会被回收，是缩略图目录体积
 /// 膨胀的主因之一。现在按 file_hash 推算三档缩略图路径并一并删除。
 #[tauri::command]
-pub async fn photos_purge(ids: Vec<String>, state: State<'_, AppState>) -> Result<(), AppError> {
+pub async fn photos_purge(
+    ids: Vec<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
     if ids.is_empty() {
         return Ok(());
     }
@@ -278,6 +320,7 @@ pub async fn photos_purge(ids: Vec<String>, state: State<'_, AppState>) -> Resul
         }
         state.remove_thumbnails(photo_id, file_hash);
     }
+    notify_library_changed(&app, &state);
     Ok(())
 }
 
@@ -289,6 +332,7 @@ pub async fn photos_purge(ids: Vec<String>, state: State<'_, AppState>) -> Resul
 #[tauri::command]
 pub async fn photos_purge_data(
     ids: Vec<String>,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
     if ids.is_empty() {
@@ -311,6 +355,7 @@ pub async fn photos_purge_data(
     for (photo_id, file_hash) in &purge_info {
         state.remove_thumbnails(photo_id, file_hash);
     }
+    notify_library_changed(&app, &state);
     Ok(())
 }
 
