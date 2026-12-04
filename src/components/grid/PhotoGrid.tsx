@@ -57,8 +57,8 @@ export function PhotoGrid() {
   const isLoading = tagQuery.isTagSearch ? tagQuery.isLoading : baseQuery.isLoading
   const isSynced  = tagQuery.isTagSearch ? tagQuery.isSynced  : baseQuery.isSynced
   const viewKey   = tagQuery.isTagSearch ? tagQuery.viewKey   : baseQuery.viewKey
-  const loadMore  = tagQuery.isTagSearch ? (() => {}) : baseQuery.loadMore
-  const hasMore   = tagQuery.isTagSearch ? false : baseQuery.hasMore
+  const loadMore  = tagQuery.isTagSearch ? tagQuery.loadMore : baseQuery.loadMore
+  const hasMore   = tagQuery.isTagSearch ? tagQuery.hasMore  : baseQuery.hasMore
 
   // ── 键盘快捷键 ──
   useKeyboard(allIds)
