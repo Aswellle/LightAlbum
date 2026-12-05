@@ -154,6 +154,8 @@ export function SettingsPage({ onClose }: SettingsPageProps) {
   const [draft, setDraft] = useState<Partial<AppSettings>>({})
   const saveTimerRef      = useRef<ReturnType<typeof setTimeout> | null>(null)
   const pendingRef        = useRef<Partial<AppSettings>>({})
+  // 串行化保存请求，避免两个 in-flight 请求后发先至、旧响应覆盖新设置。
+  const saveChainRef      = useRef<Promise<void>>(Promise.resolve())
 
   // settings 加载完成后初始化 draft
   useEffect(() => {
@@ -168,16 +170,20 @@ export function SettingsPage({ onClose }: SettingsPageProps) {
   // 合并并发送当前所有未保存的字段。
   // 旧实现每次只把最后一个 partial 发给后端，500ms 内连续修改两个
   // 设置项时前一个修改会丢失；卸载时还会直接取消待发送的修改。
-  const flushSettings = useCallback(async () => {
+  const flushSettings = useCallback((): Promise<void> => {
     const pending = pendingRef.current
     pendingRef.current = {}
-    if (Object.keys(pending).length === 0) return
-    try {
-      const updated = await api.settings.update(pending)
-      queryClient.setQueryData(['settings'], updated)
-    } catch {
-      // 保存失败：静默，下次操作会重试
-    }
+    if (Object.keys(pending).length === 0) return saveChainRef.current
+
+    saveChainRef.current = saveChainRef.current.then(async () => {
+      try {
+        const updated = await api.settings.update(pending)
+        queryClient.setQueryData(['settings'], updated)
+      } catch {
+        // 保存失败：静默，下次操作会重试
+      }
+    })
+    return saveChainRef.current
   }, [queryClient])
 
   const updateSetting = useCallback((partial: Partial<AppSettings>) => {

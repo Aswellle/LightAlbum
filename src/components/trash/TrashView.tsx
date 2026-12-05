@@ -125,6 +125,15 @@ function TrashBtn({ onClick, label, icon, danger, disabled, active, compact }: T
 //  TrashActionBar — 顶部工具栏
 // ─────────────────────────────────────────────────────────
 
+/** 后端单条批量命令上限 1000，超过时分块执行。 */
+const TRASH_BATCH_SIZE = 1000
+
+async function forEachChunk<T>(items: T[], fn: (chunk: T[]) => Promise<unknown>): Promise<void> {
+  for (let i = 0; i < items.length; i += TRASH_BATCH_SIZE) {
+    await fn(items.slice(i, i + TRASH_BATCH_SIZE))
+  }
+}
+
 const TrashActionBar = memo(function TrashActionBar() {
   const collection      = useCollectionStore(selectFacadeCollection)
   const allIds          = useMemo(() => collection?.orderedIds ?? [], [collection])
@@ -181,7 +190,7 @@ const TrashActionBar = memo(function TrashActionBar() {
     })
     if (!ok) return
     try {
-      await api.photos.restore(ids)
+      await forEachChunk(ids, (chunk) => api.photos.restore(chunk))
       removePhotosFromStores(ids)
       exitSelection()
       queryClient.resetQueries({ queryKey: ['photos'] })
@@ -202,7 +211,7 @@ const TrashActionBar = memo(function TrashActionBar() {
     })
     if (!ok) return
     try {
-      await api.photos.purgeData(ids)
+      await forEachChunk(ids, (chunk) => api.photos.purgeData(chunk))
       removePhotosFromStores(ids)
       exitSelection()
       queryClient.resetQueries({ queryKey: ['photos'] })
@@ -223,7 +232,7 @@ const TrashActionBar = memo(function TrashActionBar() {
     })
     if (!ok) return
     try {
-      await api.photos.purge(ids)
+      await forEachChunk(ids, (chunk) => api.photos.purge(chunk))
       removePhotosFromStores(ids)
       exitSelection()
       queryClient.resetQueries({ queryKey: ['photos'] })
