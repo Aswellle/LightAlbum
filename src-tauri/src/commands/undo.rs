@@ -1,7 +1,7 @@
 // src-tauri/src/commands/undo.rs
 use crate::error::AppError;
 use crate::state::AppState;
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
 /// Pop the most recent undo entry and replay it in reverse.
 ///
@@ -9,10 +9,27 @@ use tauri::State;
 /// Returns `{ undoId, action, reversed, detail }` on success.
 /// Returns `UNDO_EMPTY` if the undo log is empty.
 #[tauri::command]
-pub async fn undo_last(state: State<'_, AppState>) -> Result<serde_json::Value, AppError> {
+pub async fn undo_last(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<serde_json::Value, AppError> {
     let entry = state.undo.pop_last()?.ok_or_else(|| AppError::UndoEmpty)?;
 
     let reversed = apply_undo(&state, &entry.action, &entry.payload).await?;
+
+    // 撤销会改变照片/相册数据，必须推进 revision 并通知前端。
+    // 事件本身不携带路径（撤销可能涉及多张照片），前端据此整体刷新。
+    let revision = state.bump_revision();
+    let _ = app.emit(
+        "library:changed",
+        serde_json::json!({
+            "added":    [],
+            "modified": [],
+            "removed":  [],
+            "revision": revision,
+        }),
+    );
+
     Ok(serde_json::json!({
         "undoId":   entry.id,
         "action":   entry.action,
