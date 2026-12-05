@@ -220,4 +220,18 @@ fn test_public_album_does_not_expose_photo_that_is_also_private() {
     let page = album::list_photos(&conn, "album-private", None, 100).unwrap();
     assert_eq!(page.total, 1);
     assert_eq!(page.items[0].id, private_id);
+
+    // 侧边栏摘要的 photo_count 也不能把跨私密相册的照片算进去。
+    let summaries = album::list_summaries(&conn).unwrap();
+    let public_summary = summaries
+        .iter()
+        .find(|album| album.id == "album-public")
+        .expect("public album summary");
+    assert_eq!(public_summary.photo_count, 1);
+    let all = album::list_all_summaries(&conn).unwrap();
+    let private_summary = all
+        .iter()
+        .find(|album| album.id == "album-private")
+        .expect("private album summary");
+    assert_eq!(private_summary.photo_count, 1);
 }

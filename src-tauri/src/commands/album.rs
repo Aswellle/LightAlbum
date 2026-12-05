@@ -56,11 +56,33 @@ pub async fn albums_list_all(state: State<'_, AppState>) -> Result<Vec<AlbumSumm
 
 /// Fetch a single album's full record by ID. Returns `ALBUM_NOT_FOUND` if absent.
 #[tauri::command]
-pub async fn albums_get(id: String, state: State<'_, AppState>) -> Result<Album, AppError> {
-    state
+pub async fn albums_get(
+    id: String,
+    session_token: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Album, AppError> {
+    let mut album = state
         .albums
         .get_by_id(&id)?
-        .ok_or_else(|| AppError::NotFound(format!("Album {id} not found")))
+        .ok_or_else(|| AppError::NotFound(format!("Album {id} not found")))?;
+
+    // SEC-H3: 锁定状态下只返回路由所需字段，隐藏封面、描述与照片数量。
+    if album.is_private {
+        let authorized = session_token
+            .as_deref()
+            .map(|token| {
+                crate::auth::session::verify_token(state.hmac_secret.as_slice(), token, &album.id)
+            })
+            .unwrap_or(false);
+        if !authorized {
+            album.description = None;
+            album.cover_photo_id = None;
+            album.cover_thumbnail = None;
+            album.photo_count = 0;
+        }
+    }
+
+    Ok(album)
 }
 
 // ─────────────────────────────────────────────────────────

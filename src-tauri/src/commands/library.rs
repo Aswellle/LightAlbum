@@ -30,13 +30,24 @@ pub async fn library_get_sync_state(
 ) -> Result<LibrarySyncSnapshot, AppError> {
     let conn = state.conn()?;
 
+    // 与前端常规视图保持一致：私密相册照片不计入同步快照。
     let photo_count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM photos WHERE is_deleted = 0",
+        "SELECT COUNT(*) FROM photos p WHERE p.is_deleted = 0 \
+         AND NOT EXISTS ( \
+             SELECT 1 FROM album_photos ap \
+             INNER JOIN albums a ON a.id = ap.album_id \
+             WHERE ap.photo_id = p.id AND COALESCE(a.is_private, 0) = 1 \
+         )",
         [],
         |row| row.get(0),
     )?;
     let deleted_count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM photos WHERE is_deleted = 1",
+        "SELECT COUNT(*) FROM photos p WHERE p.is_deleted = 1 \
+         AND NOT EXISTS ( \
+             SELECT 1 FROM album_photos ap \
+             INNER JOIN albums a ON a.id = ap.album_id \
+             WHERE ap.photo_id = p.id AND COALESCE(a.is_private, 0) = 1 \
+         )",
         [],
         |row| row.get(0),
     )?;
