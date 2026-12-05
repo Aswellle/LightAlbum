@@ -58,7 +58,7 @@ pub fn diff_batch(conn: &Connection, entries: &[FileEntry]) -> Result<DiffResult
         .join(", ");
 
     let sql = format!(
-        "SELECT file_path, file_size, modified_at \
+        "SELECT file_path, file_size, modified_at, is_deleted, deleted_at \
          FROM photos \
          WHERE file_path IN ({placeholders})" // 注意：不加 is_deleted = 0，即使已软删除的文件也要检测到
                                               // 若文件重新出现（用户移回），应能重新激活
@@ -66,20 +66,22 @@ pub fn diff_batch(conn: &Connection, entries: &[FileEntry]) -> Result<DiffResult
 
     let mut stmt = conn.prepare(&sql)?;
 
-    // (file_path → (db_size, db_modified))
-    let mut existing: HashMap<String, (i64, String)> = HashMap::new();
+    // file_path → (db_size, db_modified, is_deleted, deleted_at)
+    let mut existing: HashMap<String, (i64, String, bool, Option<String>)> = HashMap::new();
 
     let rows = stmt.query_map(rusqlite::params_from_iter(paths.iter()), |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, i64>(1)?,
             row.get::<_, String>(2)?,
+            row.get::<_, bool>(3)?,
+            row.get::<_, Option<String>>(4)?,
         ))
     })?;
 
     for row in rows {
-        let (path, size, modified) = row?;
-        existing.insert(path, (size, modified));
+        let (path, size, modified, is_deleted, deleted_at) = row?;
+        existing.insert(path, (size, modified, is_deleted, deleted_at));
     }
 
     // ── 差异判断 ──
@@ -93,13 +95,17 @@ pub fn diff_batch(conn: &Connection, entries: &[FileEntry]) -> Result<DiffResult
                 // 新文件
                 result.to_add.push((*entry).clone());
             }
-            Some((db_size, db_modified)) => {
+            Some((db_size, db_modified, is_deleted, deleted_at)) => {
                 // 文件存在，判断是否有变化
                 let size_changed = *db_size != entry.file_size as i64;
                 // 时间比较：截取到秒（DB 存储精度为秒）
                 let time_changed = db_modified != &file_modified;
+                // watcher 因文件暂时消失而标记的缺失行（deleted_at 为 NULL）
+                // 在文件重新出现时必须重新激活；用户主动删除（deleted_at
+                // 非 NULL）的行保持删除状态，不能被扫描复活。
+                let reappeared = *is_deleted && deleted_at.is_none();
 
-                if size_changed || time_changed {
+                if size_changed || time_changed || reappeared {
                     result.to_update.push((*entry).clone());
                 }
                 // 否则：文件未变，跳过
@@ -164,4 +170,91 @@ pub fn load_folder_index(
     }
 
     Ok(index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::photo::{insert_batch, mark_missing, soft_delete, NewPhoto};
+    use crate::db::schema;
+    use chrono::TimeZone;
+    use std::path::PathBuf;
+
+    fn photo(path: &str, modified: &str) -> NewPhoto {
+        NewPhoto {
+            file_path: path.into(),
+            file_name: path.rsplit('/').next().unwrap_or(path).into(),
+            file_size: 1024,
+            file_hash: format!("hash-{path}"),
+            width: 100,
+            height: 100,
+            orientation: 1,
+            format: "jpeg".into(),
+            created_at: modified.into(),
+            modified_at: modified.into(),
+            folder_path: "/photos".into(),
+            gps_lat: None,
+            gps_lng: None,
+            camera_make: None,
+            camera_model: None,
+            lens_model: None,
+            focal_length: None,
+            aperture: None,
+            shutter_speed: None,
+            iso: None,
+            exposure_comp: None,
+        }
+    }
+
+    fn entry(path: &str) -> FileEntry {
+        FileEntry {
+            path: PathBuf::from(path),
+            file_name: path.rsplit('/').next().unwrap_or(path).into(),
+            file_size: 1024,
+            modified_at: chrono::Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap(),
+        }
+    }
+
+    #[test]
+    fn reappeared_missing_file_is_scheduled_for_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("test.db");
+        let conn = Connection::open(&db).unwrap();
+        schema::run_migrations(&conn, &db).unwrap();
+
+        insert_batch(
+            &conn,
+            &[
+                photo("/photos/reappear.jpg", "2024-01-01T00:00:00Z"),
+                photo("/photos/user-deleted.jpg", "2024-01-01T00:00:00Z"),
+            ],
+        )
+        .unwrap();
+        mark_missing(&conn, "/photos/reappear.jpg").unwrap();
+        let user_deleted: String = conn
+            .query_row(
+                "SELECT id FROM photos WHERE file_path = '/photos/user-deleted.jpg'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        soft_delete(&conn, &[user_deleted]).unwrap();
+
+        let diff = diff_batch(
+            &conn,
+            &[
+                entry("/photos/reappear.jpg"),
+                entry("/photos/user-deleted.jpg"),
+            ],
+        )
+        .unwrap();
+
+        // 缺失行（deleted_at = NULL）重新出现 → 必须进入 to_update；
+        // 用户主动删除的行不能被扫描复活。
+        assert_eq!(diff.to_update.len(), 1);
+        assert_eq!(
+            diff.to_update[0].path,
+            PathBuf::from("/photos/reappear.jpg")
+        );
+    }
 }
