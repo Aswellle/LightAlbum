@@ -73,16 +73,16 @@ LightAlbum 把你已有的文件夹当作图库本体。它递归索引目录、
 
 #### 私密相册
 
-- 密码以 **bcrypt**（cost 10）哈希存储，磁盘上没有明文。
+- 密码以 **bcrypt**（cost 12）哈希存储，磁盘上没有明文。
 - 解锁后颁发 **HMAC-SHA256** 签名、绑定相册、有效期 1 小时的会话令牌。
-- 后端在**每一次**照片列表请求上校验令牌；离开相册即丢弃，令牌过期自动重新上锁。
+- 后端在照片列表、按 ID 读取、缩略图、标签与修改操作上校验令牌；离开相册即丢弃，令牌过期自动重新上锁。
 - 连续失败 3 次后按指数退避锁定，最长 5 分钟。
 
 #### 可恢复性
 
 - **回收站**：删除是软删除，30 天内可恢复；到期由后台任务清理数据库记录、原图与缩略图。
 - **撤销**：`Ctrl+Z` 覆盖删除、收藏、加入相册；批量操作只产生一条记录，一次还原。
-- **数据库迁移**：幂等迁移 v1→v5，升级前自动备份为 `library.db.bak.{version}`。
+- **数据库迁移**：幂等迁移 v1→v6，升级前自动备份为 `library.db.bak.{version}`。
 
 #### 应用内更新
 
@@ -296,16 +296,16 @@ It fills the gap between two unsatisfying options: a file manager that doesn't u
 
 #### Private albums
 
-- Passwords are stored as **bcrypt** hashes (cost 10) — no plaintext on disk.
+- Passwords are stored as **bcrypt** hashes (cost 12) — no plaintext on disk.
 - Unlocking issues an **HMAC-SHA256** signed session token, bound to that album, valid for one hour.
-- The backend validates the token on **every** photo-list request; the token is dropped on leaving the album, and expiry re-locks the UI.
+- The backend validates the token on photo lists, by-ID reads, thumbnails, tags, and mutations; the token is dropped on leaving the album, and expiry re-locks the UI.
 - Three consecutive failures trigger exponential backoff, capped at five minutes.
 
 #### Recoverability
 
 - **Trash** — deletes are soft and restorable for 30 days; a background job then removes the row, the original file, and its thumbnails.
 - **Undo** — `Ctrl+Z` covers delete, favorite, and add-to-album; a batch produces one log entry and reverts in a single step.
-- **Migrations** — idempotent v1→v5 migrations, with an automatic `library.db.bak.{version}` backup before upgrading.
+- **Migrations** — idempotent v1→v6 migrations, with an automatic `library.db.bak.{version}` backup before upgrading.
 
 #### In-app updates
 
@@ -427,7 +427,7 @@ cd sidecar && npm ci && node scripts/bundle.js && cd ..
 pnpm tauri dev
 ```
 
-Step 2 is mandatory before `pnpm tauri build`: the sidecar binary is bundled through `externalBin` and is not built automatically.
+Step 2 is mandatory before `pnpm tauri build`: the sidecar binary is bundled through `externalBin` and is not built automatically. The script also writes the Sharp native runtime to `src-tauri/binaries/sharp`; `tauri.conf.json` ships it via `bundle.resources`, and the app stages it next to the sidecar when the platform's resource directory is not adjacent to the executable.
 
 Data directory:
 

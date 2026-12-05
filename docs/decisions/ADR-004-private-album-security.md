@@ -26,9 +26,19 @@ The initial 6-digit numeric PIN (1,000,000 combinations) was insufficient. Revis
 
 **Cover image masking**: `albums_list_all` returns `cover_thumbnail: null` for locked private albums to prevent content leakage through thumbnail paths.
 
-## Limitations (deferred)
+## SEC-H3 (implemented 2026-12)
 
-**SEC-H3 (deferred sprint)**: The verification flow currently returns a boolean and the frontend relies on application-level state to track "unlocked" status. A short-lived HMAC session token (album-scoped, TTL ~1h) would prevent replay attacks and tie authorization to the backend rather than frontend trust. Scheduled for a separate security sprint.
+The verification flow returns a short-lived HMAC session token instead of a boolean:
+
+- Token format: `base64url(payload).base64url(HMAC-SHA256(payload))`, where the
+  payload is `{album_id}\n{expires_at}`. The secret is generated at startup, so
+  restarting the app invalidates every token.
+- The token is album-scoped and valid for one hour. The backend verifies it on
+  photo lists, by-ID reads (`photos_get`, `photos_get_batch`,
+  `album_photos_list`), thumbnails, tags, exports, reveals, and photo/album
+  mutations. Frontend state is never treated as authorization.
+- `albums_list_all` still hides private covers while locked; the cover is only
+  returned after the album is unlocked.
 
 ## Consequences
 
