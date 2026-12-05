@@ -140,9 +140,12 @@ fn extract_embedded_jpeg(
         let end = start + SOI.len() + rel_end + EOI.len();
         candidates += 1;
 
-        if let Ok(image) =
+        if let Ok(mut image) =
             image::load_from_memory_with_format(&bytes[start..end], ImageFormat::Jpeg)
         {
+            // RAW 内嵌预览通常带 EXIF 方向；image crate 不会自动应用。
+            crate::thumbnail::encoder::apply_exif_orientation_bytes(&bytes[start..end], &mut image);
+
             if let Some((min_w, min_h)) = min_size {
                 if image.width() >= min_w && image.height() >= min_h {
                     return Ok(Some(image));

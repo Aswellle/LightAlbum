@@ -28,6 +28,7 @@
 
 use crate::error::Result;
 use crate::thumbnail::ThumbSize;
+use image::metadata::Orientation;
 use image::{imageops::FilterType, DynamicImage, ImageReader};
 use std::path::Path;
 
@@ -41,14 +42,49 @@ pub fn is_native_format(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// 打开图片并按实际内容格式解码（不依赖扩展名）
+/// 打开图片并按实际内容格式解码（不依赖扩展名），并应用 EXIF 方向。
+///
+/// `image` 0.25 的 `ImageReader::decode()` 不会自动旋转/翻转像素；
+/// 手机竖拍照片（Orientation 5–8）如果不处理，缩略图会横躺。
 fn open_image(source: &Path) -> Result<DynamicImage> {
     let reader = ImageReader::open(source)
         .map_err(|e| crate::error::AppError::Image(image::ImageError::IoError(e)))?
         .with_guessed_format()
         .map_err(|e| crate::error::AppError::Image(image::ImageError::IoError(e)))?;
 
-    reader.decode().map_err(crate::error::AppError::Image)
+    let mut img = reader.decode().map_err(crate::error::AppError::Image)?;
+    if let Some(orientation) = read_exif_orientation(source).and_then(Orientation::from_exif) {
+        img.apply_orientation(orientation);
+    }
+    Ok(img)
+}
+
+/// 从文件容器读取 EXIF Orientation（1–8）。
+fn read_exif_orientation(source: &Path) -> Option<u8> {
+    let file = std::fs::File::open(source).ok()?;
+    let mut reader = std::io::BufReader::new(file);
+    let exif = exif::Reader::new().read_from_container(&mut reader).ok()?;
+    exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+        .and_then(|field| field.value.get_uint(0))
+        .and_then(|value| u8::try_from(value).ok())
+}
+
+/// 对内存中的 JPEG（RAW 内嵌预览）应用 EXIF 方向。
+pub(crate) fn apply_exif_orientation_bytes(bytes: &[u8], img: &mut DynamicImage) {
+    let mut cursor = std::io::Cursor::new(bytes);
+    let Ok(exif) = exif::Reader::new().read_from_container(&mut cursor) else {
+        return;
+    };
+    let Some(value) = exif
+        .get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+        .and_then(|field| field.value.get_uint(0))
+        .and_then(|value| u8::try_from(value).ok())
+    else {
+        return;
+    };
+    if let Some(orientation) = Orientation::from_exif(value) {
+        img.apply_orientation(orientation);
+    }
 }
 
 /// 生成单个尺寸的缩略图，返回 WEBP 字节
@@ -180,4 +216,18 @@ fn encode_webp(img: &DynamicImage, quality: u8) -> Result<Vec<u8>> {
     let encoder = webp::Encoder::from_rgba(&rgba, w, h);
     let encoded = encoder.encode(quality as f32);
     Ok(encoded.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::open_image;
+
+    #[test]
+    fn image_reader_applies_exif_orientation() {
+        // 2×1 JPEG，EXIF Orientation=6（顺时针 90°）；解码后应为 1×2。
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/orientation-6.jpg");
+        let image = open_image(&path).expect("decode oriented fixture");
+        assert_eq!((image.width(), image.height()), (1, 2));
+    }
 }
