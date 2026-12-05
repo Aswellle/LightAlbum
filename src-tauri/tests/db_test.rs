@@ -15,7 +15,7 @@
 // 每个测试使用独立的内存数据库（":memory:"），保证完全隔离。
 // run_migrations 使用 Phase-A 新签名（db_path 参数），内存 DB 传空路径。
 
-use light_album_lib::db::{photo, album, schema};
+use light_album_lib::db::{album, photo, schema};
 use light_album_lib::query::filter::PhotoFilter;
 use rusqlite::Connection;
 use std::path::Path;
@@ -36,27 +36,27 @@ fn setup_db() -> Connection {
 /// 构建测试用 NewPhoto（最小必要字段）
 fn make_photo(file_path: &str, file_name: &str, camera: &str) -> photo::NewPhoto {
     photo::NewPhoto {
-        file_path:    file_path.to_string(),
-        file_name:    file_name.to_string(),
-        file_size:    1024 * 1024,  // 1MB
-        file_hash:    format!("hash_{file_path}"),
-        width:        3024,
-        height:       4032,
-        orientation:  1,
-        format:       "jpeg".to_string(),
-        created_at:   "2025-06-15T10:30:00Z".to_string(),
-        modified_at:  "2025-06-15T10:30:00Z".to_string(),
-        folder_path:  "D:/Photos".to_string(),
-        gps_lat:      None,
-        gps_lng:      None,
-        camera_make:  Some("Canon".to_string()),
+        file_path: file_path.to_string(),
+        file_name: file_name.to_string(),
+        file_size: 1024 * 1024, // 1MB
+        file_hash: format!("hash_{file_path}"),
+        width: 3024,
+        height: 4032,
+        orientation: 1,
+        format: "jpeg".to_string(),
+        created_at: "2025-06-15T10:30:00Z".to_string(),
+        modified_at: "2025-06-15T10:30:00Z".to_string(),
+        folder_path: "D:/Photos".to_string(),
+        gps_lat: None,
+        gps_lng: None,
+        camera_make: Some("Canon".to_string()),
         camera_model: Some(camera.to_string()),
-        lens_model:   None,
+        lens_model: None,
         focal_length: Some(50.0),
-        aperture:     Some(1.8),
-        shutter_speed:Some("1/250".to_string()),
-        iso:          Some(400),
-        exposure_comp:None,
+        aperture: Some(1.8),
+        shutter_speed: Some("1/250".to_string()),
+        iso: Some(400),
+        exposure_comp: None,
     }
 }
 
@@ -80,14 +80,12 @@ fn test_insert_batch_basic() {
 #[test]
 fn test_insert_batch_dedup_by_path() {
     let conn = setup_db();
-    let photos = vec![
-        make_photo("D:/Photos/img001.jpg", "img001.jpg", "EOS R5"),
-    ];
+    let photos = vec![make_photo("D:/Photos/img001.jpg", "img001.jpg", "EOS R5")];
 
-    let first  = photo::insert_batch(&conn, &photos).expect("first insert failed");
+    let first = photo::insert_batch(&conn, &photos).expect("first insert failed");
     let second = photo::insert_batch(&conn, &photos).expect("second insert failed");
 
-    assert_eq!(first,  1, "First insert should add 1 photo");
+    assert_eq!(first, 1, "First insert should add 1 photo");
     assert_eq!(second, 0, "Second insert should skip (INSERT OR IGNORE)");
 }
 
@@ -96,11 +94,13 @@ fn test_insert_batch_performance() {
     // 验证 1000 张照片批量插入时间 < 2 秒
     let conn = setup_db();
     let photos: Vec<photo::NewPhoto> = (0..1000)
-        .map(|i| make_photo(
-            &format!("D:/Photos/img{i:04}.jpg"),
-            &format!("img{i:04}.jpg"),
-            "EOS R5",
-        ))
+        .map(|i| {
+            make_photo(
+                &format!("D:/Photos/img{i:04}.jpg"),
+                &format!("img{i:04}.jpg"),
+                "EOS R5",
+            )
+        })
         .collect();
 
     let start = std::time::Instant::now();
@@ -122,11 +122,13 @@ fn test_insert_batch_performance() {
 fn test_query_paged_basic() {
     let conn = setup_db();
     let photos: Vec<photo::NewPhoto> = (0..25)
-        .map(|i| make_photo(
-            &format!("D:/Photos/img{i:04}.jpg"),
-            &format!("img{i:04}.jpg"),
-            "EOS R5",
-        ))
+        .map(|i| {
+            make_photo(
+                &format!("D:/Photos/img{i:04}.jpg"),
+                &format!("img{i:04}.jpg"),
+                "EOS R5",
+            )
+        })
         .collect();
     photo::insert_batch(&conn, &photos).unwrap();
 
@@ -142,11 +144,13 @@ fn test_query_paged_basic() {
 fn test_query_paged_cursor() {
     let conn = setup_db();
     let photos: Vec<photo::NewPhoto> = (0..15)
-        .map(|i| make_photo(
-            &format!("D:/Photos/img{i:04}.jpg"),
-            &format!("img{i:04}.jpg"),
-            "EOS R5",
-        ))
+        .map(|i| {
+            make_photo(
+                &format!("D:/Photos/img{i:04}.jpg"),
+                &format!("img{i:04}.jpg"),
+                "EOS R5",
+            )
+        })
         .collect();
     photo::insert_batch(&conn, &photos).unwrap();
 
@@ -157,32 +161,51 @@ fn test_query_paged_cursor() {
     let cursor = page1.next_cursor.as_deref();
     let page2 = photo::query_paged(&conn, &filter, cursor, 10).unwrap();
     assert_eq!(page2.items.len(), 5, "Second page should have 5 items");
-    assert!(page2.next_cursor.is_none(), "Last page should have no next cursor");
+    assert!(
+        page2.next_cursor.is_none(),
+        "Last page should have no next cursor"
+    );
 
     // 两页 id 无重叠
     let ids1: std::collections::HashSet<_> = page1.items.iter().map(|p| &p.id).collect();
     let ids2: std::collections::HashSet<_> = page2.items.iter().map(|p| &p.id).collect();
-    assert!(ids1.is_disjoint(&ids2), "Pages should not have overlapping IDs");
+    assert!(
+        ids1.is_disjoint(&ids2),
+        "Pages should not have overlapping IDs"
+    );
 }
 
 #[test]
 fn test_query_paged_favorites_only() {
     let conn = setup_db();
     let photos = vec![
-        make_photo("D:/Photos/fav.jpg",   "fav.jpg",   "EOS R5"),
-        make_photo("D:/Photos/norm.jpg",  "norm.jpg",  "EOS R5"),
+        make_photo("D:/Photos/fav.jpg", "fav.jpg", "EOS R5"),
+        make_photo("D:/Photos/norm.jpg", "norm.jpg", "EOS R5"),
     ];
     photo::insert_batch(&conn, &photos).unwrap();
 
     // Get first photo id and mark as favorite
     let all = photo::query_paged(&conn, &PhotoFilter::default(), None, 10).unwrap();
-    let fav_id = &all.items.iter().find(|p| p.file_name == "fav.jpg").unwrap().id.clone();
+    let fav_id = &all
+        .items
+        .iter()
+        .find(|p| p.file_name == "fav.jpg")
+        .unwrap()
+        .id
+        .clone();
     photo::set_favorite(&conn, fav_id, true).unwrap();
 
-    let fav_filter = PhotoFilter { favorites_only: true, ..Default::default() };
+    let fav_filter = PhotoFilter {
+        favorites_only: true,
+        ..Default::default()
+    };
     let fav_page = photo::query_paged(&conn, &fav_filter, None, 10).unwrap();
 
-    assert_eq!(fav_page.items.len(), 1, "Should return only favorite photos");
+    assert_eq!(
+        fav_page.items.len(),
+        1,
+        "Should return only favorite photos"
+    );
     assert_eq!(fav_page.items[0].file_name, "fav.jpg");
 }
 
@@ -205,7 +228,10 @@ fn test_set_favorite_toggle() {
 
     photo::set_favorite(&conn, id, false).unwrap();
     let after_unfav = photo::get_by_id(&conn, id).unwrap().unwrap();
-    assert!(!after_unfav.is_favorite, "Should not be favorite after unset");
+    assert!(
+        !after_unfav.is_favorite,
+        "Should not be favorite after unset"
+    );
 }
 
 // ─────────────────────────────────────────────────────────
@@ -215,7 +241,11 @@ fn test_set_favorite_toggle() {
 #[test]
 fn test_soft_delete_and_restore() {
     let conn = setup_db();
-    photo::insert_batch(&conn, &[make_photo("D:/Photos/del.jpg", "del.jpg", "EOS R5")]).unwrap();
+    photo::insert_batch(
+        &conn,
+        &[make_photo("D:/Photos/del.jpg", "del.jpg", "EOS R5")],
+    )
+    .unwrap();
     let page = photo::query_paged(&conn, &PhotoFilter::default(), None, 10).unwrap();
     let id = page.items[0].id.clone();
 
@@ -223,16 +253,25 @@ fn test_soft_delete_and_restore() {
     photo::soft_delete(&conn, &[id.clone()]).unwrap();
 
     let normal_page = photo::query_paged(&conn, &PhotoFilter::default(), None, 10).unwrap();
-    assert_eq!(normal_page.total, 0, "Deleted photo should not appear in normal view");
+    assert_eq!(
+        normal_page.total, 0,
+        "Deleted photo should not appear in normal view"
+    );
 
-    let trash_filter = PhotoFilter { is_deleted: true, ..Default::default() };
+    let trash_filter = PhotoFilter {
+        is_deleted: true,
+        ..Default::default()
+    };
     let trash_page = photo::query_paged(&conn, &trash_filter, None, 10).unwrap();
     assert_eq!(trash_page.total, 1, "Deleted photo should appear in trash");
 
     // 恢复
     photo::restore(&conn, &[id.clone()]).unwrap();
     let restored_page = photo::query_paged(&conn, &PhotoFilter::default(), None, 10).unwrap();
-    assert_eq!(restored_page.total, 1, "Restored photo should appear in normal view");
+    assert_eq!(
+        restored_page.total, 1,
+        "Restored photo should appear in normal view"
+    );
 }
 
 // ─────────────────────────────────────────────────────────
@@ -244,15 +283,34 @@ fn test_search_by_filename() {
     use light_album_lib::db::search::{search, SearchQuery};
 
     let conn = setup_db();
-    photo::insert_batch(&conn, &[
-        make_photo("D:/Photos/vacation_beach.jpg", "vacation_beach.jpg", "EOS R5"),
-        make_photo("D:/Photos/family_portrait.jpg", "family_portrait.jpg", "EOS R5"),
-    ]).unwrap();
+    photo::insert_batch(
+        &conn,
+        &[
+            make_photo(
+                "D:/Photos/vacation_beach.jpg",
+                "vacation_beach.jpg",
+                "EOS R5",
+            ),
+            make_photo(
+                "D:/Photos/family_portrait.jpg",
+                "family_portrait.jpg",
+                "EOS R5",
+            ),
+        ],
+    )
+    .unwrap();
 
-    let q = SearchQuery { text: Some("vacation".to_string()), ..Default::default() };
+    let q = SearchQuery {
+        text: Some("vacation".to_string()),
+        ..Default::default()
+    };
     let result = search(&conn, &q).unwrap();
 
-    assert_eq!(result.items.len(), 1, "Search 'vacation' should return 1 result");
+    assert_eq!(
+        result.items.len(),
+        1,
+        "Search 'vacation' should return 1 result"
+    );
     assert!(result.items[0].file_name.contains("vacation"));
 }
 
@@ -262,7 +320,13 @@ fn test_search_empty_query_returns_all() {
 
     let conn = setup_db();
     let photos: Vec<_> = (0..5)
-        .map(|i| make_photo(&format!("D:/Photos/img{i}.jpg"), &format!("img{i}.jpg"), "EOS R5"))
+        .map(|i| {
+            make_photo(
+                &format!("D:/Photos/img{i}.jpg"),
+                &format!("img{i}.jpg"),
+                "EOS R5",
+            )
+        })
         .collect();
     photo::insert_batch(&conn, &photos).unwrap();
 
@@ -280,10 +344,14 @@ fn test_album_create_add_photos_list() {
     let conn = setup_db();
 
     // 插入测试照片
-    photo::insert_batch(&conn, &[
-        make_photo("D:/Photos/p1.jpg", "p1.jpg", "EOS R5"),
-        make_photo("D:/Photos/p2.jpg", "p2.jpg", "EOS R5"),
-    ]).unwrap();
+    photo::insert_batch(
+        &conn,
+        &[
+            make_photo("D:/Photos/p1.jpg", "p1.jpg", "EOS R5"),
+            make_photo("D:/Photos/p2.jpg", "p2.jpg", "EOS R5"),
+        ],
+    )
+    .unwrap();
     let page = photo::query_paged(&conn, &PhotoFilter::default(), None, 10).unwrap();
     let photo_ids: Vec<String> = page.items.iter().map(|p| p.id.clone()).collect();
 
@@ -307,7 +375,10 @@ fn test_album_create_add_photos_list() {
     // 删除相册（不影响照片）
     album::delete(&conn, &alb.id).unwrap();
     let normal_page = photo::query_paged(&conn, &PhotoFilter::default(), None, 10).unwrap();
-    assert_eq!(normal_page.total, 2, "Photos should remain after album deletion");
+    assert_eq!(
+        normal_page.total, 2,
+        "Photos should remain after album deletion"
+    );
 }
 
 // ─────────────────────────────────────────────────────────
@@ -321,7 +392,7 @@ fn test_tags_create_and_list() {
     let conn = setup_db();
 
     let t1 = tag::create_tag(&conn, "旅行", "#007AFF").unwrap();
-    let t2 = tag::create_tag(&conn, "人像", "#FF3B30").unwrap();
+    let _t2 = tag::create_tag(&conn, "人像", "#FF3B30").unwrap();
 
     assert!(!t1.id.is_empty());
     assert_eq!(t1.name, "旅行");
@@ -348,7 +419,10 @@ fn test_tags_add_to_photo_usage_count() {
 
     let updated_tags = tag::list_tags(&conn).unwrap();
     let updated = updated_tags.iter().find(|t| t.id == tag.id).unwrap();
-    assert_eq!(updated.usage_count, 1, "Trigger should increment usage_count");
+    assert_eq!(
+        updated.usage_count, 1,
+        "Trigger should increment usage_count"
+    );
 
     // 移除标签
     tag::remove_photo_tags(&conn, photo_id, &[tag.id.clone()]).unwrap();

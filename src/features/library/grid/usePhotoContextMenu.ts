@@ -10,6 +10,8 @@ import { toast } from '@/stores/uiStore'
 import type { ContextMenuItem } from '@/stores/uiStore'
 import { patchPhotoInStores } from '@/data/photos/photoMutations'
 import { useSelectionStore } from '@/stores/selectionStore'
+import { usePrivateSessionStore } from '@/stores/privateSessionStore'
+import { usePrivateAlbumAddStore } from '@/stores/privateAlbumAddStore'
 import type { PhotoThumb } from '@/types/photo'
 import type { AlbumSummary } from '@/types/album'
 
@@ -76,6 +78,17 @@ export function usePhotoContextMenu({
         label: album.name,
         icon: (album.isPrivate ? 'lock' : 'book') as 'lock' | 'book',
         onClick: () => {
+          // 未解锁（或会话属于另一个相册）时，直接弹出密码框；
+          // token 失效后同样回到密码框，而不是让用户转到批量操作栏。
+          const session = usePrivateSessionStore.getState()
+          if (album.isPrivate && session.albumId !== album.id) {
+            usePrivateAlbumAddStore.getState().open({
+              albumId: album.id,
+              albumName: album.name,
+              photoIds: selectedIds,
+            })
+            return
+          }
           api.albums
             .addPhotos(album.id, selectedIds)
             .then(() => {
@@ -87,12 +100,23 @@ export function usePhotoContextMenu({
               queryClient.invalidateQueries({ queryKey: ['photos'] })
               queryClient.invalidateQueries({ queryKey: ['album', album.id] })
               queryClient.invalidateQueries({ queryKey: ['albums'] })
+              queryClient.invalidateQueries({ queryKey: ['albums-all'] })
               queryClient.invalidateQueries({ queryKey: ['stats'] })
               if (album.isPrivate) {
                 queryClient.resetQueries({ queryKey: ['photos'] })
               }
             })
-            .catch(() => toast.error('添加失败'))
+            .catch(() => {
+              if (album.isPrivate) {
+                usePrivateAlbumAddStore.getState().open({
+                  albumId: album.id,
+                  albumName: album.name,
+                  photoIds: selectedIds,
+                })
+              } else {
+                toast.error('添加失败')
+              }
+            })
         },
       }))
 
