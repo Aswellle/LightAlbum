@@ -10,6 +10,7 @@ import { toast } from '@/stores/uiStore'
 import type { ContextMenuItem } from '@/stores/uiStore'
 import { patchPhotoInStores } from '@/data/photos/photoMutations'
 import { useSelectionStore } from '@/stores/selectionStore'
+import { usePrivateSessionStore } from '@/stores/privateSessionStore'
 import type { PhotoThumb } from '@/types/photo'
 import type { AlbumSummary } from '@/types/album'
 
@@ -76,6 +77,13 @@ export function usePhotoContextMenu({
         label: album.name,
         icon: (album.isPrivate ? 'lock' : 'book') as 'lock' | 'book',
         onClick: () => {
+          // 右键菜单无法内嵌密码输入；未解锁的私密相册引导到批量操作栏，
+          // 避免直接调用只得到 TOKEN_REQUIRED。
+          const session = usePrivateSessionStore.getState()
+          if (album.isPrivate && session.albumId !== album.id) {
+            toast.info('请先在批量操作栏选择该私密相册并输入密码')
+            return
+          }
           api.albums
             .addPhotos(album.id, selectedIds)
             .then(() => {

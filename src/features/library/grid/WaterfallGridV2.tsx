@@ -30,6 +30,7 @@ import { useSelectionStore, selectIsSelected } from '@/stores/selectionStore'
 import { useAlbumContext } from '@/components/album/AlbumView'
 import { useTagEditor } from '@/components/common/TagEditor'
 import { usePhotoContextMenu } from './usePhotoContextMenu'
+import { usePhotoInteraction } from './usePhotoInteraction'
 import type { PhotoThumb } from '@/types/photo'
 import type { PhotoCollection } from '@/stores/collectionStore'
 import type { WaterfallItem } from '../layout/waterfallLayout'
@@ -56,18 +57,25 @@ const WaterfallCell = memo(function WaterfallCell({ item, allIds, photoId }: Wat
   const hasThumbAtMount = useRef(url != null).current
 
   const isSelected = useSelectionStore(selectIsSelected(photoId))
-  const select = useSelectionStore((s) => s.select)
-  const toggle = useSelectionStore((s) => s.toggle)
-  const rangeSelect = useSelectionStore((s) => s.rangeSelect)
   const openPreview = usePreviewController((s) => s.open)
+  const openOnDoubleClick = useUiStore((s) => s.previewOnDoubleClick)
 
-  // 瀑布流格子也必须支持与固定网格一致的右键菜单/选中语义。
+  // 瀑布流格子也必须支持与固定网格一致的右键菜单、长按和拖拽框选。
   const divRef = useRef<HTMLDivElement>(null)
   const queryClient = useQueryClient()
   const { albumId, isPrivateAlbum, removeFromAlbum } = useAlbumContext()
   const openTagEditor = useTagEditor()
   const openCtxMenu = useUiStore((s) => s.openContextMenu)
   const endDragSelect = useSelectionStore((s) => s.endDragSelect)
+
+  const interaction = usePhotoInteraction({
+    photoId,
+    allIds,
+    elementRef: divRef,
+    openOnDoubleClick,
+    openPreview,
+  })
+
   const handleContextMenu = usePhotoContextMenu({
     photo: photo as PhotoThumb | null,
     allIds,
@@ -78,39 +86,20 @@ const WaterfallCell = memo(function WaterfallCell({ item, allIds, photoId }: Wat
     openPreview,
     openCtxMenu,
     queryClient,
-    cancelLongPress: () => {},
+    cancelLongPress: interaction.cancelLongPress,
     endDragSelect,
     elementRef: divRef,
   })
-
-  // 「双击进入预览」开关：开启时单击只选中，双击才打开
-  const openOnDoubleClick = useUiStore((s) => s.previewOnDoubleClick)
-
-  const handleClick = (e: React.MouseEvent<HTMLElement>) => {
-    if (e.shiftKey) {
-      rangeSelect(photoId, allIds)
-    } else if (e.ctrlKey || e.metaKey) {
-      toggle(photoId)
-    } else {
-      select(photoId)
-      if (!openOnDoubleClick) {
-        openPreview(photoId, allIds, e.currentTarget.getBoundingClientRect())
-      }
-    }
-  }
-
-  const handleDoubleClick = (e: React.MouseEvent<HTMLElement>) => {
-    if (!openOnDoubleClick) return // 单击已经打开，避免重复触发
-    select(photoId)
-    openPreview(photoId, allIds, e.currentTarget.getBoundingClientRect())
-  }
 
   return (
     <motion.div
       ref={divRef}
       layoutId={`photo-${photoId}`}
-      onClick={handleClick}
-      onDoubleClick={handleDoubleClick}
+      onClick={interaction.handleClick}
+      onPointerDown={interaction.handlePointerDown}
+      onPointerMove={interaction.handlePointerMove}
+      onPointerUp={interaction.handlePointerUp}
+      onPointerEnter={interaction.handlePointerEnter}
       onContextMenu={handleContextMenu}
       whileHover={{ scale: 1.02 }}
       transition={{ duration: 0.15 }}
