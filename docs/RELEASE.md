@@ -41,7 +41,22 @@ pnpm version:check          # 校验四者一致
 > （标题行 + 下载文件名）一起同步到目标版本；`pnpm version:check` 在 `release_notes.md`
 > 与四文件不一致时直接失败，避免把上一版的文件名发出去。正文里的历史版本引用不会被改写。
 
-### 2. Preflight and tag（不要手写 `git tag`）
+### 2. Release rehearsal（tag 前必须）
+
+版本号写入四个文件后仍然是**暂定**的；tag 才是不可变承诺。必须在拟发布的**同一个 commit** 上先跑一次三平台 release 构建演练，不创建 tag / Release：
+
+```bash
+gh workflow run release-rehearsal.yml --ref main
+gh run watch <run-id>          # 或打开 Actions 页面
+```
+
+演练使用与 `release.yml` 相同的 Windows x64 / macOS Apple Silicon / Linux x64 构建矩阵、sidecar 打包和更新签名，只校验安装包与签名，不发布任何内容。Linux AppImage 步骤会通过 `LD_LIBRARY_PATH` 解析 Sharp 内置的 libvips。
+
+- **演练失败**：在 main 修复并重新运行，继续使用**同一个候选版本号**。此时没有 tag，因此不会产生僵尸版本号，也不需要升版本。
+- **演练全绿**：才进入下一步 preflight / tag。
+- **禁止用 tag 验证发行构建**。tag 一旦推送就不可移动或复用；若 tag 已推送后才发现构建失败，只能升 patch 版本，并按 0.6.1 / 0.7.1 的先例在 CHANGELOG 记录未发布版本。
+
+### 3. Preflight and tag（不要手写 `git tag`）
 
 ```bash
 pnpm release:preflight v0.4.1   # tag 格式 · 版本一致 · 在 main 上 · 工作树干净 · 远端无重名 tag · 非不可变版本
@@ -50,7 +65,7 @@ pnpm release:tag v0.4.1         # 创建**附注** tag 并推送 → 触发 Rele
 
 参数直接跟在脚本名后（`pnpm release:tag -- v0.4.1` 会把 `--` 原样传给脚本并报错）。脚本是 create-only：不会删除或覆盖任何已有 tag。
 
-### 3. What the workflow does
+### 4. What the workflow does
 
 ```
 Preflight → Full CI (workflow_call) → Create Draft Release (release_id)
@@ -66,7 +81,7 @@ Preflight → Full CI (workflow_call) → Create Draft Release (release_id)
 > `pnpm release:preflight` 会校验这条约束（`scripts/release-platforms.mjs`）：
 > 缺少任一保留平台、或重新引入 Intel，都会让预检直接失败。
 
-### 4. Finalize（必须在发布前完成——发布后不可改写）
+### 5. Finalize（必须在发布前完成——发布后不可改写）
 
 1. Releases 页面打开 Draft，确认三个平台的资产齐全（命名见文末表格）。
 2. 正文**不需要手工替换**：`prepare-release` 用 `--notes-file release_notes.md` 创建 Draft（文件缺失时才退回 `--generate-notes`）。若在创建 Draft 后改过 `release_notes.md`，重跑 workflow 会重新同步正文；Draft 状态允许编辑，一旦 Publish 即不可变。
