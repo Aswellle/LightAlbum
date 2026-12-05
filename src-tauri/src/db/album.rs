@@ -450,7 +450,17 @@ const ALBUM_BY_ID_SQL: &str = r#"
              WHERE ap2.album_id = a.id AND p.is_deleted = 0
              ORDER BY ap2.sort_order DESC LIMIT 1)
         ) AS cover_thumbnail,
-        a.created_at, a.updated_at, a.sort_order, a.photo_count,
+        a.created_at, a.updated_at, a.sort_order,
+        CASE WHEN COALESCE(a.is_private, 0) = 1 THEN a.photo_count ELSE
+            (SELECT COUNT(*) FROM album_photos apc
+             INNER JOIN photos pc ON pc.id = apc.photo_id
+             WHERE apc.album_id = a.id AND pc.is_deleted = 0
+               AND NOT EXISTS (
+                   SELECT 1 FROM album_photos ap_priv
+                   INNER JOIN albums a_priv ON a_priv.id = ap_priv.album_id
+                   WHERE ap_priv.photo_id = pc.id
+                     AND COALESCE(a_priv.is_private, 0) = 1
+               )) END AS photo_count,
         COALESCE(a.is_private, 0) AS is_private,
         a.password_hash
     FROM albums a
@@ -468,7 +478,16 @@ const ALBUM_SUMMARIES_SQL: &str = r#"
              WHERE ap2.album_id = a.id AND p.is_deleted = 0
              ORDER BY ap2.sort_order DESC LIMIT 1)
         ) AS cover_thumbnail,
-        a.photo_count, a.updated_at,
+        (SELECT COUNT(*) FROM album_photos apc
+         INNER JOIN photos pc ON pc.id = apc.photo_id
+         WHERE apc.album_id = a.id AND pc.is_deleted = 0
+           AND NOT EXISTS (
+               SELECT 1 FROM album_photos ap_priv
+               INNER JOIN albums a_priv ON a_priv.id = ap_priv.album_id
+               WHERE ap_priv.photo_id = pc.id
+                 AND COALESCE(a_priv.is_private, 0) = 1
+           )) AS photo_count,
+        a.updated_at,
         COALESCE(a.is_private, 0) AS is_private,
         a.password_hash
     FROM albums a
@@ -487,7 +506,17 @@ const ALBUM_ALL_SUMMARIES_SQL: &str = r#"
              WHERE ap2.album_id = a.id AND p.is_deleted = 0
              ORDER BY ap2.sort_order DESC LIMIT 1)
         ) AS cover_thumbnail,
-        a.photo_count, a.updated_at,
+        CASE WHEN COALESCE(a.is_private, 0) = 1 THEN a.photo_count ELSE
+            (SELECT COUNT(*) FROM album_photos apc
+             INNER JOIN photos pc ON pc.id = apc.photo_id
+             WHERE apc.album_id = a.id AND pc.is_deleted = 0
+               AND NOT EXISTS (
+                   SELECT 1 FROM album_photos ap_priv
+                   INNER JOIN albums a_priv ON a_priv.id = ap_priv.album_id
+                   WHERE ap_priv.photo_id = pc.id
+                     AND COALESCE(a_priv.is_private, 0) = 1
+               )) END AS photo_count,
+        a.updated_at,
         COALESCE(a.is_private, 0) AS is_private,
         a.password_hash
     FROM albums a
