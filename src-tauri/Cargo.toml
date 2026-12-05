@@ -94,7 +94,7 @@ base64 = "0.22"
 [dev-dependencies]
 # Phase-E 测试工具
 tempfile  = "3"    # 临时文件/目录（Rust 单元测试隔离用）
-criterion = { version = "0.5", features = ["html_reports"] }  # 基准测试框架
+criterion = { version = "0.8", features = ["html_reports"] }  # 基准测试框架
 
 [[bench]]
 name    = "scan_throughput"
