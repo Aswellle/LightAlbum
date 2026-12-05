@@ -19,6 +19,7 @@
 //   photo_tags_add     — 为照片添加标签
 //   photo_tags_remove  — 从照片移除标签
 
+pub mod asset_scope;
 pub mod auth;
 pub mod commands;
 pub mod db;
@@ -115,6 +116,10 @@ pub fn run() {
                 tracing::error!("DB init failed: {e}");
                 e
             })?;
+
+            // SEC: the asset protocol must not expose the whole filesystem.
+            // Rebuild its allow-list from the persisted library on every start.
+            crate::asset_scope::allow_library_roots(app.handle(), &state_arc)?;
 
             // 安装版把 sharp/ 作为 bundle resource 打包；macOS/Linux 的
             // resources 不在 sidecar 旁边，SidecarHandle 会按需暂存到数据目录。
