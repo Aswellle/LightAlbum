@@ -304,6 +304,16 @@ jobs:
         run: node scripts/bundle.js --platform ${{ matrix.sidecar }}
         working-directory: sidecar
 
+      # linuxdeploy dependency-walks every ELF in the AppDir, including the
+      # libvips shipped inside sharp. Without this, it cannot resolve
+      # libvips-cpp.so and AppImage bundling fails after deb/rpm succeed.
+      # Only Linux needs it; Windows and macOS ignore this variable.
+      - name: Expose the bundled libvips to linuxdeploy
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          echo "LD_LIBRARY_PATH=$GITHUB_WORKSPACE/src-tauri/binaries/sharp/vendor/lib" >> "$GITHUB_ENV"
+
       - name: Build and upload Tauri artifacts
         uses: tauri-apps/tauri-action@v1.0.0
         env:
