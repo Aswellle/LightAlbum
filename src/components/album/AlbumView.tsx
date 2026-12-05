@@ -31,6 +31,7 @@ import {
 } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/services/tauriIpc'
+import { photoQueryKeys } from '@/data/photos/photoQueries'
 import { useUiStore, selectCurrentView } from '@/stores/uiStore'
 
 import { useConfirmDialog } from '@/components/common/ConfirmDialog'
@@ -101,7 +102,11 @@ const AlbumHeader = memo(function AlbumHeader({ album, onBack, onOpenCoverPicker
     const trimmed = editName.trim()
     if (trimmed && trimmed !== album.name) {
       api.albums.update({ id: album.id, name: trimmed })
-        .then(() => queryClient.invalidateQueries({ queryKey: ['albums'] }))
+        .then(() => {
+          queryClient.invalidateQueries({ queryKey: ['albums'] })
+          queryClient.invalidateQueries({ queryKey: ['albums-all'] })
+          queryClient.invalidateQueries({ queryKey: ['album', album.id] })
+        })
         .catch(() => toast.error('重命名失败'))
     }
     setIsEditing(false)
@@ -439,9 +444,12 @@ export function AlbumView() {
     mutationFn: (photoIds: string[]) =>
       (albumId ? api.albums.removePhotos(albumId, photoIds) : Promise.reject(new Error('No albumId'))),
     onSuccess: (_, photoIds) => {
-      queryClient.invalidateQueries({ queryKey: ['photos', { albumId }] })
+      // 真实查询键是 ['photos','collection',<filter JSON>]；旧写法
+      // ['photos', { albumId }] 永远匹配不到，网格会继续显示已移除的照片。
+      queryClient.invalidateQueries({ queryKey: photoQueryKeys.all, refetchType: 'active' })
       queryClient.invalidateQueries({ queryKey: ['album', albumId] })
       queryClient.invalidateQueries({ queryKey: ['albums'] })
+      queryClient.invalidateQueries({ queryKey: ['albums-all'] })
       toast.success(`已从相册移除 ${photoIds.length} 张照片`)
     },
     onError: () => toast.error('移除失败'),

@@ -10,6 +10,8 @@ export interface PhotoFilter {
   folderPath?: string
   albumId?: string
   format?: string
+  /** 文件名/相机/标签文本搜索 */
+  text?: string
   dateFrom?: string
   dateTo?: string
   hasGps?: boolean

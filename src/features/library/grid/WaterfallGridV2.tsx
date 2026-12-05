@@ -14,6 +14,7 @@
 
 import { memo, useCallback, useMemo, useRef } from 'react'
 import { motion } from 'framer-motion'
+import { useQueryClient } from '@tanstack/react-query'
 import { useWaterfallLayout } from '../hooks/useWaterfallLayout'
 import { usePhotoEntity } from '../hooks/usePhotoEntity'
 import { useScrollVelocity } from '@/hooks/useScrollVelocity'
@@ -26,6 +27,10 @@ import { useLayoutStore, selectGridConfig } from '@/stores/layoutStore'
 import { useUiStore } from '@/stores/uiStore'
 import { usePreviewController } from '@/features/library/preview/PreviewController'
 import { useSelectionStore, selectIsSelected } from '@/stores/selectionStore'
+import { useAlbumContext } from '@/components/album/AlbumView'
+import { useTagEditor } from '@/components/common/TagEditor'
+import { usePhotoContextMenu } from './usePhotoContextMenu'
+import type { PhotoThumb } from '@/types/photo'
 import type { PhotoCollection } from '@/stores/collectionStore'
 import type { WaterfallItem } from '../layout/waterfallLayout'
 import { Icon } from '@/components/common/Icon'
@@ -56,6 +61,28 @@ const WaterfallCell = memo(function WaterfallCell({ item, allIds, photoId }: Wat
   const rangeSelect = useSelectionStore((s) => s.rangeSelect)
   const openPreview = usePreviewController((s) => s.open)
 
+  // 瀑布流格子也必须支持与固定网格一致的右键菜单/选中语义。
+  const divRef = useRef<HTMLDivElement>(null)
+  const queryClient = useQueryClient()
+  const { albumId, isPrivateAlbum, removeFromAlbum } = useAlbumContext()
+  const openTagEditor = useTagEditor()
+  const openCtxMenu = useUiStore((s) => s.openContextMenu)
+  const endDragSelect = useSelectionStore((s) => s.endDragSelect)
+  const handleContextMenu = usePhotoContextMenu({
+    photo: photo as PhotoThumb | null,
+    allIds,
+    albumId,
+    isPrivateAlbum,
+    removeFromAlbum,
+    openTagEditor,
+    openPreview,
+    openCtxMenu,
+    queryClient,
+    cancelLongPress: () => {},
+    endDragSelect,
+    elementRef: divRef,
+  })
+
   // 「双击进入预览」开关：开启时单击只选中，双击才打开
   const openOnDoubleClick = useUiStore((s) => s.previewOnDoubleClick)
 
@@ -80,9 +107,11 @@ const WaterfallCell = memo(function WaterfallCell({ item, allIds, photoId }: Wat
 
   return (
     <motion.div
+      ref={divRef}
       layoutId={`photo-${photoId}`}
       onClick={handleClick}
       onDoubleClick={handleDoubleClick}
+      onContextMenu={handleContextMenu}
       whileHover={{ scale: 1.02 }}
       transition={{ duration: 0.15 }}
       className="la-grid-item"

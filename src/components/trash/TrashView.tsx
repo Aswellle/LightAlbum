@@ -128,6 +128,7 @@ function TrashBtn({ onClick, label, icon, danger, disabled, active, compact }: T
 const TrashActionBar = memo(function TrashActionBar() {
   const collection      = useCollectionStore(selectFacadeCollection)
   const allIds          = useMemo(() => collection?.orderedIds ?? [], [collection])
+  const hasMore         = collection != null && !collection.exhausted
   const selectedIds     = useSelectionStore(selectSelectedIds)
   const selectedCount   = useSelectionStore(selectSelectedCount)
   const isSelectionMode = useSelectionStore(selectIsSelectionMode)
@@ -140,20 +141,35 @@ const TrashActionBar = memo(function TrashActionBar() {
   const queryClient     = useQueryClient()
 
   const selectedArr = useMemo(() => [...selectedIds], [selectedIds])
-  const isAllSelected = selectedCount === allIds.length && allIds.length > 0
-  const totalCount    = allIds.length
+  // collection.total 是后端 COUNT(*)，能覆盖尚未加载的分页。
+  const totalCount    = collection?.total ?? allIds.length
+  const isAllSelected = totalCount > 0 && selectedCount === totalCount
   const hasPhotos     = totalCount > 0
   const hasSelection  = selectedCount > 0
 
 
-  // ── 操作目标 IDs（有选择用选择，否则用全部）
-  const getTargetIds = useCallback(() =>
-    hasSelection ? selectedArr : allIds
-  , [hasSelection, selectedArr, allIds])
+  // 回收站“全选/全部操作”必须覆盖所有分页，而不只是已加载的 100 条。
+  const fetchAllTrashIds = useCallback(async () => {
+    if (!hasMore) return allIds
+    const ids: string[] = []
+    let cursor: string | undefined
+    do {
+      const page = await api.photos.list({ isDeleted: true }, cursor, 500)
+      ids.push(...page.items.map((photo) => photo.id))
+      cursor = page.nextCursor ?? undefined
+    } while (cursor)
+    return ids
+  }, [allIds, hasMore])
+
+  // ── 操作目标 IDs（有选择用选择，否则用全部）──
+  const getTargetIds = useCallback(async () => {
+    if (hasSelection) return selectedArr
+    return fetchAllTrashIds()
+  }, [hasSelection, selectedArr, fetchAllTrashIds])
 
   // ── 恢复 ──
   const handleRestore = useCallback(async () => {
-    const ids = getTargetIds()
+    const ids = await getTargetIds()
     if (!ids.length) return
     const ok = await confirm({
       title:        `恢复 ${ids.length} 张照片`,
@@ -175,7 +191,7 @@ const TrashActionBar = memo(function TrashActionBar() {
 
   // ── 清除记录（不删磁盘文件）──
   const handlePurgeData = useCallback(async () => {
-    const ids = getTargetIds()
+    const ids = await getTargetIds()
     if (!ids.length) return
     const ok = await confirm({
       title:        `从程序中清除 ${ids.length} 张照片`,
@@ -196,7 +212,7 @@ const TrashActionBar = memo(function TrashActionBar() {
 
   // ── 彻底删除（同时删除磁盘文件）──
   const handlePurge = useCallback(async () => {
-    const ids = getTargetIds()
+    const ids = await getTargetIds()
     if (!ids.length) return
     const ok = await confirm({
       title:        `永久删除 ${ids.length} 张照片`,
@@ -288,7 +304,13 @@ const TrashActionBar = memo(function TrashActionBar() {
                   style={{ overflow: 'hidden' }}
                 >
                   <TrashBtn
-                    onClick={() => isAllSelected ? clearSelection() : selectAll(allIds)}
+                    onClick={() => {
+                      if (isAllSelected) {
+                        clearSelection()
+                      } else {
+                        void fetchAllTrashIds().then((ids) => selectAll(ids))
+                      }
+                    }}
                     label={isAllSelected ? '取消全选' : '全选'}
                     icon={<Icon name={isAllSelected ? 'check-square' : 'square'} size={14} color="currentColor" />}
                     active={isAllSelected}

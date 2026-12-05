@@ -180,6 +180,9 @@ function TagEditorDialog({ photoId, onClose }: TagEditorDialogProps) {
 
       {/* 弹窗 */}
       <motion.div
+        role="dialog"
+        aria-modal="true"
+        aria-label="标签编辑"
         initial={{ opacity: 0, scale: 0.95, y: 8 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
         exit={{ opacity: 0, scale: 0.95 }}

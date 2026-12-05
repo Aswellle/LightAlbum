@@ -267,20 +267,30 @@ export function AlbumList() {
   // ── Mutations ──
   const renameMut = useMutation({
     mutationFn: ({ id, name }: { id: string; name: string }) => api.albums.update({ id, name }),
-    onSuccess:  () => queryClient.invalidateQueries({ queryKey: ['albums'] }),
+    onSuccess:  () => {
+      queryClient.invalidateQueries({ queryKey: ['albums'] })
+      queryClient.invalidateQueries({ queryKey: ['albums-all'] })
+    },
     onError:    () => toast.error('重命名失败'),
   })
 
   const deleteMut = useMutation({
     mutationFn: (id: string) => api.albums.delete(id),
-    onSuccess:  () => { queryClient.invalidateQueries({ queryKey: ['albums'] }); toast.success('相册已删除') },
+    onSuccess:  () => {
+      queryClient.invalidateQueries({ queryKey: ['albums'] })
+      queryClient.invalidateQueries({ queryKey: ['albums-all'] })
+      toast.success('相册已删除')
+    },
     onError:    () => toast.error('删除失败'),
   })
 
   const reorderMut = useMutation({
     mutationFn: ({ id, sortOrder }: { id: string; sortOrder: number }) =>
       api.albums.update({ id, sortOrder }),
-    onSettled: () => queryClient.invalidateQueries({ queryKey: ['albums'] }),
+    onSettled: () => {
+      queryClient.invalidateQueries({ queryKey: ['albums'] })
+      queryClient.invalidateQueries({ queryKey: ['albums-all'] })
+    },
   })
 
   // ── 操作 ──

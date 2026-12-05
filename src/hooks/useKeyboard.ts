@@ -30,6 +30,12 @@ export function useKeyboard(allIds: string[]) {
                     target.tagName === 'TEXTAREA'  ||
                     target.isContentEditable
 
+    // 模态框/菜单打开时，全局快捷键（Space/Delete/Ctrl+1…）不得穿透到下层。
+    // 各模态框已标注 role="dialog" + aria-modal，菜单标注 role="menu"。
+    if (document.querySelector('[role="dialog"][aria-modal="true"], [role="menu"]')) {
+      return
+    }
+
     // ── 预览模式优先 ──────────────────────────────────
     const preview = usePreviewController.getState()
 
@@ -134,7 +140,13 @@ export function useKeyboard(allIds: string[]) {
       case e.ctrlKey && e.key === 'z':
         e.preventDefault()
         api.undo.last()
-          .then((res) => toast.success(res.detail))
+          .then((res) => {
+            toast.success(res.detail)
+            // 撤销直接改 DB，事件不携带具体 ID；主动刷新当前视图。
+            queryClient.invalidateQueries({ queryKey: ['photos'], refetchType: 'active' })
+            queryClient.invalidateQueries({ queryKey: ['tag-photos'], refetchType: 'active' })
+            queryClient.invalidateQueries({ queryKey: ['stats'], refetchType: 'active' })
+          })
           .catch(() => toast.info('没有可撤销的操作'))
         break
 
@@ -152,7 +164,8 @@ export function useKeyboard(allIds: string[]) {
         const allFaved = ids.every((id) => byId[id]?.isFavorite === true)
         const newFav   = !allFaved
 
-        Promise.all(ids.map((id) => api.photos.setFavorite(id, newFav)))
+        // 多选收藏走批量命令：后端只写一条 undo_log，Ctrl+Z 可整批回滚。
+        api.photos.setFavoriteBatch(ids, newFav)
           .then(() => {
             ids.forEach((id) => patchPhotoInStores(id, { isFavorite: newFav }))
             queryClient.invalidateQueries({ queryKey: ['photos'] })

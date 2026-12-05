@@ -57,6 +57,9 @@ export function CreateAlbumDialog({ onClose, onCreated }: CreateAlbumDialogProps
   return createPortal(
     <div
       className="fixed inset-0 flex items-center justify-center"
+      role="dialog"
+      aria-modal="true"
+      aria-label="新建相册"
       style={{ zIndex: 'var(--la-z-modal)', backgroundColor: 'rgba(0,0,0,0.55)' }}
       onClick={(e) => { if (e.target === e.currentTarget) onClose() }}
     >

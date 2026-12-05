@@ -153,6 +153,7 @@ export function SettingsPage({ onClose }: SettingsPageProps) {
   // ── 本地 draft（立即响应用户操作，防抖保存）──
   const [draft, setDraft] = useState<Partial<AppSettings>>({})
   const saveTimerRef      = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const pendingRef        = useRef<Partial<AppSettings>>({})
 
   // settings 加载完成后初始化 draft
   useEffect(() => {
@@ -164,19 +165,27 @@ export function SettingsPage({ onClose }: SettingsPageProps) {
     ? { ...settings, ...draft }
     : null
 
-  // ── debounce 保存到后端 ──
+  // 合并并发送当前所有未保存的字段。
+  // 旧实现每次只把最后一个 partial 发给后端，500ms 内连续修改两个
+  // 设置项时前一个修改会丢失；卸载时还会直接取消待发送的修改。
+  const flushSettings = useCallback(async () => {
+    const pending = pendingRef.current
+    pendingRef.current = {}
+    if (Object.keys(pending).length === 0) return
+    try {
+      const updated = await api.settings.update(pending)
+      queryClient.setQueryData(['settings'], updated)
+    } catch {
+      // 保存失败：静默，下次操作会重试
+    }
+  }, [queryClient])
+
   const updateSetting = useCallback((partial: Partial<AppSettings>) => {
     setDraft((prev) => ({ ...prev, ...partial }))
+    pendingRef.current = { ...pendingRef.current, ...partial }
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
-    saveTimerRef.current = setTimeout(async () => {
-      try {
-        const updated = await api.settings.update(partial)
-        queryClient.setQueryData(['settings'], updated)
-      } catch {
-        // 保存失败：静默，下次操作会重试
-      }
-    }, 500)
-  }, [queryClient])
+    saveTimerRef.current = setTimeout(() => { void flushSettings() }, 500)
+  }, [flushSettings])
 
   // Esc 关闭
   useEffect(() => {
@@ -187,10 +196,11 @@ export function SettingsPage({ onClose }: SettingsPageProps) {
     return () => window.removeEventListener('keydown', handler)
   }, [onClose])
 
-  // 清理 timer
+  // 卸载时先取消防抖，再把尚未发送的修改立即发出去。
   useEffect(() => () => {
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
-  }, [])
+    void flushSettings()
+  }, [flushSettings])
 
   // ── 渲染对应分区 ──
   const renderSection = () => {
@@ -229,6 +239,9 @@ export function SettingsPage({ onClose }: SettingsPageProps) {
       animate={{ opacity: 1 }}
       exit={{    opacity: 0 }}
       transition={{ duration: 0.18, ease: 'easeOut' }}
+      role="dialog"
+      aria-modal="true"
+      aria-label="设置"
       style={{
         position:        'fixed',
         inset:           0,
