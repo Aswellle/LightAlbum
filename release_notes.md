@@ -1,4 +1,4 @@
-# LightAlbum v0.7.0
+# LightAlbum v0.7.1
 
 > 这一版补齐 HEIC 与相机 RAW 的浏览、超大图库的滚动性能，以及私密相册的服务端授权，并进一步限制应用可读取的本地文件范围。
 
@@ -25,6 +25,7 @@
 
 ## 修复
 
+- **Linux AppImage 打包** —— 修复打包工具无法解析内置图像库、导致 AppImage 构建失败的问题；Linux 的 AppImage、deb 与 rpm 一并提供。
 - **竖拍照片缩略图横躺** —— 原生图片与相机 RAW 预览都会应用 EXIF Orientation。
 - **私密照片通过搜索、统计或公开相册泄露** —— 全局搜索、搜索建议、统计数字、文件夹计数与公开相册成员查询统一排除私密相册照片。
 - **缩略图缓存与运行库问题** —— 修复缓存重建后误删刚生成的缩略图、懒更新覆盖其他尺寸、文件内容变化后沿用旧缩略图，以及安装包缺少 Sharp 运行库。
@@ -32,16 +33,16 @@
 - **撤销后界面不刷新** —— Ctrl+Z 后照片、相册、标签与统计会同步刷新。
 - **设置页快速连续修改丢失** —— 保存请求按顺序串行执行，卸载前会提交最后一次修改。
 - **瀑布流拖拽/长按与右键菜单不一致** —— 视图统一复用同一套网格交互与右键菜单。
-- **启动与扫描期间的干扰** —— 修复新库首次连接数据库的竞争、扫描完成提示打断浏览、空状态闪烁与网格行高/索引错位。
+- **启动与扫描期间的干扰** —— 修复新库首次连接数据库的竞争、扫描完成提示打断浏览、筛选切换后集合未重置，以及网格行高/索引错位。
 - **HEIC/AVIF 格式识别** —— 统一识别为对应格式，避免导出与预览走了错误的处理分支。
 
 ## 下载
 
 | 平台 | 文件 |
 |------|------|
-| Windows (x64) | `LightAlbum_0.7.0_x64-setup.exe`（推荐，支持应用内更新）或 `LightAlbum_0.7.0_x64_en-US.msi` |
-| macOS (Apple Silicon) | `LightAlbum_0.7.0_aarch64.dmg`（支持应用内更新） |
-| Linux (x64) | `LightAlbum_0.7.0_amd64.AppImage`（支持应用内更新）或 `LightAlbum_0.7.0_amd64.deb` |
-| Linux (Fedora/RHEL, x64) | `LightAlbum-0.7.0-1.x86_64.rpm` |
+| Windows (x64) | `LightAlbum_0.7.1_x64-setup.exe`（推荐，支持应用内更新）或 `LightAlbum_0.7.1_x64_en-US.msi` |
+| macOS (Apple Silicon) | `LightAlbum_0.7.1_aarch64.dmg`（支持应用内更新） |
+| Linux (x64) | `LightAlbum_0.7.1_amd64.AppImage`（支持应用内更新）或 `LightAlbum_0.7.1_amd64.deb` |
+| Linux (Fedora/RHEL, x64) | `LightAlbum-0.7.1-1.x86_64.rpm` |
 
 完整变更日志：[CHANGELOG.md](https://github.com/Aswellle/LightAlbum/blob/v0.7.0/CHANGELOG.md)
