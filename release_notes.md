@@ -45,4 +45,4 @@
 | Linux (x64) | `LightAlbum_0.7.1_amd64.AppImage`（支持应用内更新）或 `LightAlbum_0.7.1_amd64.deb` |
 | Linux (Fedora/RHEL, x64) | `LightAlbum-0.7.1-1.x86_64.rpm` |
 
-完整变更日志：[CHANGELOG.md](https://github.com/Aswellle/LightAlbum/blob/v0.7.0/CHANGELOG.md)
+完整变更日志：[CHANGELOG.md](https://github.com/Aswellle/LightAlbum/blob/v0.7.1/CHANGELOG.md)
