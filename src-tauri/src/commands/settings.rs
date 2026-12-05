@@ -144,16 +144,10 @@ pub async fn storage_clear_thumbnails(state: State<'_, AppState>) -> Result<u64,
     let cache = std::sync::Arc::clone(&state.cache);
 
     let deleted_count = tokio::task::spawn_blocking(move || -> u64 {
-        let mut count = 0u64;
-        if let Ok(entries) = std::fs::read_dir(&thumb_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file() && std::fs::remove_file(&path).is_ok() {
-                    count += 1;
-                }
-            }
-        }
-        // 重建内存缓存索引（清零 used_bytes）
+        // 缩略图按 hash 前缀放在两级目录：thumbnails/{aa}/{hash}.{size}.webp。
+        // 只扫顶层会把所有 bucket 目录当成“非文件”跳过，结果一个文件都删不掉。
+        let count = remove_thumbnail_files(&thumb_dir);
+        // 重建内存缓存索引（清空 LRU 并清零 used_bytes）
         if let Ok(mut c) = cache.lock() {
             c.rebuild_usage();
         }
@@ -163,6 +157,23 @@ pub async fn storage_clear_thumbnails(state: State<'_, AppState>) -> Result<u64,
     .unwrap_or(0);
 
     Ok(deleted_count)
+}
+
+/// 递归删除缩略图 bucket 下的所有文件，返回删除数量。
+fn remove_thumbnail_files(dir: &std::path::Path) -> u64 {
+    let mut count = 0u64;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return count;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            count += remove_thumbnail_files(&path);
+        } else if path.is_file() && std::fs::remove_file(&path).is_ok() {
+            count += 1;
+        }
+    }
+    count
 }
 
 // ─────────────────────────────────────────────────────────
@@ -186,4 +197,24 @@ pub async fn storage_open_data_dir(
         .map_err(|e| AppError::Other(format!("Failed to open directory: {e}")))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::remove_thumbnail_files;
+
+    #[test]
+    fn remove_thumbnail_files_recurses_into_hash_buckets() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = dir.path().join("a3");
+        std::fs::create_dir_all(&bucket).unwrap();
+        std::fs::write(bucket.join("a3f1.s.webp"), b"x").unwrap();
+        std::fs::write(bucket.join("a3f1.m.webp"), b"y").unwrap();
+        std::fs::write(dir.path().join("a3f1.l.webp"), b"z").unwrap();
+
+        assert_eq!(remove_thumbnail_files(dir.path()), 3);
+        assert!(!bucket.join("a3f1.s.webp").exists());
+        assert!(!bucket.join("a3f1.m.webp").exists());
+        assert!(!dir.path().join("a3f1.l.webp").exists());
+    }
 }

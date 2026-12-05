@@ -23,12 +23,37 @@
 use crate::error::{AppError, Result};
 use crate::thumbnail::ThumbSize;
 use serde::{Deserialize, Serialize};
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Instant;
 
 const IDLE_TIMEOUT_SECS: u64 = 30;
+
+/// 递归复制目录（sharp/build/Release、sharp/vendor/lib 都是多层目录）。
+fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)
+        .map_err(|e| AppError::Sidecar(format!("Failed to create {}: {e}", dst.display())))?;
+    for entry in fs::read_dir(src)
+        .map_err(|e| AppError::Sidecar(format!("Failed to read {}: {e}", src.display())))?
+    {
+        let entry =
+            entry.map_err(|e| AppError::Sidecar(format!("Failed to read dir entry: {e}")))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|e| AppError::Sidecar(format!("Failed to stat dir entry: {e}")))?;
+        let target = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_all(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), &target).map_err(|e| {
+                AppError::Sidecar(format!("Failed to copy {}: {e}", entry.path().display()))
+            })?;
+        }
+    }
+    Ok(())
+}
 
 /// 动态解析 sidecar 二进制路径
 ///
@@ -124,19 +149,27 @@ pub struct SidecarHandle {
     stdin: Option<ChildStdin>,
     stdout: Option<BufReader<ChildStdout>>,
     last_used: Instant,
-    /// Tauri 资源目录（用于定位 sidecar 可执行文件）
-    resource_dir: PathBuf,
+    /// 应用数据目录（用于 sidecar 运行时暂存）
+    data_dir: PathBuf,
+    /// Tauri 资源目录（用于定位打包后的 sharp/ 运行时）
+    resource_dir: Option<PathBuf>,
 }
 
 impl SidecarHandle {
-    pub fn new(resource_dir: PathBuf) -> Self {
+    pub fn new(data_dir: PathBuf) -> Self {
         Self {
             process: None,
             stdin: None,
             stdout: None,
             last_used: Instant::now(),
-            resource_dir,
+            data_dir,
+            resource_dir: None,
         }
+    }
+
+    /// Tauri setup 阶段注入资源目录（安装版 macOS/Linux 的 sharp/ 在这里）。
+    pub fn set_resource_dir(&mut self, resource_dir: PathBuf) {
+        self.resource_dir = Some(resource_dir);
     }
 
     // ── 确保进程运行（懒加载 + 自动重启）──────────────
@@ -172,7 +205,7 @@ impl SidecarHandle {
     }
 
     fn spawn(&mut self) -> Result<()> {
-        let bin_path = sidecar_binary_path(&self.resource_dir);
+        let bin_path = sidecar_binary_path(&self.data_dir);
 
         if !bin_path.exists() {
             return Err(AppError::Sidecar(format!(
@@ -182,14 +215,31 @@ impl SidecarHandle {
             )));
         }
 
-        tracing::info!("Spawning Sharp sidecar: {}", bin_path.display());
+        // 安装版必须让 sharp/ 与 sidecar 可执行文件同目录：pkg 只内嵌 JS，
+        // .node/.dll 需要从可执行文件旁边加载。Windows 的 resource_dir 与
+        // exe 同目录；macOS/Linux 的 resources 在别处，因此这里按需把
+        // sidecar + sharp/ 暂存到可写的数据目录后再启动。
+        let run_path = self.resolve_runtime(&bin_path)?;
 
-        let mut child = Command::new(&bin_path)
+        tracing::info!("Spawning Sharp sidecar: {}", run_path.display());
+
+        let mut child = Command::new(&run_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null()) // 忽略 stderr（避免日志污染）
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| AppError::Sidecar(format!("Failed to spawn sidecar: {e}")))?;
+
+        // sidecar 的 stderr 不应静默丢弃：Sharp 原生库加载失败、OOM 等
+        // 只会写 stderr，吞掉后用户只能看到超时/“转码失败”。
+        if let Some(stderr) = child.stderr.take() {
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(std::result::Result::ok) {
+                    tracing::warn!("[sharp-worker] {line}");
+                }
+            });
+        }
 
         self.stdin = child.stdin.take();
         let raw_out = child
@@ -200,6 +250,68 @@ impl SidecarHandle {
         self.process = Some(child);
 
         Ok(())
+    }
+
+    /// 返回可直接启动的 sidecar 路径。
+    ///
+    /// 如果 `sharp/` 已经在 sidecar 旁边（Windows 安装版、开发版），直接使用；
+    /// 否则从 Tauri resources 找到 `sharp/`，把二进制和运行时一起暂存到
+    /// `{data_dir}/sidecar-runtime/`，保证两者始终同级。
+    fn resolve_runtime(&self, bin_path: &Path) -> Result<PathBuf> {
+        let bin_dir = bin_path.parent().unwrap_or_else(|| Path::new("."));
+        if bin_dir.join("sharp").is_dir() {
+            return Ok(bin_path.to_path_buf());
+        }
+
+        let mut candidates = Vec::new();
+        if let Some(resource_dir) = &self.resource_dir {
+            candidates.push(resource_dir.join("sharp"));
+            candidates.push(resource_dir.join("binaries").join("sharp"));
+        }
+        candidates.push(self.data_dir.join("sharp"));
+        candidates.push(self.data_dir.join("binaries").join("sharp"));
+
+        let Some(sharp_src) = candidates.into_iter().find(|path| path.is_dir()) else {
+            return Err(AppError::Sidecar(format!(
+                "Sharp runtime not found next to {} or in the app resources. \
+                 Reinstall LightAlbum or rebuild the sidecar with `node scripts/bundle.js`.",
+                bin_path.display()
+            )));
+        };
+
+        let stage_dir = self.data_dir.join("sidecar-runtime");
+        fs::create_dir_all(&stage_dir)
+            .map_err(|e| AppError::Sidecar(format!("Failed to create sidecar runtime dir: {e}")))?;
+
+        let file_name = bin_path
+            .file_name()
+            .ok_or_else(|| AppError::Sidecar("Invalid sidecar path".into()))?;
+        let staged_bin = stage_dir.join(file_name);
+        let staged_sharp = stage_dir.join("sharp");
+
+        let src_len = fs::metadata(bin_path).map(|m| m.len()).unwrap_or(0);
+        let staged_len = fs::metadata(&staged_bin).map(|m| m.len()).unwrap_or(0);
+        let needs_copy = staged_len != src_len || !staged_sharp.is_dir();
+
+        if needs_copy {
+            let _ = fs::remove_file(&staged_bin);
+            let _ = fs::remove_dir_all(&staged_sharp);
+            fs::copy(bin_path, &staged_bin)
+                .map_err(|e| AppError::Sidecar(format!("Failed to stage sidecar binary: {e}")))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&staged_bin, fs::Permissions::from_mode(0o755));
+            }
+            copy_dir_all(&sharp_src, &staged_sharp)?;
+            tracing::info!(
+                "Staged Sharp sidecar runtime: {} + {}",
+                staged_bin.display(),
+                staged_sharp.display()
+            );
+        }
+
+        Ok(staged_bin)
     }
 
     // ── 发送请求并读取响应 ──────────────────────────────
@@ -348,5 +460,44 @@ impl SidecarHandle {
 impl Drop for SidecarHandle {
     fn drop(&mut self) {
         self.kill();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stages_sharp_runtime_beside_binary() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+
+        let bin_dir = root.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let bin = bin_dir.join(if cfg!(windows) {
+            "sharp-worker.exe"
+        } else {
+            "sharp-worker"
+        });
+        fs::write(&bin, b"fake-binary").unwrap();
+
+        let resources = root.path().join("resources");
+        fs::create_dir_all(resources.join("sharp/build/Release")).unwrap();
+        fs::write(resources.join("sharp/build/Release/fake.node"), b"node").unwrap();
+
+        let mut handle = SidecarHandle::new(data.clone());
+        handle.set_resource_dir(resources);
+
+        let run_path = handle.resolve_runtime(&bin).unwrap();
+        assert!(run_path.starts_with(data.join("sidecar-runtime")));
+        assert!(run_path.exists());
+        assert!(data
+            .join("sidecar-runtime/sharp/build/Release/fake.node")
+            .exists());
+
+        // 第二次解析复用暂存目录，不重复复制。
+        let run_path_again = handle.resolve_runtime(&bin).unwrap();
+        assert_eq!(run_path, run_path_again);
     }
 }

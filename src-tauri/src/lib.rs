@@ -116,6 +116,16 @@ pub fn run() {
                 e
             })?;
 
+            // 安装版把 sharp/ 作为 bundle resource 打包；macOS/Linux 的
+            // resources 不在 sidecar 旁边，SidecarHandle 会按需暂存到数据目录。
+            if let Ok(resource_dir) = app.path().resource_dir() {
+                state_arc
+                    .sidecar
+                    .lock()
+                    .unwrap()
+                    .set_resource_dir(resource_dir);
+            }
+
             state_arc.start_pipeline(app.handle().clone());
             state_arc.start_watcher(app.handle().clone());
 

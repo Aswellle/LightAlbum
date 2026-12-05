@@ -306,6 +306,12 @@ impl ThumbnailPipeline {
 
     /// 将任务加入对应格式的优先级队列（去重 + 可提升优先级）
     pub fn enqueue(&self, task: PipelineTask) -> bool {
+        // 空 hash 会把缩略图写到 {thumb_dir}/.s.webp，且无法按 hash 定位/清理。
+        // 哈希失败的图片直接跳过，避免污染缓存目录。
+        if task.file_hash.is_empty() {
+            tracing::warn!("Skipping thumbnail for {}: empty file_hash", task.photo_id);
+            return false;
+        }
         let path = std::path::Path::new(&task.file_path);
         if thumbnail::is_raw_format(path) {
             self.raw.enqueue(task)

@@ -46,6 +46,9 @@
     "externalBin": [
       "binaries/sharp-worker"
     ],
+    "resources": {
+      "binaries/sharp": "sharp"
+    },
     "windows": {
       "nsis": {
         "installerHooks": "installer-hooks.nsh"
