@@ -168,6 +168,11 @@ impl AppState {
         let manager = SqliteConnectionManager::file(&db_path);
         let pool = r2d2::Pool::builder()
             .max_size(5)
+            // r2d2 默认 min_idle = max_size，build() 会并发建立 5 个连接；
+            // 全新数据库上每个连接都执行 PRAGMA journal_mode=WAL，与迁移争抢
+            // 写锁，日志里会出现 "database is locked"。改为按需建连，迁移完成
+            // 后再由实际查询逐个打开连接。
+            .min_idle(Some(0))
             .connection_timeout(std::time::Duration::from_secs(10))
             .connection_customizer(Box::new(ConnCustomizer))
             .build(manager)
