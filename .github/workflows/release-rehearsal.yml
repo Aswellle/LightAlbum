@@ -1,0 +1,170 @@
+name: Release rehearsal
+
+# Build the full release matrix for the selected commit without creating a tag
+# or a GitHub Release. Run this on the exact commit that will be tagged; only a
+# green rehearsal makes the candidate version final.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-rehearsal-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  preflight:
+    name: Rehearsal preflight
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6.1.1
+
+      - name: Setup Node
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 20
+
+      - name: Validate application version
+        run: pnpm version:check
+
+      - name: Verify updater signing key
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$TAURI_SIGNING_PRIVATE_KEY" ]]; then
+            echo "TAURI_SIGNING_PRIVATE_KEY is not configured."
+            exit 1
+          fi
+
+  build:
+    name: Rehearse ${{ matrix.name }}
+    needs: preflight
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            os: windows-2022
+            target: x86_64-pc-windows-msvc
+            sidecar: win
+
+          - name: macOS ARM64
+            os: macos-26
+            target: aarch64-apple-darwin
+            sidecar: mac_arm64
+
+          - name: Linux x64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            sidecar: linux
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6.1.1
+
+      - name: Setup Node
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 20
+          cache: pnpm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            pkg-config
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install sidecar dependencies
+        run: npm ci
+        working-directory: sidecar
+
+      - name: Build sidecar
+        run: node scripts/bundle.js --platform ${{ matrix.sidecar }}
+        working-directory: sidecar
+
+      # linuxdeploy dependency-walks every ELF in the AppDir, including the
+      # libvips shipped inside sharp. Without this, AppImage bundling fails.
+      - name: Expose the bundled libvips to linuxdeploy
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          echo "LD_LIBRARY_PATH=$GITHUB_WORKSPACE/src-tauri/binaries/sharp/vendor/lib" >> "$GITHUB_ENV"
+
+      - name: Build release bundles without publishing
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: pnpm tauri build --target ${{ matrix.target }}
+
+      - name: Verify expected bundles and signatures
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUNDLE="src-tauri/target/${{ matrix.target }}/release/bundle"
+
+          echo "Bundles:"
+          find "$BUNDLE" -type f | sort
+
+          require() {
+            if ! find "$BUNDLE" -type f -name "$1" | grep -q .; then
+              echo "Missing expected bundle: $1"
+              exit 1
+            fi
+          }
+
+          case "${{ matrix.sidecar }}" in
+            win)
+              require '*_x64-setup.exe'
+              require '*_x64_en-US.msi'
+              ;;
+            mac_arm64)
+              require '*_aarch64.dmg'
+              require '*_aarch64.app.tar.gz'
+              ;;
+            linux)
+              require '*_amd64.AppImage'
+              require '*_amd64.deb'
+              require '*-1.x86_64.rpm'
+              ;;
+          esac
+
+          if ! find "$BUNDLE" -type f -name '*.sig' | grep -q .; then
+            echo "No updater signature was produced."
+            exit 1
+          fi
+
+          echo "Rehearsal bundles and signatures are present for ${{ matrix.name }}."
