@@ -385,7 +385,7 @@ impl AppState {
         Ok(())
     }
 
-    /// 删除一张照片的 s/m/l 三档缩略图文件（若存在于磁盘），并驱逐对应的内存缓存索引。
+    /// 删除一张照片的 s/m/l/xl 四档缩略图文件（若存在于磁盘），并驱逐对应的内存缓存索引。
     /// Best-effort：删除失败仅记录 warn。供 photos_purge / photos_purge_data /
     /// 回收站 30 天自动清理共用，避免各处各写一份孤儿文件清理逻辑。
     pub fn remove_thumbnails(&self, photo_id: &str, file_hash: &str) {
@@ -403,9 +403,10 @@ impl AppState {
             return;
         }
 
-        // 一次加锁覆盖三档尺寸；Mutex 中毒时恢复内部数据继续驱逐（而非静默跳过）。
+        // 一次加锁覆盖四档尺寸；Mutex 中毒时恢复内部数据继续驱逐（而非静默跳过）。
+        // XL 只落盘不入 DB，但同样按 hash 命名，永久删除时也必须清理。
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        for size in [ThumbSize::S, ThumbSize::M, ThumbSize::L] {
+        for size in [ThumbSize::S, ThumbSize::M, ThumbSize::L, ThumbSize::Xl] {
             let path = thumb_path(&self.thumb_dir, file_hash, size);
             if path.exists() {
                 if let Err(e) = std::fs::remove_file(&path) {
@@ -540,8 +541,10 @@ fn handle_watch_events(
                     let mut exif = exif_meta::extract(&path).unwrap_or_default();
                     exif_meta::enrich_dimensions(&mut exif, &path);
 
-                    let hash = hasher::hash_file(&path)
-                        .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string());
+                    // 哈希失败时不要伪造随机 hash：随机 hash 会让同一文件在
+                    // 每次 watcher 事件中产生不同缩略图路径且无法去重。
+                    // 空 hash 由 pipeline 跳过，后续扫描可重新计算。
+                    let hash = hasher::hash_file(&path).unwrap_or_default();
                     let ext = path
                         .extension()
                         .and_then(|e| e.to_str())
@@ -642,6 +645,7 @@ fn handle_watch_events(
                             let mut exif = exif_meta::extract(&path).unwrap_or_default();
                             exif_meta::enrich_dimensions(&mut exif, &path);
                             let hash = hasher::hash_file(&path).unwrap_or(photo.file_hash.clone());
+                            let content_changed = hash != photo.file_hash;
                             let ext = path
                                 .extension()
                                 .and_then(|e| e.to_str())
@@ -651,13 +655,13 @@ fn handle_watch_events(
                                 file_path: file_path.clone(),
                                 file_name: photo.file_name.clone(),
                                 file_size,
-                                file_hash: hash,
+                                file_hash: hash.clone(),
                                 width: exif.width.unwrap_or(photo.width as u32) as i32,
                                 height: exif.height.unwrap_or(photo.height as u32) as i32,
                                 orientation: exif.orientation,
                                 format: exif_meta::normalize_format(ext).to_string(),
                                 created_at: exif.created_at.unwrap_or(photo.created_at),
-                                modified_at,
+                                modified_at: modified_at.clone(),
                                 folder_path: photo.folder_path,
                                 gps_lat: exif.gps_lat.or(photo.gps_lat),
                                 gps_lng: exif.gps_lng.or(photo.gps_lng),
@@ -671,11 +675,33 @@ fn handle_watch_events(
                                 exposure_comp: exif.exposure_comp.or(photo.exposure_comp),
                             };
 
-                            if photo_db::update_metadata(&conn, &file_path, &updated)
-                                .unwrap_or(false)
-                            {
-                                modified_paths.push(file_path.clone());
-                                tracing::info!("Watcher: metadata updated — {file_path}");
+                            if content_changed {
+                                if photo_db::update_metadata(&conn, &file_path, &updated)
+                                    .unwrap_or(false)
+                                {
+                                    modified_paths.push(file_path.clone());
+                                    tracing::info!("Watcher: metadata updated — {file_path}");
+
+                                    // 内容变化 → 旧缩略图已失效（update_metadata 会清空
+                                    // thumbnail_s/m/l），重新入队生成。
+                                    if let Some(ref pipeline) = pipeline {
+                                        pipeline.enqueue(PipelineTask {
+                                            photo_id: photo.id,
+                                            file_path: file_path.clone(),
+                                            file_hash: hash,
+                                            priority: Priority::Normal,
+                                            need_large: false,
+                                            need_xl: false,
+                                        });
+                                    }
+                                }
+                            } else {
+                                // 只有 mtime/size 变化、内容哈希未变：仅刷新统计，
+                                // 不重建缩略图、不触发 modified 事件。
+                                let _ = photo_db::refresh_file_stats(
+                                    &conn,
+                                    &[(file_path.clone(), file_size, modified_at)],
+                                );
                             }
                         }
                     }

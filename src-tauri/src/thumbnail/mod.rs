@@ -74,6 +74,11 @@ pub fn thumb_path(
     file_hash: &str,
     size: ThumbSize,
 ) -> std::path::PathBuf {
+    // 空 hash 不能映射到 {thumb_dir}/.s.webp —— 所有哈希失败的照片会共享
+    // 同一组文件，互相覆盖/误删。返回空路径，调用方的 exists() 自然为 false。
+    if file_hash.is_empty() {
+        return std::path::PathBuf::new();
+    }
     let prefix = &file_hash[..2.min(file_hash.len())];
     thumb_dir
         .join(prefix)

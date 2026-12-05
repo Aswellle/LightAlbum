@@ -110,28 +110,98 @@ impl ThumbnailCache {
             self.used_bytes = self.used_bytes.saturating_sub(old.size_bytes);
         }
 
+        // LruCache 在容量满时会静默丢弃最旧条目（put 的返回值被忽略会
+        // 导致文件与 used_bytes 泄漏）。先手动逐出，再写入新条目。
+        if !self.lru.contains(&k) && self.lru.len() >= self.lru.cap().get() {
+            if let Some((_, old)) = self.lru.pop_lru() {
+                self.used_bytes = self.used_bytes.saturating_sub(old.size_bytes);
+                let _ = std::fs::remove_file(&old.path);
+            }
+        }
+
         let size_bytes = path.metadata().map(|m| m.len()).unwrap_or(0);
         self.used_bytes += size_bytes;
-        self.lru.put(k, CacheEntry { path, size_bytes });
+        self.lru.put(k.clone(), CacheEntry { path, size_bytes });
 
-        // 字节超限：逐出 LRU 条目直到低于阈值
-        self.evict_if_needed();
+        // 字节超限：逐出 LRU 条目直到低于阈值；绝不逐出刚写入的条目。
+        self.evict_if_needed(&k);
     }
 
     // ── 驱逐（LRU，O(1) per eviction）──────────────────
 
-    fn evict_if_needed(&mut self) {
+    fn evict_if_needed(&mut self, protected_key: &str) {
         let target = (self.max_bytes as f64 * 0.90) as u64;
+        let protected_path = self.lru.peek(protected_key).map(|entry| entry.path.clone());
+
         while self.used_bytes > self.max_bytes {
-            match self.lru.pop_lru() {
-                Some((_, entry)) => {
+            // 找到最旧且不是刚写入的条目。pop_lru 会移出条目；若恰好是
+            // 受保护条目，则原样放回并继续找下一条。
+            let mut skipped = 0usize;
+            let mut victim: Option<CacheEntry> = None;
+            let len = self.lru.len();
+            while skipped < len {
+                match self.lru.pop_lru() {
+                    Some((key, entry)) if key == protected_key => {
+                        self.lru.put(key, entry.clone());
+                        skipped += 1;
+                    }
+                    Some((_, entry)) => {
+                        victim = Some(entry);
+                        break;
+                    }
+                    None => break,
+                }
+            }
+
+            match victim {
+                Some(entry) => {
                     self.used_bytes = self.used_bytes.saturating_sub(entry.size_bytes);
                     let _ = std::fs::remove_file(&entry.path);
                     if self.used_bytes <= target {
                         break;
                     }
                 }
-                None => break,
+                None => {
+                    // 索引里没有可逐出的条目（通常是启动时 rebuild_usage
+                    // 只统计了磁盘、没有填充 LRU）。退化为按 mtime 扫描磁盘。
+                    self.evict_oldest_from_disk(protected_path.as_deref(), target);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// 索引为空时的兜底：按修改时间从旧到新删除磁盘文件。
+    fn evict_oldest_from_disk(&mut self, protected: Option<&Path>, target: u64) {
+        let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+        let Ok(read) = std::fs::read_dir(&self.thumb_dir) else {
+            return;
+        };
+        for bucket in read.flatten() {
+            let bucket_path = bucket.path();
+            if !bucket_path.is_dir() {
+                continue;
+            }
+            let Ok(files_in_bucket) = std::fs::read_dir(&bucket_path) else {
+                continue;
+            };
+            for file in files_in_bucket.flatten() {
+                let path = file.path();
+                if !path.is_file() || protected == Some(path.as_path()) {
+                    continue;
+                }
+                let Ok(meta) = file.metadata() else { continue };
+                let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                files.push((path, meta.len(), modified));
+            }
+        }
+        files.sort_by_key(|(_, _, modified)| *modified);
+        for (path, size, _) in files {
+            if self.used_bytes <= target {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                self.used_bytes = self.used_bytes.saturating_sub(size);
             }
         }
     }
@@ -176,6 +246,10 @@ impl ThumbnailCache {
     // ── 启动时重建索引（不变）────────────────────────────
 
     pub fn rebuild_usage(&mut self) {
+        // 索引以 photo_id:size 为键，无法从磁盘文件名反推 photo_id；
+        // 因此这里清空旧索引，只保留磁盘总占用。后续 insert 会重新填充，
+        // 超限时由 evict_oldest_from_disk 兜底。
+        self.lru.clear();
         let mut total = 0u64;
         if let Ok(read) = std::fs::read_dir(&self.thumb_dir) {
             for bucket in read.flatten() {
@@ -209,4 +283,36 @@ pub type SharedCache = Arc<Mutex<ThumbnailCache>>;
 
 pub fn new_shared(thumb_dir: PathBuf, max_bytes: u64) -> SharedCache {
     Arc::new(Mutex::new(ThumbnailCache::new(thumb_dir, max_bytes)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rebuild_usage_does_not_evict_the_newly_inserted_thumbnail() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = dir.path().join("aa");
+        std::fs::create_dir_all(&bucket).unwrap();
+
+        // 模拟启动时已有 100 字节缩略图（LRU 索引为空）。
+        let old = bucket.join("old.s.webp");
+        std::fs::write(&old, vec![0u8; 100]).unwrap();
+
+        let mut cache = ThumbnailCache::new(dir.path().to_path_buf(), 50);
+        cache.rebuild_usage();
+        assert_eq!(cache.used_bytes(), 100);
+
+        // 新生成 60 字节缩略图：必须保留，旧的 100 字节按 mtime 兜底删除。
+        let new = bucket.join("new.s.webp");
+        std::fs::write(&new, vec![1u8; 60]).unwrap();
+        cache.insert("photo-new", "s", new.clone());
+
+        assert!(
+            new.exists(),
+            "newly generated thumbnail must survive eviction"
+        );
+        assert!(!old.exists(), "old unindexed thumbnail should be evicted");
+        assert_eq!(cache.used_bytes(), 60);
+    }
 }
