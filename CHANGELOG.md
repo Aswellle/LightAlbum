@@ -5,6 +5,85 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-05
+
+### HEIC / 相机 RAW 与大图预览
+
+#### Added
+
+- **HEIC/HEIF 解码与预览** —— Sharp sidecar 负责解码 HEIC/HEIF，网格与预览不再把这类照片显示为占位图；同时保留完整宽高比，避免裁切。`sidecar/`、`src-tauri/src/thumbnail/sidecar.rs`、`src-tauri/src/thumbnail/pipeline.rs`
+- **相机 RAW 内嵌预览** —— CR2/CR3/NEF/ARW/DNG/ORF/RW2/RAF 先从容器中提取内嵌 JPEG 生成 S/M 缩略图，L/XL 再按需解析，导入后网格不会长时间空白。`src-tauri/src/thumbnail/raw_preview.rs`
+- **XL 高清预览** —— 放大查看 HEIC/RAW 等 WebView 无法直接解码的格式时，按需生成 XL 预览并渐进替换低分辨率图源。`src-tauri/src/commands/thumbnail.rs`、`src/features/library/preview/previewSource.ts`、`src/components/preview/PreviewImage.tsx`
+- **HEIC/AVIF 格式标准化** —— 扫描与元数据层统一识别 `heic` / `avif`，避免导出和预览走错处理分支。`src-tauri/src/metadata/exif.rs`、`src-tauri/src/scanner/mod.rs`
+
+#### Fixed
+
+- **安装包缺少 Sharp 运行库** —— Sharp 的版本化 vendor 库与 sidecar 一起打包，安装版不再因找不到运行库而无法生成 HEIC/RAW 缩略图。`sidecar/scripts/bundle.js`、`src-tauri/tauri.conf.json`、`src-tauri/src/thumbnail/sidecar.rs`
+- **RAW 与 sidecar 队列互相阻塞** —— 拆分快速、RAW、sidecar 三条队列，HEIC/RAW 大批量导入不会拖住普通 JPEG 的缩略图。`src-tauri/src/thumbnail/pipeline.rs`
+- **扫描后待生成缩略图未入队** —— 扫描完成会重新入队缺失缩略图，重启后也能补齐。`src-tauri/src/state.rs`
+
+### 大图库性能与视图层
+
+#### Added
+
+- **统一照片集合与视图数据流** —— 视图通过归一化集合读取照片与顺序，扫描、筛选和分页只更新对应实体，不再依赖全量列表订阅。`src/stores/collectionStore.ts`、`src/data/`、`src/features/library/`
+- **后台瀑布流布局** —— 大图库的瀑布流布局在 Worker 中计算，主线程只负责绘制，减少滚动与筛选时的掉帧。`src/features/library/grid/WaterfallGridV2.tsx`
+- **视口附近缩略图预取** —— 瀑布流按视口中心优先级提前加载缩略图，快速滚动时更少出现空白格子。`src/services/thumbnail/ThumbnailScheduler.ts`
+- **预览控制器状态机** —— 预览的打开、切图、缩放、关闭与边界行为统一由控制器管理，胶片条、键盘和工具栏共享同一份状态。`src/features/library/preview/`
+- **标签搜索分页** —— 标签数量较多时按页加载，侧边栏与标签筛选不再一次渲染全部标签。`src/components/layout/TagFilterPanel.tsx`
+- **大图库性能基线** —— 增加 1 万、5 万、10 万张照片的网格与滚动基准，以及缩略图生成延迟基准。`tests/e2e/performance.spec.ts`、`tests/bench/`
+
+#### Changed
+
+- **原图延迟加载** —— 普通格式打开预览时先显示已缓存的缩略图，只有放大超过适配尺寸后才读取原图；HEIC/RAW 直接使用生成的预览。`src/features/library/preview/previewSource.ts`、`src/components/preview/PreviewImage.tsx`
+- **网格交互统一** —— 固定网格与瀑布流复用同一套点击、长按、拖拽框选和右键菜单逻辑；键盘导航按集合顺序取 ID。`src/features/library/grid/usePhotoInteraction.ts`、`src/features/library/grid/usePhotoContextMenu.ts`
+- **移除旧数据层与视图兼容层** —— 删除 `photoStore`、旧预览 store、旧网格实现与缩略图兼容层，减少重复状态和隐式更新。`src/stores/photoStore.ts`、`src/stores/previewStore.ts`、`src/services/thumbnailLoader.ts`
+
+### 私密相册与访问控制
+
+#### Added
+
+- **服务端令牌校验** —— 按照片 ID 读取、修改、收藏、删除、恢复、清除、标签与缩略图路径等命令都会校验绑定相册的会话令牌，不再只依赖界面隐藏。`src-tauri/src/auth/access.rs`、`src-tauri/src/commands/photo.rs`、`src-tauri/src/commands/album.rs`
+- **锁定元数据遮蔽** —— 未解锁的私密相册不再返回描述、封面和照片数量。`src-tauri/src/commands/album.rs`
+- **私密相册密码对话框** —— 网格右键菜单向私密相册添加照片时直接弹出密码框，token 过期可重试，不必转到批量操作栏。`src/components/album/PrivateAlbumAddDialog.tsx`、`src/stores/privateAlbumAddStore.ts`
+- **生产内容安全策略** —— 正式版启用 CSP，限制脚本、样式、图片与连接来源。`src-tauri/tauri.conf.json`
+- **asset 协议按图库授权** —— 启动时从数据库重建允许目录（缩略图、监听文件夹、照片父目录），图库外文件返回 403；新增图库根目录时即时授权。`src-tauri/src/asset_scope.rs`、`src-tauri/src/lib.rs`
+
+#### Fixed
+
+- **私密照片通过搜索/统计泄露** —— 全局搜索、搜索建议、统计数字、文件夹计数与公开相册成员查询统一排除私密相册照片。`src-tauri/src/db/search.rs`、`src-tauri/src/commands/scan.rs`、`src-tauri/src/db/album.rs`
+- **私密相册创建/解锁流程与密码规则不一致** —— 前端改为普通密码框，创建时校验至少 8 位 ASCII 字母或数字，解锁与创建共用同一规则。`src/components/album/PrivateAlbum.tsx`、`src/components/album/privatePassword.ts`
+- **公开相册暴露私密照片** —— 同一张照片同时属于公开相册与私密相册时，公开相册列表、封面与计数不再显示它。`src-tauri/src/db/album.rs`
+
+### 扫描、缩略图与回收站
+
+#### Changed
+
+- **内容哈希确认的增量扫描** —— 文件大小与修改时间未变且哈希一致时跳过元数据重建，大图库重复扫描明显加快。`src-tauri/src/scanner/differ.rs`、`src-tauri/src/scanner/walker.rs`
+- **缺失文件与主动删除分离** —— 扫描中暂时找不到的文件标记为缺失，重新出现自动恢复；只有用户主动删除的照片进入 30 天回收站清理。`src-tauri/src/commands/scan.rs`、`src-tauri/src/db/photo.rs`
+- **内容变化后重新生成缩略图** —— watcher 检测到文件内容变化时清空旧缩略图并重新入队，不再继续显示旧图。`src-tauri/src/state.rs`
+
+#### Fixed
+
+- **缩略图缓存误删新文件** —— 重建使用量后不再淘汰刚插入的缩略图；缓存损坏时按磁盘文件重建。`src-tauri/src/thumbnail/cache.rs`
+- **懒更新覆盖其他尺寸** —— 补齐某一尺寸缩略图时使用 `COALESCE`，不会把其他尺寸的路径置空。`src-tauri/src/db/photo.rs`
+- **竖拍照片缩略图横躺** —— 原生图片与 RAW 内嵌预览都会应用 EXIF Orientation。`src-tauri/src/thumbnail/encoder.rs`、`src-tauri/src/thumbnail/raw_preview.rs`
+- **清除缩略图只删顶层文件** —— 递归删除哈希分桶，设置页「清除缩略图缓存」释放完整空间。`src-tauri/src/commands/settings.rs`
+- **回收站批量操作只处理当前页/超过 1000 张失败** —— 全选跨页读取完整 ID 列表，恢复、永久清除与数据清除按 1000 条分批执行。`src/components/trash/TrashView.tsx`
+- **设置页快速连续修改丢失** —— 待保存修改合并后按顺序串行提交，卸载前提交最后一次修改。`src/components/settings/SettingsPage.tsx`
+- **撤销后界面不刷新** —— 撤销命令推进图库 revision 并发出 `library:changed`，照片、相册、标签与统计同步刷新。`src-tauri/src/commands/undo.rs`、`src/hooks/useKeyboard.ts`
+- **瀑布流拖拽/长按与右键菜单缺失** —— 瀑布流复用网格交互 hook，补齐框选、长按与右键操作。`src/features/library/grid/WaterfallGridV2.tsx`
+- **扫描完成提示打断浏览** —— 扫描 toast 不再抢焦点或遮挡当前浏览。`src/data/events/eventRouter.ts`
+
+### 构建、依赖与文档
+
+#### Changed
+
+- **Rust 依赖审计清理** —— 更新 `bitstream-io`、`pin-project-lite`、`rand`、`chacha20`，关闭未使用的原生 AVIF 编码特性，`cargo audit` 从 8 条告警降至 1 条（剩余 `chrono` 由 RAW 解析库引入，已在 `SECURITY.md` 说明）。
+- **前端工具链更新** —— Tailwind CSS 4.3.5、React 类型 19.3、TypeScript ESLint 8.74；`minimatch` override 升至 11.0.10，修复 `GHSA-3924-r96c-gp9w`。
+- **CI 与发行流程** —— 修复干净 checkout 缺少 Sharp 资源占位目录导致的构建失败；发行预检与资产校验继续覆盖三平台更新包、签名和 `latest.json`。
+- **文档** —— 更新视图层、增量扫描、HEIC/RAW 预处理、私密相册授权与发行流程说明。
+
 ## [0.6.1] — 2026-12-03
 
 > 注：**0.6.0 未发布** —— 发行构建在 Tauri 版本检查阶段失败（`tauri-plugin-dialog` 2.9.0 与 `@tauri-apps/plugin-dialog` 2.7.1 次版本不一致），未产出任何资产；本版本内容与 0.6.0 相同，仅修正该依赖不一致。
