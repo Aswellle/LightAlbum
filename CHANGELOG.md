@@ -5,6 +5,16 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.7.1] — 2026-12-05
+
+> 注：**0.7.0 未发布** —— Linux AppImage 在 linuxdeploy 依赖扫描阶段失败（找不到 Sharp 内置的 `libvips-cpp.so`），未产出任何资产；本版本内容与 0.7.0 相同，仅修复 Linux AppImage 打包。
+
+### Linux AppImage 打包修复
+
+#### Fixed
+
+- **linuxdeploy 找不到 Sharp 内置的 libvips** —— AppImage 打包会遍历 AppDir 中的 ELF，`sharp` 自带的 `libvips-cpp.so` 不在动态链接器搜索路径中，导致 linuxdeploy 失败而 deb/rpm 正常。构建 Linux 包时把 `src-tauri/binaries/sharp/vendor/lib` 加入 `LD_LIBRARY_PATH`，让依赖扫描能解析并部署该库。`.github/workflows/release.yml`
+
 ## [0.7.0] — 2026-12-05
 
 ### HEIC / 相机 RAW 与大图预览
