@@ -29,6 +29,7 @@ import { AlbumView } from '@/components/album/AlbumView'
 import { PrivateAlbumView } from '@/components/album/PrivateAlbum'
 import { TrashView } from '@/components/trash/TrashView'
 import { SettingsPage } from '@/components/settings/SettingsPage'
+import { PrivateAlbumAddDialog } from '@/components/album/PrivateAlbumAddDialog'
 import {
   useUiStore,
   selectCurrentView,
@@ -314,6 +315,8 @@ export function AppShell() {
       <AnimatePresence>
         {isSettingsOpen && <SettingsPage key="settings-page" onClose={() => setIsSettingsOpen(false)} />}
       </AnimatePresence>
+
+      <PrivateAlbumAddDialog />
     </div>
   )
 }
