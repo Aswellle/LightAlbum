@@ -96,6 +96,17 @@ pub fn ensure_photos_access(
     Ok(())
 }
 
+/// 相册是否为私密相册（不存在时按公开处理）。
+pub fn is_private_album(conn: &Connection, album_id: &str) -> bool {
+    conn.query_row(
+        "SELECT COALESCE(is_private, 0) FROM albums WHERE id = ?1",
+        [album_id],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|value| value != 0)
+    .unwrap_or(false)
+}
+
 /// `album_photos_list` 的相册级校验：私密相册必须携带绑定该相册的 token。
 pub fn ensure_album_access(
     conn: &Connection,
@@ -103,13 +114,7 @@ pub fn ensure_album_access(
     album_id: &str,
     token: Option<&str>,
 ) -> Result<()> {
-    let is_private: bool = conn
-        .query_row(
-            "SELECT COALESCE(is_private, 0) FROM albums WHERE id = ?1",
-            [album_id],
-            |row| row.get(0),
-        )
-        .unwrap_or(false);
+    let is_private = is_private_album(conn, album_id);
 
     if !is_private {
         return Ok(());

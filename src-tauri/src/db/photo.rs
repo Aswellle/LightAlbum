@@ -257,8 +257,10 @@ pub fn update_metadata(conn: &Connection, file_path: &str, p: &NewPhoto) -> Resu
             gps_lat = ?7, gps_lng = ?8,
             camera_make = ?9, camera_model = ?10, lens_model = ?11,
             focal_length = ?12, aperture = ?13, shutter_speed = ?14,
-            iso = ?15, exposure_comp = ?16
-           WHERE file_path = ?17 AND is_deleted = 0"#,
+            iso = ?15, exposure_comp = ?16,
+            thumbnail_s = NULL, thumbnail_m = NULL, thumbnail_l = NULL,
+            is_deleted = 0, deleted_at = NULL
+           WHERE file_path = ?17 AND (is_deleted = 0 OR deleted_at IS NULL)"#,
         params![
             p.file_size,
             p.file_hash,
@@ -298,8 +300,10 @@ pub fn update_metadata_batch(conn: &Connection, photos: &[NewPhoto]) -> Result<u
                 gps_lat = ?7, gps_lng = ?8,
                 camera_make = ?9, camera_model = ?10, lens_model = ?11,
                 focal_length = ?12, aperture = ?13, shutter_speed = ?14,
-                iso = ?15, exposure_comp = ?16
-               WHERE file_path = ?17 AND is_deleted = 0"#,
+                iso = ?15, exposure_comp = ?16,
+                thumbnail_s = NULL, thumbnail_m = NULL, thumbnail_l = NULL,
+                is_deleted = 0, deleted_at = NULL
+               WHERE file_path = ?17 AND (is_deleted = 0 OR deleted_at IS NULL)"#,
             params![
                 p.file_size,
                 p.file_hash,
@@ -366,7 +370,9 @@ pub fn refresh_file_stats(conn: &Connection, stats: &[(String, i64, String)]) ->
     let mut updated = 0usize;
     for (path, size, modified_at) in stats {
         let rows = tx.execute(
-            "UPDATE photos SET file_size = ?1, modified_at = ?2 WHERE file_path = ?3 AND is_deleted = 0",
+            "UPDATE photos SET file_size = ?1, modified_at = ?2, \
+                    is_deleted = 0, deleted_at = NULL \
+             WHERE file_path = ?3 AND (is_deleted = 0 OR deleted_at IS NULL)",
             params![size, modified_at, path],
         )?;
         updated += rows;
@@ -451,8 +457,13 @@ pub fn update_thumbnails(
     thumb_m: Option<&str>,
     thumb_l: Option<&str>,
 ) -> Result<()> {
+    // 懒更新一次只填一档；COALESCE 避免把另外两档已有路径覆盖成 NULL。
     conn.execute(
-        "UPDATE photos SET thumbnail_s = ?1, thumbnail_m = ?2, thumbnail_l = ?3 WHERE id = ?4",
+        "UPDATE photos SET \
+            thumbnail_s = COALESCE(?1, thumbnail_s), \
+            thumbnail_m = COALESCE(?2, thumbnail_m), \
+            thumbnail_l = COALESCE(?3, thumbnail_l) \
+         WHERE id = ?4",
         params![thumb_s, thumb_m, thumb_l, id],
     )?;
     Ok(())
@@ -555,6 +566,14 @@ pub fn mark_missing(conn: &Connection, file_path: &str) -> Result<()> {
 //  游标分页查询（F-05：SELECT 改为精确投影）
 // ─────────────────────────────────────────────────────────
 
+/// 转义 LIKE 模式中的通配符，避免用户输入的 `%`/`_` 变成通配符。
+fn escape_like(input: &str) -> String {
+    input
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
 pub fn query_paged(
     conn: &Connection,
     filter: &PhotoFilter,
@@ -594,6 +613,17 @@ pub fn query_paged(
         conds.push(format!("p.format = ?{}", bind.len()));
     }
 
+    if let Some(ref text) = filter.text {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            bind.push(Box::new(format!("%{}%", escape_like(trimmed))));
+            conds.push(format!(
+                "COALESCE(p.search_text, p.file_name) LIKE ?{} ESCAPE '\\'",
+                bind.len()
+            ));
+        }
+    }
+
     if let Some(ref from) = filter.date_from {
         bind.push(Box::new(from.clone()));
         conds.push(format!("p.created_at >= ?{}", bind.len()));
@@ -615,18 +645,18 @@ pub fn query_paged(
             bind.len()
         )
     } else {
-        // PrivateAlbum 修复：
-        // 当不是在查看某个特定相册（album_id = None）时，
-        // 排除属于私密相册（albums.is_private = 1）的照片。
-        // 这确保私密相册内的照片在「所有照片」「收藏」「文件夹」等常规视图中不可见。
-        //
-        // 实现：NOT EXISTS 子查询
-        //   对每张照片，检查是否存在对应的 album_photos 记录，
-        //   且该记录关联的相册 is_private = 1。
-        //   使用 COALESCE(a.is_private, 0) 保证向下兼容（旧数据库无此列时默认 0）。
-        //
-        // 注意：回收站视图（is_deleted = true）不需要此过滤，
-        //   但加上也无害（回收站中的私密相册照片同样不应在回收站泄漏）。
+        String::new()
+    };
+
+    // PrivateAlbum 修复：
+    // 除非当前查询已通过私密相册授权（filter.include_private = true），
+    // 否则排除属于任何私密相册的照片。这不仅覆盖「所有照片」「收藏」
+    // 「文件夹」「回收站」等无相册视图，也覆盖公开相册视图 —— 同一张照片
+    // 可能同时属于公开相册与私密相册，不能从公开相册侧泄漏。
+    //
+    // include_private 由 photos_list 在 ensure_album_access 之后按数据库
+    // 状态覆盖，前端传入的值不会被信任。
+    if !filter.include_private {
         conds.push(
             "NOT EXISTS (\
                 SELECT 1 FROM album_photos ap_priv \
@@ -636,8 +666,7 @@ pub fn query_paged(
             )"
             .into(),
         );
-        String::new()
-    };
+    }
 
     let where_base = format!("WHERE {}", conds.join(" AND "));
 

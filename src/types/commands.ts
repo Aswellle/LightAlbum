@@ -58,18 +58,18 @@ export interface IpcCommands {
   photos_get_batch:   (args: { ids: string[]; sessionToken?: string }) => PhotoThumb[]
 
   // ── 照片修改 ──
-  photos_update:      (args: { id: string; params: PhotoUpdateParams }) => Photo
-  photos_delete:      (args: { ids: string[] }) => void
-  photos_restore:     (args: { ids: string[] }) => void
+  photos_update:      (args: { id: string; params: PhotoUpdateParams; sessionToken?: string }) => Photo
+  photos_delete:      (args: { ids: string[]; sessionToken?: string }) => void
+  photos_restore:     (args: { ids: string[]; sessionToken?: string }) => void
   /** 永久删除（同时删除磁盘原文件）*/
-  photos_purge:       (args: { ids: string[] }) => void
+  photos_purge:       (args: { ids: string[]; sessionToken?: string }) => void
   /** v2 新增：仅从程序清除（不删磁盘文件）*/
-  photos_purge_data:  (args: { ids: string[] }) => void
-  photos_favorite:    (args: { id: string; value: boolean }) => void
+  photos_purge_data:  (args: { ids: string[]; sessionToken?: string }) => void
+  photos_favorite:    (args: { id: string; value: boolean; sessionToken?: string }) => void
   /** Phase-D：批量切换收藏，原子写一条 undo_log，支持 Ctrl+Z 回滚整批操作 */
-  photos_favorite_batch: (args: { ids: string[]; value: boolean }) => void
+  photos_favorite_batch: (args: { ids: string[]; value: boolean; sessionToken?: string }) => void
   /** 在系统文件管理器中定位该照片的原始文件（Windows：资源管理器）*/
-  photos_reveal:      (args: { photoId: string }) => void
+  photos_reveal:      (args: { photoId: string; sessionToken?: string }) => void
   /** 导出（另存/转换）所选照片，结果汇总见 ExportSummary */
   photos_export:      (args: {
     photoIds: string[]
@@ -77,6 +77,7 @@ export interface IpcCommands {
     format:   'auto' | 'jpeg' | 'png'
     quality?: number
     maxDim?:  number
+    sessionToken?: string
   }) => ExportSummary
 
   // ── 搜索 ──
@@ -85,8 +86,8 @@ export interface IpcCommands {
   search_stats:       () => LibraryStats
 
   // ── 缩略图 ──
-  thumbnail_get_path: (args: { photoId: string; size: ThumbSize }) => string | null
-  thumbnail_request:  (args: { photoIds: string[]; size: ThumbSize; priority?: 'high' | 'normal' }) => void
+  thumbnail_get_path: (args: { photoId: string; size: ThumbSize; sessionToken?: string }) => string | null
+  thumbnail_request:  (args: { photoIds: string[]; size: ThumbSize; priority?: 'high' | 'normal'; sessionToken?: string }) => void
 
   // ── 相册 ──
   albums_list:        () => AlbumSummary[]
@@ -95,16 +96,16 @@ export interface IpcCommands {
   albums_get:         (args: { id: string }) => Album
   albums_create:      (args: { name: string; description?: string }) => Album
   /** CQ-H5: typed params replace open-ended Record spread */
-  albums_update:      (args: AlbumUpdateParams) => Album
-  albums_delete:      (args: { id: string }) => void
+  albums_update:      (args: AlbumUpdateParams & { sessionToken?: string }) => Album
+  albums_delete:      (args: { id: string; sessionToken?: string }) => void
   album_photos_list:  (args: { albumId: string; cursor?: string; limit?: number; sessionToken?: string }) => PhotoPage
-  album_photos_add:   (args: { albumId: string; photoIds: string[] }) => void
-  album_photos_remove:(args: { albumId: string; photoIds: string[] }) => void
-  album_photos_reorder:(args: { albumId: string; orderedPhotoIds: string[] }) => void
+  album_photos_add:   (args: { albumId: string; photoIds: string[]; sessionToken?: string }) => void
+  album_photos_remove:(args: { albumId: string; photoIds: string[]; sessionToken?: string }) => void
+  album_photos_reorder:(args: { albumId: string; orderedPhotoIds: string[]; sessionToken?: string }) => void
   /** v2 新增：创建私密相册 */
   album_create_private:(args: { name: string; password: string }) => Album
   /** v2 新增：设置/取消私密状态 */
-  album_set_private:  (args: { id: string; isPrivate: boolean; password?: string }) => Album
+  album_set_private:  (args: { id: string; isPrivate: boolean; password?: string; sessionToken?: string }) => Album
   /** v2 新增；SEC-H3：成功返回 HMAC session token，失败/未设置密码返回 null */
   album_verify_password:(args: { id: string; password: string }) => string | null
   /** SEC-H3 新增：检查 token 是否仍有效（未过期且绑定相册匹配）*/
@@ -121,9 +122,9 @@ export interface IpcCommands {
   tags_list:          () => Tag[]
   tags_create:        (args: { name: string; color: string }) => Tag
   tags_delete:        (args: { id: string }) => void
-  photo_tags_get:     (args: { photoId: string }) => Tag[]
-  photo_tags_add:     (args: { photoId: string; tagIds: string[] }) => void
-  photo_tags_remove:  (args: { photoId: string; tagIds: string[] }) => void
+  photo_tags_get:     (args: { photoId: string; sessionToken?: string }) => Tag[]
+  photo_tags_add:     (args: { photoId: string; tagIds: string[]; sessionToken?: string }) => void
+  photo_tags_remove:  (args: { photoId: string; tagIds: string[]; sessionToken?: string }) => void
 
   // ── 撤销 ──
   undo_last: () => { undoId: number; action: string; reversed: boolean; detail: string }

@@ -82,12 +82,14 @@ enum Outcome {
 /// - `quality`：JPEG 质量 1-100（PNG 忽略）
 /// - `max_dim`：最长边上限（等比、不放大；None 保持原尺寸）
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn photos_export(
     photo_ids: Vec<String>,
     dest_dir: String,
     format: String,
     quality: Option<u32>,
     max_dim: Option<u32>,
+    session_token: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ExportSummary, AppError> {
@@ -115,6 +117,17 @@ pub async fn photos_export(
             failed: 0,
             failures: Vec::new(),
         });
+    }
+
+    // SEC-H3: 导出会把原图/转码结果写到任意目标目录，私密相册照片必须先授权。
+    {
+        let conn = state.conn()?;
+        crate::auth::access::ensure_photos_access(
+            &conn,
+            state.hmac_secret.as_slice(),
+            &photo_ids,
+            session_token.as_deref(),
+        )?;
     }
 
     // 目标目录：侧车只负责写文件，父目录由调用方保证

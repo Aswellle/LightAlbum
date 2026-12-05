@@ -21,9 +21,9 @@ use crate::error::AppError;
 use crate::state::{AppState, FailedAttempts};
 use tauri::State;
 
-/// bcrypt work factor — 10 在现代桌面 CPU 上约 100ms，安全性与响应速度的合理折中。
+/// bcrypt work factor — 12 与 ADR-004 修订版一致（现代桌面 CPU 上约 300ms）。
 /// 不得低于 10，OWASP 建议桌面应用使用 10-12。
-const BCRYPT_COST: u32 = 10;
+const BCRYPT_COST: u32 = 12;
 /// SEC-C1: 开始指数退避的失败次数阈值（3 次后开始锁定）
 const BACKOFF_THRESHOLD: u32 = 3;
 /// SEC-C1: 最长锁定时间（5 分钟）
@@ -119,8 +119,23 @@ pub async fn album_set_private(
     id: String,
     is_private: bool,
     password: Option<String>,
+    session_token: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Album, AppError> {
+    // SEC-H3: 已加密的相册在修改私密状态或重置密码前必须先解锁，
+    // 否则任何拿到相册 ID 的调用方都能清空/覆盖密码。
+    {
+        let conn = state.conn()?;
+        if crate::auth::access::is_private_album(&conn, &id) {
+            crate::auth::access::ensure_album_access(
+                &conn,
+                state.hmac_secret.as_slice(),
+                &id,
+                session_token.as_deref(),
+            )?;
+        }
+    }
+
     let password_hash = if is_private {
         match password {
             Some(pw) => {
@@ -232,8 +247,19 @@ pub async fn albums_update(
     description: Option<String>,
     cover_photo_id: Option<Option<String>>,
     sort_order: Option<i32>,
+    session_token: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Album, AppError> {
+    // SEC-H3: 私密相册的元数据修改需要先解锁。
+    {
+        let conn = state.conn()?;
+        crate::auth::access::ensure_album_access(
+            &conn,
+            state.hmac_secret.as_slice(),
+            &id,
+            session_token.as_deref(),
+        )?;
+    }
     let params_in = UpdateAlbumParams {
         name,
         description,
@@ -245,7 +271,21 @@ pub async fn albums_update(
 
 /// Delete an album and all its photo associations. The photos themselves are not deleted.
 #[tauri::command]
-pub async fn albums_delete(id: String, state: State<'_, AppState>) -> Result<(), AppError> {
+pub async fn albums_delete(
+    id: String,
+    session_token: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    // SEC-H3: 删除私密相册需要先解锁，避免绕过密码移除整个相册。
+    {
+        let conn = state.conn()?;
+        crate::auth::access::ensure_album_access(
+            &conn,
+            state.hmac_secret.as_slice(),
+            &id,
+            session_token.as_deref(),
+        )?;
+    }
     state.albums.delete(&id)
 }
 
@@ -281,10 +321,21 @@ pub async fn album_photos_list(
 pub async fn album_photos_add(
     album_id: String,
     photo_ids: Vec<String>,
+    session_token: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
     if photo_ids.is_empty() {
         return Ok(());
+    }
+    // SEC-H3: 向私密相册添加照片需要先解锁。
+    {
+        let conn = state.conn()?;
+        crate::auth::access::ensure_album_access(
+            &conn,
+            state.hmac_secret.as_slice(),
+            &album_id,
+            session_token.as_deref(),
+        )?;
     }
     state.albums.add_photos(&album_id, &photo_ids)?;
 
@@ -320,8 +371,19 @@ pub async fn album_photos_add(
 pub async fn album_photos_remove(
     album_id: String,
     photo_ids: Vec<String>,
+    session_token: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
+    // SEC-H3: 从私密相册移出照片需要先解锁。
+    {
+        let conn = state.conn()?;
+        crate::auth::access::ensure_album_access(
+            &conn,
+            state.hmac_secret.as_slice(),
+            &album_id,
+            session_token.as_deref(),
+        )?;
+    }
     state.albums.remove_photos(&album_id, &photo_ids)
 }
 
@@ -331,7 +393,18 @@ pub async fn album_photos_remove(
 pub async fn album_photos_reorder(
     album_id: String,
     ordered_photo_ids: Vec<String>,
+    session_token: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
+    // SEC-H3: 重排私密相册内的照片需要先解锁。
+    {
+        let conn = state.conn()?;
+        crate::auth::access::ensure_album_access(
+            &conn,
+            state.hmac_secret.as_slice(),
+            &album_id,
+            session_token.as_deref(),
+        )?;
+    }
     state.albums.reorder_photos(&album_id, &ordered_photo_ids)
 }

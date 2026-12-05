@@ -3,8 +3,11 @@ use light_album_lib::auth::access::{
     ensure_album_access, ensure_photo_access, ensure_photos_access,
 };
 use light_album_lib::auth::session::generate_token;
-use light_album_lib::db::photo::{self, NewPhoto};
+use light_album_lib::db::album;
+use light_album_lib::db::photo::{self, query_paged, NewPhoto};
 use light_album_lib::db::schema;
+use light_album_lib::db::search::{library_stats, search, suggestions, SearchQuery};
+use light_album_lib::query::filter::PhotoFilter;
 use rusqlite::{params, Connection};
 use tempfile::tempdir;
 
@@ -124,4 +127,97 @@ fn test_private_photo_requires_album_token() {
         &private_id,
         Some(&other_token),
     ));
+}
+
+#[test]
+fn test_private_photos_are_excluded_from_global_search_and_stats() {
+    let (_dir, conn, private_id, _public_id) = setup();
+
+    // 文本搜索：私密照片不可见，公开照片正常返回。
+    let private_page = search(
+        &conn,
+        &SearchQuery {
+            text: Some("private".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(private_page.total, 0);
+    assert!(private_page.items.is_empty());
+
+    let public_page = search(
+        &conn,
+        &SearchQuery {
+            text: Some("public".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(public_page.total, 1);
+
+    // 标签视图同样不能泄漏私密照片。
+    conn.execute(
+        "INSERT INTO tags (id, name, color) VALUES ('tag-1', 'secret', '#fff')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO photo_tags (photo_id, tag_id) VALUES (?1, 'tag-1')",
+        [&private_id],
+    )
+    .unwrap();
+    let tag_page = search(
+        &conn,
+        &SearchQuery {
+            tag_ids: Some(vec!["tag-1".into()]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(tag_page.total, 0);
+
+    // 自动补全与库统计不应暴露私密照片的文件名/数量。
+    let suggestions = suggestions(&conn, "private", 10).unwrap();
+    assert!(suggestions.file_names.is_empty());
+    let stats = library_stats(&conn).unwrap();
+    assert_eq!(stats.total_photos, 1);
+}
+
+#[test]
+fn test_public_album_does_not_expose_photo_that_is_also_private() {
+    let (_dir, conn, private_id, public_id) = setup();
+
+    // 同一张私密照片同时加入公开相册：从公开相册侧也不能看到它。
+    conn.execute(
+        "INSERT INTO album_photos (album_id, photo_id) VALUES ('album-public', ?1)",
+        [&private_id],
+    )
+    .unwrap();
+
+    let public_filter = PhotoFilter {
+        album_id: Some("album-public".into()),
+        ..Default::default()
+    };
+    let page = query_paged(&conn, &public_filter, None, 100).unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].id, public_id);
+
+    // 私密相册视图（已授权）仍然能看到自己的照片。
+    let private_filter = PhotoFilter {
+        album_id: Some("album-private".into()),
+        include_private: true,
+        ..Default::default()
+    };
+    let page = query_paged(&conn, &private_filter, None, 100).unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0].id, private_id);
+
+    // album_photos_list 使用独立的 list_photos SQL，同样不能从公开相册泄漏。
+    let page = album::list_photos(&conn, "album-public", None, 100).unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0].id, public_id);
+    let page = album::list_photos(&conn, "album-private", None, 100).unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0].id, private_id);
 }

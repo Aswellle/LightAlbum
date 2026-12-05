@@ -375,8 +375,24 @@ pub fn list_photos(
         String::new()
     };
 
+    // 公开相册视图必须排除同时属于私密相册的照片；私密相册视图
+    // （调用方已通过 ensure_album_access 校验 token）可以看到自己的照片。
+    let privacy_clause = "\
+        AND ( \
+            EXISTS (SELECT 1 FROM albums a_req WHERE a_req.id = ?1 AND a_req.is_private = 1) \
+            OR NOT EXISTS ( \
+                SELECT 1 FROM album_photos ap_priv \
+                INNER JOIN albums a_priv ON ap_priv.album_id = a_priv.id \
+                WHERE ap_priv.photo_id = p.id AND COALESCE(a_priv.is_private, 0) = 1 \
+            ) \
+        )";
+
     let total: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM album_photos WHERE album_id = ?1",
+        &format!(
+            "SELECT COUNT(*) FROM album_photos ap \
+             INNER JOIN photos p ON p.id = ap.photo_id \
+             WHERE ap.album_id = ?1 AND p.is_deleted = 0 {privacy_clause}"
+        ),
         params![album_id],
         |row| row.get(0),
     )?;
@@ -385,6 +401,7 @@ pub fn list_photos(
         "SELECT {PHOTO_THUMB_SELECT} FROM photos p \
          INNER JOIN album_photos ap ON p.id = ap.photo_id \
          WHERE ap.album_id = ?1 AND p.is_deleted = 0 \
+         {privacy_clause} \
          {cursor_clause} \
          ORDER BY ap.sort_order ASC LIMIT ?2"
     );

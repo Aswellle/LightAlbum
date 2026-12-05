@@ -1,5 +1,5 @@
 //! PhotoRepository 集成测试 — 使用 tempfile 隔离数据库
-use light_album_lib::db::photo::NewPhoto;
+use light_album_lib::db::photo::{self, NewPhoto};
 use light_album_lib::db::{schema, PhotoRepository, SqlitePhotoRepository};
 use light_album_lib::query::filter::PhotoFilter;
 use r2d2_sqlite::SqliteConnectionManager;
@@ -94,6 +94,116 @@ fn test_cursor_pagination() {
         .unwrap();
     assert_eq!(page2.items.len(), 2);
     assert!(page2.next_cursor.is_none());
+}
+
+#[test]
+fn test_reappeared_missing_file_is_reactivated_but_user_delete_is_not() {
+    let (_dir, repo, pool) = make_repo();
+    repo.insert_batch(&[
+        sample_photo("/photos/reappear.jpg"),
+        sample_photo("/photos/user-deleted.jpg"),
+    ])
+    .unwrap();
+
+    let (reappear_id, user_deleted_id) = {
+        let conn = pool.get().unwrap();
+        let reappear: String = conn
+            .query_row(
+                "SELECT id FROM photos WHERE file_path = '/photos/reappear.jpg'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let deleted: String = conn
+            .query_row(
+                "SELECT id FROM photos WHERE file_path = '/photos/user-deleted.jpg'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        // watcher 因文件暂时消失标记缺失（deleted_at = NULL）
+        photo::mark_missing(&conn, "/photos/reappear.jpg").unwrap();
+        // 用户主动删除（deleted_at 非 NULL）
+        repo.soft_delete(&[deleted.clone()]).unwrap();
+        (reappear, deleted)
+    };
+
+    assert_eq!(
+        repo.list(&PhotoFilter::default(), None, 10).unwrap().total,
+        0
+    );
+
+    // 文件重新出现：stat 刷新应把「缺失」行重新激活。
+    {
+        let conn = pool.get().unwrap();
+        photo::refresh_file_stats(
+            &conn,
+            &[(
+                "/photos/reappear.jpg".into(),
+                1024,
+                "2024-01-01T00:00:00Z".into(),
+            )],
+        )
+        .unwrap();
+        // 用户删除的行即使被扫描看到，也不能复活。
+        photo::refresh_file_stats(
+            &conn,
+            &[(
+                "/photos/user-deleted.jpg".into(),
+                1024,
+                "2024-01-01T00:00:00Z".into(),
+            )],
+        )
+        .unwrap();
+    }
+
+    let page = repo.list(&PhotoFilter::default(), None, 10).unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0].id, reappear_id);
+    assert_ne!(page.items[0].id, user_deleted_id);
+}
+
+#[test]
+fn test_lazy_thumbnail_update_preserves_other_sizes() {
+    let (_dir, repo, pool) = make_repo();
+    repo.insert_batch(&[sample_photo("/photos/a.jpg")]).unwrap();
+
+    let conn = pool.get().unwrap();
+    let id: String = conn
+        .query_row("SELECT id FROM photos LIMIT 1", [], |row| row.get(0))
+        .unwrap();
+
+    photo::update_thumbnails(&conn, &id, Some("/thumbs/a.s.webp"), None, None).unwrap();
+    photo::update_thumbnails(&conn, &id, None, Some("/thumbs/a.m.webp"), None).unwrap();
+
+    let photo = photo::get_by_id(&conn, &id).unwrap().unwrap();
+    assert_eq!(photo.thumbnail_s.as_deref(), Some("/thumbs/a.s.webp"));
+    assert_eq!(photo.thumbnail_m.as_deref(), Some("/thumbs/a.m.webp"));
+}
+
+#[test]
+fn test_text_filter_matches_file_name() {
+    let (_dir, repo, _pool) = make_repo();
+    let mut beach = sample_photo("/photos/beach.jpg");
+    beach.file_name = "beach.jpg".into();
+    let mut mountain = sample_photo("/photos/mountain.jpg");
+    mountain.file_name = "mountain.jpg".into();
+    repo.insert_batch(&[beach, mountain]).unwrap();
+
+    let filter = PhotoFilter {
+        text: Some("beach".into()),
+        ..Default::default()
+    };
+    let page = repo.list(&filter, None, 10).unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0].file_name, "beach.jpg");
+
+    let none = PhotoFilter {
+        text: Some("100%".into()),
+        ..Default::default()
+    };
+    assert_eq!(repo.list(&none, None, 10).unwrap().total, 0);
 }
 
 #[test]
