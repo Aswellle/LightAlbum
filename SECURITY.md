@@ -38,10 +38,18 @@ opt-out.
 
 ## Known Limitations
 
-- `assetProtocol.scope` is currently broad (`**`) because LightAlbum can index
-  any user-selected folder and Tauri v2 does not expose a runtime asset-scope
-  mutator without the `persisted-scope` plugin. A production CSP is enforced to
-  reduce script-injection paths; a per-library asset allowlist is planned.
+- `assetProtocol.scope` starts empty and is rebuilt from the local library at
+  each startup: the thumbnail cache, watched library roots (recursive), and
+  each photo's parent folder. Files outside those roots return HTTP 403 from
+  the asset protocol. On Linux, `<audio>`/`<video>` playback through GStreamer
+  is not covered by this scope (LightAlbum only displays images).
+- `cargo audit` reports one allowed warning: `chrono 0.4.45` is marked
+  unmaintained (RUSTSEC-2026-0543). It is pulled by `rawler 0.8` (the latest
+  release) for camera RAW metadata, so it cannot be removed without replacing
+  RAW preview support. LightAlbum only uses it for UTC timestamps; no untrusted
+  date arithmetic is exposed. The remaining audit warnings were removed by
+  updating `bitstream-io`, `pin-project-lite`, `rand`, and `chacha20`, and by
+  disabling the unused native AVIF encoder (`ravif`/`rav1e`).
 - Dependency advisories in development-only tooling (ESLint/Vitest/jsdom) are
   tracked separately from shipped runtime dependencies.
 

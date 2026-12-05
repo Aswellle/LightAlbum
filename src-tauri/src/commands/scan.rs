@@ -130,6 +130,9 @@ pub async fn import_scan(
     // F-03：向 watcher 动态注册新文件夹
     state.register_watch(&folder);
 
+    // 新增图库根目录立即获得 asset 协议访问权，无需等待下次启动。
+    crate::asset_scope::allow_folder(&app, &folder);
+
     let task_id = Uuid::new_v4().to_string();
 
     {

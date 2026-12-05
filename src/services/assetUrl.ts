@@ -13,7 +13,9 @@
  *   使用 Tauri 官方 convertFileSrc() API 将路径转换为 asset 协议 URL：
  *   - Windows (WebView2): http://asset.localhost/C%3A%2F.../file.webp
  *   - macOS/Linux (WKWebView): asset://localhost/.../file.webp
- *   该协议由 tauri.conf.json assetProtocol.enable=true 开启，scope=["**"] 允许所有路径。
+ *   该协议由 tauri.conf.json assetProtocol.enable=true 开启。scope 默认为空，
+ *   应用启动时按图库内容（缩略图目录、监听文件夹、照片所在文件夹）动态授权，
+ *   图库之外的路径会被 asset 协议以 403 拒绝。
  *
  * 使用方式：
  *   import { toAssetUrl } from '@/services/assetUrl'
