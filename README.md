@@ -53,6 +53,8 @@ LightAlbum 把你已有的文件夹当作图库本体。它递归索引目录、
 - **实时同步**：文件系统监听带 500ms 合并窗口，新增 / 修改 / 删除都会反映到当前视图。
 - **格式覆盖**：`JPEG` `PNG` `WebP` `AVIF` `TIFF` `BMP` `HEIC` `HEIF`，以及 `CR2` `CR3` `NEF` `ARW` `DNG` `ORF` `RW2` `RAF`。
 - **增量扫描**：路径 + 修改时间 + 文件大小做初筛，只对候选文件计算 xxHash64 确认内容；哈希未变的文件只刷新大小/时间，不重新索引。指纹同时用于缩略图寻址，内容相同的文件共用同一组缩略图。
+- **缺失可恢复**：扫描时暂时找不到的文件标记为缺失，重新出现会自动回到图库；只有用户主动删除的照片才进入 30 天回收站清理。文件内容变化后会清空旧缩略图并重新生成。
+- **方向纠正**：原生图片与相机 RAW 内嵌预览都会应用 EXIF Orientation，手机竖拍照片的缩略图不再横躺。
 
 #### 浏览与预览
 
@@ -76,7 +78,14 @@ LightAlbum 把你已有的文件夹当作图库本体。它递归索引目录、
 - 密码以 **bcrypt**（cost 12）哈希存储，磁盘上没有明文。
 - 解锁后颁发 **HMAC-SHA256** 签名、绑定相册、有效期 1 小时的会话令牌。
 - 后端在照片列表、按 ID 读取、缩略图、标签与修改操作上校验令牌；离开相册即丢弃，令牌过期自动重新上锁。
+- 未解锁时不返回描述、封面与照片数量；全局搜索、搜索建议、统计数字、文件夹计数与公开相册查询都会排除私密照片。
+- 在网格右键菜单把照片加入私密相册时直接弹出密码框；会话过期会回到密码步骤，不需要先切换到批量操作栏。
 - 连续失败 3 次后按指数退避锁定，最长 5 分钟。
+
+#### 安全与隐私
+
+- **生产内容安全策略** —— 正式版限制脚本、样式、图片与连接来源，降低脚本注入风险。
+- **asset 协议按图库授权** —— 启动时只授权缩略图目录、监听中的图库根目录与照片所在文件夹；图库外的文件由协议直接拒绝，不再允许读取整块磁盘。
 
 #### 可恢复性
 
@@ -150,7 +159,7 @@ src/
 ├─ app/            应用根、Provider、视图路由
 ├─ components/     按功能分组的 UI（grid / preview / album / layout / settings / trash）
 ├─ hooks/          数据协调、虚拟化布局、缩略图、键盘快捷键
-├─ stores/         Zustand：照片、集合、选择、布局、预览、UI
+├─ stores/         Zustand：实体、集合、选择、布局、私密会话、UI
 ├─ services/       IPC 封装、事件总线、缩略图调度
 ├─ data/           查询键工厂、事件路由器
 ├─ types/          IPC 契约、事件表、筛选与布局类型
@@ -204,7 +213,7 @@ cd sidecar && npm ci && node scripts/bundle.js && cd ..
 pnpm tauri dev
 ```
 
-`pnpm tauri build` 之前必须先完成第 2 步——sidecar 二进制通过 `externalBin` 打进安装包，不会自动构建。
+`pnpm tauri build` 之前必须先完成第 2 步——sidecar 二进制通过 `externalBin` 打进安装包，不会自动构建。脚本还会把 Sharp 原生运行时写到 `src-tauri/binaries/sharp`；`tauri.conf.json` 通过 `bundle.resources` 打包它，资源目录与可执行文件不同级时由应用启动时暂存到 sidecar 旁边。
 
 数据目录：
 
@@ -227,6 +236,7 @@ pnpm tauri dev
 | `cd src-tauri && cargo test` | Rust 单元与集成测试 |
 | `cd src-tauri && cargo bench --bench scan_throughput` | 扫描与分页查询基准 |
 | `cd sidecar && node test/smoke.js` | sidecar 冒烟测试 |
+| `gh workflow run release-rehearsal.yml --ref main` | 发版前三平台构建演练（不创建 tag / Release） |
 
 ### 参与贡献
 
@@ -276,6 +286,8 @@ It fills the gap between two unsatisfying options: a file manager that doesn't u
 - **Live sync** — a file watcher with a 500 ms coalescing window reflects adds, edits, and deletes in the current view.
 - **Format coverage** — `JPEG` `PNG` `WebP` `AVIF` `TIFF` `BMP` `HEIC` `HEIF`, plus `CR2` `CR3` `NEF` `ARW` `DNG` `ORF` `RW2` `RAF`.
 - **Incremental scans** — path + mtime + size shortlist candidates, and an xxHash64 check confirms whether the bytes really changed; unchanged files only get refreshed stat columns. The same fingerprint addresses thumbnails, so byte-identical files share one set.
+- **Missing files recover** — a file that is temporarily absent is marked missing and returns automatically when it reappears; only user-deleted photos enter the 30-day trash purge. A content change clears the old thumbnails and regenerates them.
+- **Orientation correction** — native images and embedded RAW previews apply EXIF Orientation, so portrait phone photos no longer show sideways thumbnails.
 
 #### Browsing & preview
 
@@ -299,7 +311,14 @@ It fills the gap between two unsatisfying options: a file manager that doesn't u
 - Passwords are stored as **bcrypt** hashes (cost 12) — no plaintext on disk.
 - Unlocking issues an **HMAC-SHA256** signed session token, bound to that album, valid for one hour.
 - The backend validates the token on photo lists, by-ID reads, thumbnails, tags, and mutations; the token is dropped on leaving the album, and expiry re-locks the UI.
+- While locked, description, cover, and photo count are withheld; global search, suggestions, stats, folder counts, and public-album queries all exclude private photos.
+- Adding photos to a private album from the grid context menu opens a password dialog directly; an expired session returns to the password step without a detour through the batch bar.
 - Three consecutive failures trigger exponential backoff, capped at five minutes.
+
+#### Security & privacy
+
+- **Production content security policy** — the release build restricts script, style, image, and connection sources to reduce script-injection paths.
+- **Asset protocol scoped to the library** — on startup only the thumbnail cache, watched library roots, and photo parent folders are granted; files outside the library are rejected by the protocol instead of exposing the whole disk.
 
 #### Recoverability
 
@@ -373,7 +392,7 @@ src/
 ├─ app/            App root, providers, view routing
 ├─ components/     UI grouped by feature (grid / preview / album / layout / settings / trash)
 ├─ hooks/          Data coordination, virtualization, thumbnails, keyboard
-├─ stores/         Zustand: photos, collections, selection, layout, preview, UI
+├─ stores/         Zustand: entities, collections, selection, layout, private session, UI
 ├─ services/       IPC wrappers, event bus, thumbnail scheduler
 ├─ data/           Query key factories, event router
 ├─ types/          IPC contract, event map, filter and layout types
@@ -450,6 +469,7 @@ Data directory:
 | `cd src-tauri && cargo test` | Rust unit and integration tests |
 | `cd src-tauri && cargo bench --bench scan_throughput` | Scan and pagination benchmarks |
 | `cd sidecar && node test/smoke.js` | Sidecar smoke test |
+| `gh workflow run release-rehearsal.yml --ref main` | Three-platform build rehearsal before tagging (creates no tag or Release) |
 
 ### Contributing
 
