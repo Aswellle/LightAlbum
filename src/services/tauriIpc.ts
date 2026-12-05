@@ -176,7 +176,7 @@ export const api = {
     list:    () => ipc('albums_list'),
     /** 含私密相册的完整列表（管理/私密相册入口用）*/
     listAll: () => ipc('albums_list_all'),
-    get:     (id: string) => ipc('albums_get', { id }),
+    get:     (id: string) => ipc('albums_get', { id, sessionToken: getPrivateSessionToken() }),
     create:  (name: string, description?: string) => ipc('albums_create', { name, description }),
     update:  (params: AlbumUpdateParams) =>
       ipc('albums_update', { ...params, sessionToken: getPrivateSessionToken() }),
