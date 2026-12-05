@@ -44,11 +44,19 @@ use tauri::State;
 pub async fn thumbnail_get_path(
     photo_id: String,
     size: ThumbSize,
+    session_token: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Option<String>, AppError> {
-    // 单次 conn() 完成所有 DB 操作，避免多次取连接压垮 pool
+    // 单次 conn() 完成授权校验与所有 DB 操作，避免多次取连接压垮 pool。
+    // SEC-H3: 缩略图路径会暴露私密相册照片的内容，必须先校验相册令牌。
     let (stored, file_hash, file_path) = {
         let conn = state.conn()?;
+        crate::auth::access::ensure_photo_access(
+            &conn,
+            state.hmac_secret.as_slice(),
+            &photo_id,
+            session_token.as_deref(),
+        )?;
         let photo = crate::db::photo::get_by_id(&conn, &photo_id)?;
         match photo {
             None => return Ok(None),
@@ -126,6 +134,7 @@ pub async fn thumbnail_request(
     photo_ids: Vec<String>,
     size: ThumbSize,
     priority: Option<String>,
+    session_token: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
     if photo_ids.len() > 500 {
@@ -133,7 +142,6 @@ pub async fn thumbnail_request(
             "thumbnail_request: too many photo IDs (max 500)".into(),
         ));
     }
-
     let prio = match priority.as_deref() {
         Some("high") => Priority::High,
         _ => Priority::Normal,
@@ -147,6 +155,13 @@ pub async fn thumbnail_request(
 
     if let Some(pipeline) = pipeline_opt {
         let conn = state.conn()?; // Bugfix: conn() 替代 db.lock()
+                                  // SEC-H3: 为私密相册照片生成缩略图同样需要相册会话令牌。
+        crate::auth::access::ensure_photos_access(
+            &conn,
+            state.hmac_secret.as_slice(),
+            &photo_ids,
+            session_token.as_deref(),
+        )?;
         for id in &photo_ids {
             if let Ok(Some(photo)) = crate::db::photo::get_by_id(&conn, id) {
                 // 已有目标尺寸的缩略图则跳过

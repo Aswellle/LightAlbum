@@ -58,9 +58,19 @@ pub async fn tags_delete(id: String, state: State<'_, AppState>) -> Result<(), A
 #[tauri::command]
 pub async fn photo_tags_get(
     photo_id: String,
+    session_token: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Vec<Tag>, AppError> {
-    state.tags.get_for_photo(&photo_id)
+    // SEC-H3: 标签属于照片元数据，私密相册照片必须先授权。
+    // 授权与读取复用同一个连接，避免网格滚动时每个格子多取一次连接。
+    let conn = state.conn()?;
+    crate::auth::access::ensure_photo_access(
+        &conn,
+        state.hmac_secret.as_slice(),
+        &photo_id,
+        session_token.as_deref(),
+    )?;
+    crate::db::tag::get_photo_tags(&conn, &photo_id)
 }
 
 /// 为照片添加标签（幂等，已存在的关联自动跳过）
@@ -68,6 +78,7 @@ pub async fn photo_tags_get(
 pub async fn photo_tags_add(
     photo_id: String,
     tag_ids: Vec<String>,
+    session_token: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
     if tag_ids.is_empty() {
@@ -76,7 +87,15 @@ pub async fn photo_tags_add(
     if tag_ids.len() > 50 {
         return Err(AppError::InvalidArgument("单次最多添加 50 个标签".into()));
     }
-    state.tags.add_to_photo(&photo_id, &tag_ids)
+    // SEC-H3: 修改私密相册照片的标签需要相册会话令牌。
+    let conn = state.conn()?;
+    crate::auth::access::ensure_photo_access(
+        &conn,
+        state.hmac_secret.as_slice(),
+        &photo_id,
+        session_token.as_deref(),
+    )?;
+    crate::db::tag::add_photo_tags(&conn, &photo_id, &tag_ids)
 }
 
 /// 从照片移除标签
@@ -84,10 +103,19 @@ pub async fn photo_tags_add(
 pub async fn photo_tags_remove(
     photo_id: String,
     tag_ids: Vec<String>,
+    session_token: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
     if tag_ids.is_empty() {
         return Ok(());
     }
-    state.tags.remove_from_photo(&photo_id, &tag_ids)
+    // SEC-H3: 修改私密相册照片的标签需要相册会话令牌。
+    let conn = state.conn()?;
+    crate::auth::access::ensure_photo_access(
+        &conn,
+        state.hmac_secret.as_slice(),
+        &photo_id,
+        session_token.as_deref(),
+    )?;
+    crate::db::tag::remove_photo_tags(&conn, &photo_id, &tag_ids)
 }

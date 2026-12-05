@@ -74,14 +74,16 @@ fn notify_photo_updated(
 /// return `TOKEN_REQUIRED`.
 #[tauri::command]
 pub async fn photos_list(
-    filter: PhotoFilter,
+    mut filter: PhotoFilter,
     cursor: Option<String>,
     limit: Option<u32>,
     state: State<'_, AppState>,
 ) -> Result<PhotoPage, AppError> {
     let limit = limit.unwrap_or(100).min(500);
 
-    // SEC-H3: enforce token for private albums
+    // SEC-H3: enforce token for private albums. The `include_private` flag is
+    // derived from the database after authorization, never from the caller.
+    filter.include_private = false;
     if let Some(ref album_id) = filter.album_id {
         let conn = state.conn()?;
         crate::auth::access::ensure_album_access(
@@ -90,6 +92,7 @@ pub async fn photos_list(
             album_id,
             filter.session_token.as_deref(),
         )?;
+        filter.include_private = crate::auth::access::is_private_album(&conn, album_id);
     }
 
     state.photos.list(&filter, cursor.as_deref(), limit)
@@ -158,9 +161,20 @@ pub async fn photos_get_batch(
 pub async fn photos_update(
     id: String,
     params: PhotoUpdateParams,
+    session_token: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Photo, AppError> {
+    // SEC-H3: 私密相册照片的元数据修改同样需要相册会话令牌。
+    {
+        let conn = state.conn()?;
+        crate::auth::access::ensure_photo_access(
+            &conn,
+            state.hmac_secret.as_slice(),
+            &id,
+            session_token.as_deref(),
+        )?;
+    }
     let mut fields: Vec<&str> = Vec::new();
     let mut patch = serde_json::Map::new();
 
@@ -197,9 +211,20 @@ pub async fn photos_update(
 pub async fn photos_favorite(
     id: String,
     value: bool,
+    session_token: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
+    // SEC-H3: 私密相册照片的收藏操作需要相册会话令牌。
+    {
+        let conn = state.conn()?;
+        crate::auth::access::ensure_photo_access(
+            &conn,
+            state.hmac_secret.as_slice(),
+            &id,
+            session_token.as_deref(),
+        )?;
+    }
     // Phase-A：读取操作前的旧值，记录到 undo_log
     if let Ok(Some(existing)) = state.photos.get(&id) {
         let old_value = existing.is_favorite;
@@ -244,6 +269,7 @@ pub async fn photos_favorite(
 pub async fn photos_favorite_batch(
     ids: Vec<String>,
     value: bool,
+    session_token: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
@@ -254,6 +280,16 @@ pub async fn photos_favorite_batch(
         return Err(AppError::InvalidArgument(
             "Exceeded limit of 1000 items".into(),
         ));
+    }
+    // SEC-H3: 批量收藏中只要包含私密相册照片，就必须提供对应相册的令牌。
+    {
+        let conn = state.conn()?;
+        crate::auth::access::ensure_photos_access(
+            &conn,
+            state.hmac_secret.as_slice(),
+            &ids,
+            session_token.as_deref(),
+        )?;
     }
 
     // 1. 查询所有照片当前收藏状态，构建旧值映射
@@ -289,6 +325,7 @@ pub async fn photos_favorite_batch(
 #[tauri::command]
 pub async fn photos_delete(
     ids: Vec<String>,
+    session_token: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
@@ -299,6 +336,16 @@ pub async fn photos_delete(
         return Err(AppError::InvalidArgument(
             "Exceeded limit of 1000 items".into(),
         ));
+    }
+    // SEC-H3: 私密相册照片的软删除需要相册会话令牌。
+    {
+        let conn = state.conn()?;
+        crate::auth::access::ensure_photos_access(
+            &conn,
+            state.hmac_secret.as_slice(),
+            &ids,
+            session_token.as_deref(),
+        )?;
     }
 
     // 写 undo_log：记录被删除的 id 列表，供 undo_last 恢复用
@@ -316,11 +363,22 @@ pub async fn photos_delete(
 #[tauri::command]
 pub async fn photos_restore(
     ids: Vec<String>,
+    session_token: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
     if ids.is_empty() {
         return Ok(());
+    }
+    // SEC-H3: 私密相册照片的恢复需要相册会话令牌。
+    {
+        let conn = state.conn()?;
+        crate::auth::access::ensure_photos_access(
+            &conn,
+            state.hmac_secret.as_slice(),
+            &ids,
+            session_token.as_deref(),
+        )?;
     }
     state.photos.restore(&ids)?;
     notify_library_changed(&app, &state);
@@ -336,6 +394,7 @@ pub async fn photos_restore(
 #[tauri::command]
 pub async fn photos_purge(
     ids: Vec<String>,
+    session_token: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
@@ -346,6 +405,16 @@ pub async fn photos_purge(
         return Err(AppError::InvalidArgument(
             "Exceeded limit of 1000 items".into(),
         ));
+    }
+    // SEC-H3: 永久删除会同时删除原文件，必须先通过私密相册授权。
+    {
+        let conn = state.conn()?;
+        crate::auth::access::ensure_photos_access(
+            &conn,
+            state.hmac_secret.as_slice(),
+            &ids,
+            session_token.as_deref(),
+        )?;
     }
     // Collect file paths + hashes before touching the DB; if purge fails we haven't deleted anything.
     // BUGFIX: use get_batch (single IN(...) query) instead of a per-id get() loop — avoids up to
@@ -380,6 +449,7 @@ pub async fn photos_purge(
 #[tauri::command]
 pub async fn photos_purge_data(
     ids: Vec<String>,
+    session_token: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
@@ -390,6 +460,16 @@ pub async fn photos_purge_data(
         return Err(AppError::InvalidArgument(
             "Exceeded limit of 1000 items".into(),
         ));
+    }
+    // SEC-H3: 清除私密相册照片记录同样需要相册会话令牌。
+    {
+        let conn = state.conn()?;
+        crate::auth::access::ensure_photos_access(
+            &conn,
+            state.hmac_secret.as_slice(),
+            &ids,
+            session_token.as_deref(),
+        )?;
     }
     // BUGFIX: 同 photos_purge，清除记录后也要删缩略图文件，否则同样留下孤儿文件。
     let purge_info: Vec<(String, String)> = state

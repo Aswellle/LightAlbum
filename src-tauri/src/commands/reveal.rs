@@ -27,7 +27,21 @@ use tauri::State;
 /// （前端文案：找不到该照片，可能已被移动或删除）；
 /// 无法启动文件管理器进程 → IO_ERROR。
 #[tauri::command]
-pub async fn photos_reveal(photo_id: String, state: State<'_, AppState>) -> Result<(), AppError> {
+pub async fn photos_reveal(
+    photo_id: String,
+    session_token: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    // SEC-H3: 在文件管理器中定位会暴露原图路径，私密相册照片必须先授权。
+    {
+        let conn = state.conn()?;
+        crate::auth::access::ensure_photo_access(
+            &conn,
+            state.hmac_secret.as_slice(),
+            &photo_id,
+            session_token.as_deref(),
+        )?;
+    }
     let photo = state
         .photos
         .get(&photo_id)?

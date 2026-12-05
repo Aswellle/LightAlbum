@@ -122,28 +122,32 @@ export const api = {
       ipc('photos_get', { id, sessionToken: getPrivateSessionToken() }),
     getBatch:    (ids: string[]) =>
       ipc('photos_get_batch', { ids, sessionToken: getPrivateSessionToken() }),
-    update:      (id: string, params: PhotoUpdateParams) => ipc('photos_update', { id, params }),
-    setFavorite: (id: string, value: boolean) => ipc('photos_favorite', { id, value }),
+    update:      (id: string, params: PhotoUpdateParams) =>
+      ipc('photos_update', { id, params, sessionToken: getPrivateSessionToken() }),
+    setFavorite: (id: string, value: boolean) =>
+      ipc('photos_favorite', { id, value, sessionToken: getPrivateSessionToken() }),
     delete:      (ids: string[]) => {
       notePhotoMutation()
-      return ipc('photos_delete', { ids })
+      return ipc('photos_delete', { ids, sessionToken: getPrivateSessionToken() })
     },
-    restore:     (ids: string[]) => ipc('photos_restore', { ids }),
+    restore:     (ids: string[]) =>
+      ipc('photos_restore', { ids, sessionToken: getPrivateSessionToken() }),
     /** 永久删除（同时删除磁盘原文件）*/
     purge:       (ids: string[]) => {
       notePhotoMutation()
-      return ipc('photos_purge', { ids })
+      return ipc('photos_purge', { ids, sessionToken: getPrivateSessionToken() })
     },
     /** v2 新增：仅从程序清除（不删磁盘文件）*/
     purgeData:   (ids: string[]) => {
       notePhotoMutation()
-      return ipc('photos_purge_data', { ids })
+      return ipc('photos_purge_data', { ids, sessionToken: getPrivateSessionToken() })
     },
     /** Phase-D：批量切换收藏，原子 undo_log，支持 Ctrl+Z 一次性回滚整批 */
     setFavoriteBatch: (ids: string[], value: boolean) =>
-      ipc('photos_favorite_batch', { ids, value }),
+      ipc('photos_favorite_batch', { ids, value, sessionToken: getPrivateSessionToken() }),
     /** 在系统文件管理器中定位该照片的原始文件 */
-    reveal:      (photoId: string) => ipc('photos_reveal', { photoId }),
+    reveal:      (photoId: string) =>
+      ipc('photos_reveal', { photoId, sessionToken: getPrivateSessionToken() }),
     /** 导出（另存/转换）所选照片 */
     export:      (args: {
       photoIds: string[]
@@ -151,7 +155,7 @@ export const api = {
       format:   'auto' | 'jpeg' | 'png'
       quality?: number
       maxDim?:  number
-    }) => ipc('photos_export', args),
+    }) => ipc('photos_export', { ...args, sessionToken: getPrivateSessionToken() }),
   },
 
   search: {
@@ -162,9 +166,9 @@ export const api = {
 
   thumbnails: {
     getPath: (photoId: string, size: ThumbSize) =>
-      ipc('thumbnail_get_path', { photoId, size }, { silent: true }),
+      ipc('thumbnail_get_path', { photoId, size, sessionToken: getPrivateSessionToken() }, { silent: true }),
     request: (photoIds: string[], size: ThumbSize, priority: 'high' | 'normal' = 'normal') =>
-      ipc('thumbnail_request', { photoIds, size, priority }, { silent: true }),
+      ipc('thumbnail_request', { photoIds, size, priority, sessionToken: getPrivateSessionToken() }, { silent: true }),
   },
 
   albums: {
@@ -175,19 +179,24 @@ export const api = {
     get:     (id: string) => ipc('albums_get', { id }),
     create:  (name: string, description?: string) => ipc('albums_create', { name, description }),
     update:  (params: AlbumUpdateParams) =>
-      ipc('albums_update', params),
-    delete:       (id: string) => ipc('albums_delete', { id }),
+      ipc('albums_update', { ...params, sessionToken: getPrivateSessionToken() }),
+    delete:       (id: string) =>
+      ipc('albums_delete', { id, sessionToken: getPrivateSessionToken() }),
     photos:       (albumId: string, cursor?: string, limit = 100) =>
       ipc('album_photos_list', { albumId, cursor, limit, sessionToken: getPrivateSessionToken() }),
-    addPhotos:    (albumId: string, photoIds: string[]) => ipc('album_photos_add', { albumId, photoIds }),
-    removePhotos: (albumId: string, photoIds: string[]) => ipc('album_photos_remove', { albumId, photoIds }),
-    reorder:      (albumId: string, orderedPhotoIds: string[]) => ipc('album_photos_reorder', { albumId, orderedPhotoIds }),
+    /** 私密相册需要显式传入刚验证得到的 token（相册选择器不在相册视图内）。 */
+    addPhotos:    (albumId: string, photoIds: string[], sessionToken: string | undefined = getPrivateSessionToken()) =>
+      ipc('album_photos_add', { albumId, photoIds, sessionToken }),
+    removePhotos: (albumId: string, photoIds: string[]) =>
+      ipc('album_photos_remove', { albumId, photoIds, sessionToken: getPrivateSessionToken() }),
+    reorder:      (albumId: string, orderedPhotoIds: string[]) =>
+      ipc('album_photos_reorder', { albumId, orderedPhotoIds, sessionToken: getPrivateSessionToken() }),
 
     /** v2 新增：创建私密相册（传明文密码，后端 bcrypt）*/
     createPrivate:   (name: string, password: string) => ipc('album_create_private', { name, password }),
     /** v2 新增：设置/取消私密状态 */
     setPrivate:      (id: string, isPrivate: boolean, password?: string) =>
-      ipc('album_set_private', { id, isPrivate, password }),
+      ipc('album_set_private', { id, isPrivate, password, sessionToken: getPrivateSessionToken() }),
     /** v2 新增；SEC-H3：成功返回 HMAC token，失败返回 null */
     verifyPassword:  (id: string, password: string) =>
       ipc('album_verify_password', { id, password }, { silent: true }),
@@ -202,9 +211,9 @@ export const api = {
     create:         (name: string, color: string)         => ipc('tags_create', { name, color }),
     delete:         (id: string)                          => ipc('tags_delete', { id }),
     // 网格每个格子都会读取标签角标：失败静默，避免一次滚动弹出几十个 toast。
-    getForPhoto:    (photoId: string)                     => ipc('photo_tags_get', { photoId }, { silent: true }),
-    addToPhoto:     (photoId: string, tagIds: string[])   => ipc('photo_tags_add', { photoId, tagIds }),
-    removeFromPhoto:(photoId: string, tagIds: string[])   => ipc('photo_tags_remove', { photoId, tagIds }),
+    getForPhoto:    (photoId: string)                     => ipc('photo_tags_get', { photoId, sessionToken: getPrivateSessionToken() }, { silent: true }),
+    addToPhoto:     (photoId: string, tagIds: string[])   => ipc('photo_tags_add', { photoId, tagIds, sessionToken: getPrivateSessionToken() }),
+    removeFromPhoto:(photoId: string, tagIds: string[])   => ipc('photo_tags_remove', { photoId, tagIds, sessionToken: getPrivateSessionToken() }),
   },
 
   settings: {

@@ -24,6 +24,9 @@ pub struct PhotoFilter {
     /// 按格式过滤（'jpeg', 'png', 'heic' 等）
     pub format: Option<String>,
 
+    /// 文件名/相机/标签的文本搜索（search_text 索引列，回退 file_name）。
+    pub text: Option<String>,
+
     /// 拍摄时间范围（ISO 8601 字符串）
     pub date_from: Option<String>,
     pub date_to: Option<String>,
@@ -45,4 +48,11 @@ pub struct PhotoFilter {
     /// SEC-H3: HMAC session token — required when album_id is a private album.
     /// Validated by photos_list before querying; missing/invalid token → TOKEN_REQUIRED error.
     pub session_token: Option<String>,
+
+    /// 内部标志：当前查询已通过私密相册授权，可以返回该相册的照片。
+    ///
+    /// 由 `photos_list` 在调用 `ensure_album_access` 后按数据库中的
+    /// `albums.is_private` 覆盖，绝不信任前端传入的值。
+    #[serde(default)]
+    pub include_private: bool,
 }

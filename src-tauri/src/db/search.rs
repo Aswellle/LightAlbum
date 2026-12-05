@@ -20,6 +20,25 @@ use crate::error::Result;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
+/// 非私密相册视图的通用过滤条件。
+///
+/// 私密相册照片只能通过 `photos_list(album_id=...)` + 会话令牌读取；
+/// 全局搜索、标签视图、补全建议与库统计都必须排除它们，否则会绕过
+/// `photos_list` 的 SEC-H3 检查。
+fn escape_like(input: &str) -> String {
+    input
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
+const PRIVATE_EXCLUSION: &str = "NOT EXISTS (\
+    SELECT 1 FROM album_photos ap_priv \
+    INNER JOIN albums a_priv ON ap_priv.album_id = a_priv.id \
+    WHERE ap_priv.photo_id = p.id \
+    AND COALESCE(a_priv.is_private, 0) = 1\
+)";
+
 // Phase-C：标签建议精简结构（避免循环依赖 db::tag）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -103,14 +122,14 @@ pub struct MonthCount {
 pub fn search(conn: &Connection, q: &SearchQuery) -> Result<PhotoPage> {
     let limit = q.limit.unwrap_or(200).min(1000);
 
-    let mut conds: Vec<String> = vec!["p.is_deleted = 0".into()];
+    let mut conds: Vec<String> = vec!["p.is_deleted = 0".into(), PRIVATE_EXCLUSION.into()];
     let mut bind: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
 
     // Phase-C：文本搜索改用 search_text 索引列（V5 迁移后填充）
     // 回退策略：若 search_text 为 NULL（V5 迁移前的历史数据），
     //   COALESCE(p.search_text, p.file_name) 确保不漏查旧记录。
     if let Some(ref text) = q.text {
-        let pattern = format!("%{}%", text);
+        let pattern = format!("%{}%", escape_like(text));
         bind.push(Box::new(pattern));
         conds.push(format!(
             "COALESCE(p.search_text, p.file_name) LIKE ?{} ESCAPE '\\'",
@@ -129,13 +148,13 @@ pub fn search(conn: &Connection, q: &SearchQuery) -> Result<PhotoPage> {
     }
 
     if let Some(ref make) = q.camera_make {
-        let pattern = format!("%{make}%");
+        let pattern = format!("%{}%", escape_like(make));
         bind.push(Box::new(pattern));
         conds.push(format!("p.camera_make LIKE ?{}", bind.len()));
     }
 
     if let Some(ref model) = q.camera_model {
-        let pattern = format!("%{model}%");
+        let pattern = format!("%{}%", escape_like(model));
         bind.push(Box::new(pattern));
         conds.push(format!("p.camera_model LIKE ?{}", bind.len()));
     }
@@ -247,24 +266,26 @@ pub struct SearchSuggestions {
 }
 
 pub fn suggestions(conn: &Connection, q: &str, limit: u32) -> Result<SearchSuggestions> {
-    let pattern = format!("%{q}%");
+    let pattern = format!("%{}%", escape_like(q));
 
     // 文件名建议
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT file_name FROM photos \
-         WHERE file_name LIKE ?1 ESCAPE '\\' AND is_deleted = 0 \
-         ORDER BY imported_at DESC LIMIT ?2",
-    )?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT DISTINCT p.file_name FROM photos p \
+         WHERE p.file_name LIKE ?1 ESCAPE '\\' AND p.is_deleted = 0 \
+         AND {PRIVATE_EXCLUSION} \
+         ORDER BY p.imported_at DESC LIMIT ?2",
+    ))?;
     let file_names: Vec<String> = stmt
         .query_map(params![pattern, limit], |row| row.get(0))?
         .collect::<std::result::Result<_, _>>()?;
 
     // 相机型号建议
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT camera_model FROM photos \
-         WHERE camera_model LIKE ?1 ESCAPE '\\' AND is_deleted = 0 \
-         ORDER BY camera_model LIMIT ?2",
-    )?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT DISTINCT p.camera_model FROM photos p \
+         WHERE p.camera_model LIKE ?1 ESCAPE '\\' AND p.is_deleted = 0 \
+         AND {PRIVATE_EXCLUSION} \
+         ORDER BY p.camera_model LIMIT ?2",
+    ))?;
     let cameras: Vec<String> = stmt
         .query_map(params![pattern, limit], |row| {
             row.get::<_, Option<String>>(0)
@@ -274,11 +295,12 @@ pub fn suggestions(conn: &Connection, q: &str, limit: u32) -> Result<SearchSugge
         .collect();
 
     // 文件夹建议
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT folder_path FROM photos \
-         WHERE folder_path LIKE ?1 ESCAPE '\\' AND is_deleted = 0 \
-         ORDER BY folder_path LIMIT ?2",
-    )?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT DISTINCT p.folder_path FROM photos p \
+         WHERE p.folder_path LIKE ?1 ESCAPE '\\' AND p.is_deleted = 0 \
+         AND {PRIVATE_EXCLUSION} \
+         ORDER BY p.folder_path LIMIT ?2",
+    ))?;
     let folders: Vec<String> = stmt
         .query_map(params![pattern, limit], |row| row.get(0))?
         .collect::<std::result::Result<_, _>>()?;
@@ -312,15 +334,17 @@ pub fn suggestions(conn: &Connection, q: &str, limit: u32) -> Result<SearchSugge
 // ─────────────────────────────────────────────────────────
 
 pub fn library_stats(conn: &Connection) -> Result<LibraryStats> {
-    // 基础计数
+    // 基础计数（排除私密相册照片，避免统计信息泄漏其数量/体积）
     let total_photos: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM photos WHERE is_deleted = 0",
+        &format!("SELECT COUNT(*) FROM photos p WHERE p.is_deleted = 0 AND {PRIVATE_EXCLUSION}"),
         [],
         |row| row.get(0),
     )?;
 
     let total_favorites: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM photos WHERE is_deleted = 0 AND is_favorite = 1",
+        &format!(
+            "SELECT COUNT(*) FROM photos p WHERE p.is_deleted = 0 AND p.is_favorite = 1 AND {PRIVATE_EXCLUSION}"
+        ),
         [],
         |row| row.get(0),
     )?;
@@ -328,16 +352,19 @@ pub fn library_stats(conn: &Connection) -> Result<LibraryStats> {
     let total_albums: i64 = conn.query_row("SELECT COUNT(*) FROM albums", [], |row| row.get(0))?;
 
     let total_size_bytes: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(file_size), 0) FROM photos WHERE is_deleted = 0",
+        &format!(
+            "SELECT COALESCE(SUM(p.file_size), 0) FROM photos p WHERE p.is_deleted = 0 AND {PRIVATE_EXCLUSION}"
+        ),
         [],
         |row| row.get(0),
     )?;
 
     // 格式分布
-    let mut stmt = conn.prepare(
-        "SELECT format, COUNT(*) as cnt FROM photos \
-         WHERE is_deleted = 0 GROUP BY format ORDER BY cnt DESC",
-    )?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT p.format, COUNT(*) as cnt FROM photos p \
+         WHERE p.is_deleted = 0 AND {PRIVATE_EXCLUSION} \
+         GROUP BY p.format ORDER BY cnt DESC",
+    ))?;
     let format_distribution: Vec<FormatCount> = stmt
         .query_map([], |row| {
             Ok(FormatCount {
@@ -348,12 +375,14 @@ pub fn library_stats(conn: &Connection) -> Result<LibraryStats> {
         .collect::<std::result::Result<_, _>>()?;
 
     // 相机分布（Top 10）
-    let mut stmt = conn.prepare(
-        "SELECT COALESCE(camera_model, camera_make, '未知相机') as cam, \
+    let mut stmt = conn.prepare(&format!(
+        "SELECT COALESCE(p.camera_model, p.camera_make, '未知相机') as cam, \
                 COUNT(*) as cnt \
-         FROM photos WHERE is_deleted = 0 AND (camera_model IS NOT NULL OR camera_make IS NOT NULL) \
-         GROUP BY cam ORDER BY cnt DESC LIMIT 10"
-    )?;
+         FROM photos p WHERE p.is_deleted = 0 \
+         AND (p.camera_model IS NOT NULL OR p.camera_make IS NOT NULL) \
+         AND {PRIVATE_EXCLUSION} \
+         GROUP BY cam ORDER BY cnt DESC LIMIT 10",
+    ))?;
     let camera_distribution: Vec<CameraCount> = stmt
         .query_map([], |row| {
             Ok(CameraCount {
@@ -365,7 +394,10 @@ pub fn library_stats(conn: &Connection) -> Result<LibraryStats> {
 
     // 日期范围
     let date_range: DateRange = conn.query_row(
-        "SELECT MIN(created_at), MAX(created_at) FROM photos WHERE is_deleted = 0",
+        &format!(
+            "SELECT MIN(p.created_at), MAX(p.created_at) FROM photos p \
+             WHERE p.is_deleted = 0 AND {PRIVATE_EXCLUSION}"
+        ),
         [],
         |row| {
             Ok(DateRange {
@@ -376,12 +408,12 @@ pub fn library_stats(conn: &Connection) -> Result<LibraryStats> {
     )?;
 
     // 近 12 个月计数
-    let mut stmt = conn.prepare(
-        "SELECT strftime('%Y-%m', created_at) as month, COUNT(*) as cnt \
-         FROM photos WHERE is_deleted = 0 \
-           AND created_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-12 months') \
+    let mut stmt = conn.prepare(&format!(
+        "SELECT strftime('%Y-%m', p.created_at) as month, COUNT(*) as cnt \
+         FROM photos p WHERE p.is_deleted = 0 AND {PRIVATE_EXCLUSION} \
+           AND p.created_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-12 months') \
          GROUP BY month ORDER BY month DESC",
-    )?;
+    ))?;
     let monthly_counts: Vec<MonthCount> = stmt
         .query_map([], |row| {
             Ok(MonthCount {
