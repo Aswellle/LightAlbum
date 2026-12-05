@@ -5,7 +5,11 @@ sidecar/node_modules/
 # Build outputs
 dist/
 src-tauri/target/
-src-tauri/binaries/
+# Keep the resource path present for cargo check/clippy; generated files stay ignored.
+src-tauri/binaries/*
+!src-tauri/binaries/sharp/
+src-tauri/binaries/sharp/*
+!src-tauri/binaries/sharp/.gitkeep
 
 # Test outputs (Playwright)
 test-results/
