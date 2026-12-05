@@ -14,7 +14,7 @@ import type { PhotoThumb } from '@/types/photo'
 import type { AlbumSummary } from '@/types/album'
 
 interface UsePhotoContextMenuOptions {
-  photo: PhotoThumb
+  photo: PhotoThumb | null
   allIds: string[]
   albumId: string | null
   isPrivateAlbum: boolean
@@ -44,6 +44,7 @@ export function usePhotoContextMenu({
 }: UsePhotoContextMenuOptions) {
   return useCallback(
     async (e: React.MouseEvent) => {
+      if (!photo) return
       e.preventDefault()
       e.stopPropagation()
       cancelLongPress()

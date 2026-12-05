@@ -204,8 +204,9 @@ export function viewStateToFilter(view: ViewState): import('./ipc').PhotoFilter 
       return { folderPath: view.folderPath, isDeleted: false }
 
     case 'search':
-      // 搜索视图的过滤由 useSearchQuery 单独处理
-      return { isDeleted: false }
+      // 搜索视图复用 photos_list 的 keyset 分页：后端按 search_text
+      // （回退 file_name）做 LIKE，私密相册照片仍由 query_paged 排除。
+      return { text: view.query, isDeleted: false }
 
     case 'trash':
       return { isDeleted: true }

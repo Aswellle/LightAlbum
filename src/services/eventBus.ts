@@ -45,19 +45,6 @@ function nextSeq(): number {
   return ++eventSeqCounter
 }
 
-/**
- * 用后端 payload 携带的 revision 推进本地状态。
- *
- * 老版本后端/事件没有 revision 时退回当前已知值，信封仍然可用。
- */
-function applyRevision(revision: number | undefined): number {
-  if (revision != null && revision > 0) {
-    useLibrarySyncStore.getState().setRevision(revision)
-    return revision
-  }
-  return useLibrarySyncStore.getState().latestRevision
-}
-
 // ─────────────────────────────────────────────────────────
 //  主 Hook：在 App 根组件挂载一次
 // ─────────────────────────────────────────────────────────
@@ -107,7 +94,9 @@ export function useEventBus(): void {
           version: 1,
           type: 'scan:completed',
           seq: nextSeq(),
-          revision: applyRevision(revision),
+          // 不要在 EventRouter 之前写入 revision，否则它永远看不到
+          // “incoming > latest + 1”的缺口分支。
+          revision: revision ?? 0,
           emittedAt: Date.now(),
           payload: { folder, totalNew, totalUpdated, durationMs },
         })
@@ -167,7 +156,7 @@ export function useEventBus(): void {
           version: 1,
           type: 'library:changed',
           seq: nextSeq(),
-          revision: applyRevision(revision),
+          revision: revision ?? 0,
           emittedAt: Date.now(),
           payload: { added, modified, removed },
         })

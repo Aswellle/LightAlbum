@@ -121,6 +121,7 @@ export class EventRouter {
 
   private onAlbumUpdated(payload: { albumId: string; action: string }): boolean {
     this.queryClient.invalidateQueries({ queryKey: ['albums'] })
+    this.queryClient.invalidateQueries({ queryKey: ['albums-all'] })
     this.queryClient.invalidateQueries({ queryKey: ['album', payload.albumId] })
     return true
   }
@@ -144,30 +145,43 @@ export class EventRouter {
       queryKey: photoQueryKeys.all,
       refetchType: 'active',
     })
+    // 标签视图使用独立键，不刷新会一直显示扫描前的旧集合。
+    this.queryClient.invalidateQueries({
+      queryKey: ['tag-photos'],
+      refetchType: 'active',
+    })
     return true
   }
 
   private onLibraryChanged(payload: { added: string[]; modified: string[]; removed: string[] }): boolean {
-    if (payload.removed.length > 0) {
-      usePhotoEntityStore.getState().removeMany(payload.removed)
-      const collectionState = useCollectionStore.getState()
-      for (const key of Object.keys(collectionState.collections)) {
-        useCollectionStore.getState().removeIds(key, payload.removed)
-      }
+    // 注意：Rust 侧 library:changed 的 added/modified/removed 是**文件路径**，
+    // 不是 photo ID。旧实现把它们直接交给 removeMany/removeIds，导致外部
+    // 删除/修改文件后实体与集合完全不动（staleTime: Infinity 下不会自愈），
+    // 还会把集合 total 错误地减去路径数量。
+    //
+    // 路径→ID 的映射需要额外查询，这里直接让当前挂载视图整体重取：
+    // usePhotoCollection 会在绘制前用新数据替换集合，不会闪空帧。
+    if (
+      payload.added.length === 0 &&
+      payload.modified.length === 0 &&
+      payload.removed.length === 0
+    ) {
+      return true
     }
-    for (const photoId of payload.modified) {
-      this.queryClient.invalidateQueries({
-        queryKey: photoQueryKeys.detail(photoId),
-        exact: true,
-      })
-    }
-    if (payload.added.length > 0) {
-      // 外部新增文件（文件监视器）：当前视图需要重新取数才能显示
-      this.queryClient.invalidateQueries({
-        queryKey: photoQueryKeys.all,
-        refetchType: 'active',
-      })
-    }
+
+    this.queryClient.invalidateQueries({
+      queryKey: photoQueryKeys.all,
+      refetchType: 'active',
+    })
+    // 标签视图使用独立 query key，不在 ['photos'] 前缀下。
+    this.queryClient.invalidateQueries({
+      queryKey: ['tag-photos'],
+      refetchType: 'active',
+    })
+    this.queryClient.invalidateQueries({
+      queryKey: ['stats'],
+      refetchType: 'active',
+    })
     return true
   }
 
@@ -179,6 +193,10 @@ export class EventRouter {
     console.warn(`[EventRouter] Revision gap: expected ${expected}, got ${actual}`)
     this.queryClient.invalidateQueries({
       queryKey: photoQueryKeys.all,
+      refetchType: 'all',
+    })
+    this.queryClient.invalidateQueries({
+      queryKey: ['tag-photos'],
       refetchType: 'all',
     })
   }
