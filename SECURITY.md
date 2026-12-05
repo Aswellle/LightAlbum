@@ -36,6 +36,15 @@ opt-out.
 - Update checks and downloads are user-initiated; photos and library data are
   never sent anywhere.
 
+## Known Limitations
+
+- `assetProtocol.scope` is currently broad (`**`) because LightAlbum can index
+  any user-selected folder and Tauri v2 does not expose a runtime asset-scope
+  mutator without the `persisted-scope` plugin. A production CSP is enforced to
+  reduce script-injection paths; a per-library asset allowlist is planned.
+- Dependency advisories in development-only tooling (ESLint/Vitest/jsdom) are
+  tracked separately from shipped runtime dependencies.
+
 ## Out of Scope
 
 - Issues in dependencies (report upstream)
