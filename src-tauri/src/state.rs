@@ -44,6 +44,25 @@ use std::sync::{Arc, Mutex};
 pub type DbPool = r2d2::Pool<SqliteConnectionManager>;
 pub type DbConn = r2d2::PooledConnection<SqliteConnectionManager>;
 
+/// 持久化图库 revision。
+///
+/// 扫描线程与文件监听线程各自只持有 `DbPool` 与 `Arc<AtomicU64>`，不持有
+/// `AppState`，因此统一走这个自由函数。并发推进时用 MAX 保证落盘值不会
+/// 因写入顺序而回退。
+pub fn store_revision(db: &DbPool, revision: u64) {
+    if let Ok(conn) = db.get() {
+        if let Err(e) = conn.execute(
+            "INSERT INTO library_meta(key, value) VALUES('revision', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = CAST(
+                 MAX(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER)) AS TEXT
+             )",
+            [revision.to_string()],
+        ) {
+            tracing::warn!("[Revision] Persist failed: {e}");
+        }
+    }
+}
+
 // ─────────────────────────────────────────────────────────
 //  PIN 暴力破解保护状态（SEC-C1）
 // ─────────────────────────────────────────────────────────
@@ -201,8 +220,13 @@ impl AppState {
     }
 
     /// 图库数据发生一批变化后推进版本，返回新版本。
+    ///
+    /// revision 同时写入 library_meta，重启后从磁盘恢复，避免每次启动都被
+    /// 前端判定为「版本缺口」而全量重取。
     pub fn bump_revision(&self) -> u64 {
-        self.revision.fetch_add(1, Ordering::SeqCst) + 1
+        let next = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
+        store_revision(&self.db, next);
+        next
     }
 
     pub fn conn(&self) -> Result<DbConn> {
@@ -214,6 +238,17 @@ impl AppState {
     pub fn init_db(&self) -> Result<()> {
         let conn = self.conn()?;
         db::schema::run_migrations(&conn, &self.data_dir.join("library.db"))?;
+
+        // 恢复上次进程持久化的 revision（首次启动 / v6 之前的库为 0）。
+        if let Ok(value) = conn.query_row(
+            "SELECT value FROM library_meta WHERE key = 'revision'",
+            [],
+            |row| row.get::<_, String>(0),
+        ) {
+            if let Ok(revision) = value.parse::<u64>() {
+                self.revision.store(revision, Ordering::SeqCst);
+            }
+        }
         Ok(())
     }
 
@@ -662,6 +697,7 @@ fn handle_watch_events(
         // ── 批次结束：一次性通知前端刷新（避免多次 invalidate）──
         if !added_paths.is_empty() || !modified_paths.is_empty() || !removed_paths.is_empty() {
             let revision = revision.fetch_add(1, Ordering::SeqCst) + 1;
+            store_revision(&db, revision);
             let _ = app.emit(
                 "library:changed",
                 serde_json::json!({

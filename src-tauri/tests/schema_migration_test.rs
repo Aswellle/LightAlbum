@@ -42,10 +42,38 @@ fn test_tables_exist_after_migration() {
         "photo_tags",
         "undo_log",
         "watched_folders",
+        "library_meta",
     ] {
         assert!(
             tables.contains(&expected.to_string()),
             "missing table: {expected}"
         );
     }
+}
+
+#[test]
+fn test_library_revision_persists_monotonically() {
+    use light_album_lib::state::store_revision;
+
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("test.db");
+    let mgr = SqliteConnectionManager::file(&db);
+    let pool = r2d2::Pool::builder().max_size(1).build(mgr).unwrap();
+    {
+        let conn = pool.get().unwrap();
+        schema::run_migrations(&conn, &db).unwrap();
+    }
+
+    store_revision(&pool, 7);
+    // 并发写入可能乱序，落盘值必须保持最大版本，不能回退。
+    store_revision(&pool, 4);
+    let conn = pool.get().unwrap();
+    let value: String = conn
+        .query_row(
+            "SELECT value FROM library_meta WHERE key = 'revision'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(value, "7");
 }
