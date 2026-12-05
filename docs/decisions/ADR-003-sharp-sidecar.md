@@ -36,5 +36,5 @@ cd sidecar && node scripts/bundle.js
 - **Good**: Full HEIC and RAW support without complex native Rust FFI.
 - **Good**: Sharp is widely maintained; libvips gets HEIC/codec updates regularly.
 - **Bad**: Binary must be manually rebuilt when sidecar source changes — CI now verifies this.
-- **Bad**: Adds ~15MB to the distributable per platform.
-- **Watch out**: The sidecar binary is platform-specific. The `src-tauri/tauri.conf.json` `externalBin` field controls which binary Tauri bundles. Don't commit cross-platform binaries to the wrong path.
+- **Bad**: Adds roughly 20MB to the compressed installer per platform (the sidecar binary plus the Sharp native runtime).
+- **Watch out**: The sidecar binary is platform-specific. The `src-tauri/tauri.conf.json` `externalBin` field controls which binary Tauri bundles, and `bundle.resources` must include `binaries/sharp` — pkg embeds JavaScript but not the `.node`/`.dll` runtime. On macOS/Linux the resource directory is not next to the sidecar, so `SidecarHandle` stages both into the app data directory before spawning. Don't commit cross-platform binaries to the wrong path.
