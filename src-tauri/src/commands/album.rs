@@ -255,9 +255,19 @@ pub async fn album_photos_list(
     album_id: String,
     cursor: Option<String>,
     limit: Option<u32>,
+    session_token: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<PhotoPage, AppError> {
     let limit = limit.unwrap_or(100).min(500);
+    {
+        let conn = state.conn()?;
+        crate::auth::access::ensure_album_access(
+            &conn,
+            state.hmac_secret.as_slice(),
+            &album_id,
+            session_token.as_deref(),
+        )?;
+    }
     state
         .albums
         .list_photos(&album_id, cursor.as_deref(), limit)
