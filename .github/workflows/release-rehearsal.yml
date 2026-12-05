@@ -153,7 +153,10 @@ jobs:
               ;;
             mac_arm64)
               require '*_aarch64.dmg'
-              require '*_aarch64.app.tar.gz'
+              # The local updater archive is produced as LightAlbum.app.tar.gz;
+              # tauri-action renames it to LightAlbum_<version>_aarch64.app.tar.gz
+              # when uploading to a Release.
+              require '*.app.tar.gz'
               ;;
             linux)
               require '*_amd64.AppImage'
