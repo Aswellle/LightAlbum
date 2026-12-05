@@ -31,7 +31,7 @@ jobs:
         uses: pnpm/action-setup@v6.1.1
 
       - name: Setup Node
-        uses: actions/setup-node@v7.0.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: 20
           # 预检不安装依赖，因此不启用 pnpm 缓存：
@@ -253,7 +253,7 @@ jobs:
         uses: pnpm/action-setup@v6.1.1
 
       - name: Setup Node
-        uses: actions/setup-node@v7.0.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: 20
           cache: pnpm
