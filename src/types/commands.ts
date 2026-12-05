@@ -93,7 +93,7 @@ export interface IpcCommands {
   albums_list:        () => AlbumSummary[]
   /** v2 新增：含私密相册的完整列表 */
   albums_list_all:    () => AlbumSummary[]
-  albums_get:         (args: { id: string }) => Album
+  albums_get:         (args: { id: string; sessionToken?: string }) => Album
   albums_create:      (args: { name: string; description?: string }) => Album
   /** CQ-H5: typed params replace open-ended Record spread */
   albums_update:      (args: AlbumUpdateParams & { sessionToken?: string }) => Album
