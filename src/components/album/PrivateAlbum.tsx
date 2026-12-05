@@ -383,7 +383,8 @@ export function PrivateAlbumView({ albumId, albumName, hasPassword }: PrivateAlb
     usePrivateSessionStore.getState().clearSession(albumId)
     setUnlocked(false)
     setPrivateAlbumUnlocked(false)
-  }, [albumId, setPrivateAlbumUnlocked])
+    queryClient.invalidateQueries({ queryKey: ['album', albumId] })
+  }, [albumId, queryClient, setPrivateAlbumUnlocked])
 
   // 组件卸载（导航到非相册视图等）时同样丢弃会话 token。
   useEffect(() => {
@@ -401,8 +402,9 @@ export function PrivateAlbumView({ albumId, albumName, hasPassword }: PrivateAlb
       setSessionToken(null)  // SEC-H3: discard token when leaving the album
       usePrivateSessionStore.getState().clearSession(albumId)
       setPrivateAlbumUnlocked(false)
+      queryClient.invalidateQueries({ queryKey: ['album', albumId] })
     }
-  }, [currentView, albumId, setPrivateAlbumUnlocked])
+  }, [currentView, albumId, queryClient, setPrivateAlbumUnlocked])
 
   // Fix: sync initial unlock state to uiStore (e.g. album has no password)
   useEffect(() => {
@@ -419,6 +421,8 @@ export function PrivateAlbumView({ albumId, albumName, hasPassword }: PrivateAlb
           usePrivateSessionStore.getState().setSession(albumId, token)
           setUnlocked(true)
           setPrivateAlbumUnlocked(true)
+          // 解锁后重新取相册详情，拿到未脱敏的封面/数量。
+          queryClient.invalidateQueries({ queryKey: ['album', albumId] })
         }}
         onBack={() => setView({ type: 'all_photos' })}
       />

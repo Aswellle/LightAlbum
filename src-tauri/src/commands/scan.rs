@@ -130,6 +130,9 @@ pub async fn import_scan(
     // F-03：向 watcher 动态注册新文件夹
     state.register_watch(&folder);
 
+    // 新增图库根目录立即获得 asset 协议访问权，无需等待下次启动。
+    crate::asset_scope::allow_folder(&app, &folder);
+
     let task_id = Uuid::new_v4().to_string();
 
     {
@@ -651,10 +654,19 @@ pub async fn import_scan_status(state: State<'_, AppState>) -> Result<serde_json
 #[tauri::command]
 pub async fn folders_list(state: State<'_, AppState>) -> Result<Vec<WatchedFolder>, AppError> {
     let conn = state.conn()?;
+    // 不直接读取缓存的 photo_count：它由扫描写入，包含私密相册照片。
+    // 文件夹属于常规视图，实时计数时排除任何私密相册成员。
     let mut stmt = conn.prepare(
-        "SELECT path, added_at, last_scan_at, photo_count \
-         FROM watched_folders \
-         ORDER BY added_at ASC",
+        "SELECT wf.path, wf.added_at, wf.last_scan_at, \
+            (SELECT COUNT(*) FROM photos p \
+             WHERE p.folder_path = wf.path AND p.is_deleted = 0 \
+               AND NOT EXISTS ( \
+                 SELECT 1 FROM album_photos ap \
+                 INNER JOIN albums a ON a.id = ap.album_id \
+                 WHERE ap.photo_id = p.id AND COALESCE(a.is_private, 0) = 1 \
+               )) AS photo_count \
+         FROM watched_folders wf \
+         ORDER BY wf.added_at ASC",
     )?;
     let folders = stmt
         .query_map([], |row| {
