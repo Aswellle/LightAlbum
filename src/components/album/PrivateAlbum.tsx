@@ -33,6 +33,7 @@ import { api } from '@/services/tauriIpc'
 import { Icon } from '@/components/common/Icon'
 import { PhotoGrid } from '@/components/grid/PhotoGrid'
 import { AlbumContext } from '@/components/album/AlbumView'
+import { usePrivateSessionStore } from '@/stores/privateSessionStore'
 import { useUiStore, selectCurrentView } from '@/stores/uiStore'
 import { toast } from '@/stores/uiStore'
 
@@ -463,9 +464,15 @@ export function PrivateAlbumView({ albumId, albumName, hasPassword }: PrivateAlb
   // SEC-H3: re-lock when backend rejects the session token (called from usePhotoCollection)
   const handleTokenExpired = useCallback(() => {
     setSessionToken(null)
+    usePrivateSessionStore.getState().clearSession(albumId)
     setUnlocked(false)
     setPrivateAlbumUnlocked(false)
-  }, [setPrivateAlbumUnlocked])
+  }, [albumId, setPrivateAlbumUnlocked])
+
+  // 组件卸载（导航到非相册视图等）时同样丢弃会话 token。
+  useEffect(() => {
+    return () => usePrivateSessionStore.getState().clearSession(albumId)
+  }, [albumId])
 
   // 离开该相册时立即上锁：只要当前视图不再是本相册，重置 unlocked 为 false
   // 修复：解锁 A 相册后导航到其他视图（或其他私密相册），再回来需重新验证
@@ -474,6 +481,7 @@ export function PrivateAlbumView({ albumId, albumName, hasPassword }: PrivateAlb
     if (!isHere) {
       setUnlocked(false)
       setSessionToken(null)  // SEC-H3: discard token when leaving the album
+      usePrivateSessionStore.getState().clearSession(albumId)
       setPrivateAlbumUnlocked(false)
     }
   }, [currentView, albumId, setPrivateAlbumUnlocked])
@@ -489,6 +497,8 @@ export function PrivateAlbumView({ albumId, albumName, hasPassword }: PrivateAlb
         albumId={albumId} albumName={albumName}
         onUnlock={(token) => {
           setSessionToken(token)  // SEC-H3: store HMAC token
+          // 按 ID 读取照片的 IPC（详情、批量、相册列表）也从全局会话取 token。
+          usePrivateSessionStore.getState().setSession(albumId, token)
           setUnlocked(true)
           setPrivateAlbumUnlocked(true)
         }}

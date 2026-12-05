@@ -54,8 +54,8 @@ export interface IpcCommands {
 
   // ── 照片查询 ──
   photos_list:        (args: { filter: PhotoFilter; cursor?: string; limit?: number }) => PhotoPage
-  photos_get:         (args: { id: string }) => Photo
-  photos_get_batch:   (args: { ids: string[] }) => PhotoThumb[]
+  photos_get:         (args: { id: string; sessionToken?: string }) => Photo
+  photos_get_batch:   (args: { ids: string[]; sessionToken?: string }) => PhotoThumb[]
 
   // ── 照片修改 ──
   photos_update:      (args: { id: string; params: PhotoUpdateParams }) => Photo
@@ -97,7 +97,7 @@ export interface IpcCommands {
   /** CQ-H5: typed params replace open-ended Record spread */
   albums_update:      (args: AlbumUpdateParams) => Album
   albums_delete:      (args: { id: string }) => void
-  album_photos_list:  (args: { albumId: string; cursor?: string; limit?: number }) => PhotoPage
+  album_photos_list:  (args: { albumId: string; cursor?: string; limit?: number; sessionToken?: string }) => PhotoPage
   album_photos_add:   (args: { albumId: string; photoIds: string[] }) => void
   album_photos_remove:(args: { albumId: string; photoIds: string[] }) => void
   album_photos_reorder:(args: { albumId: string; orderedPhotoIds: string[] }) => void

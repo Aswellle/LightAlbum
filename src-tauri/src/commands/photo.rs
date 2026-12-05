@@ -84,33 +84,35 @@ pub async fn photos_list(
     // SEC-H3: enforce token for private albums
     if let Some(ref album_id) = filter.album_id {
         let conn = state.conn()?;
-        let is_private: bool = conn
-            .query_row(
-                "SELECT COALESCE(is_private, 0) FROM albums WHERE id = ?1",
-                [album_id],
-                |row| row.get(0),
-            )
-            .unwrap_or(false);
-
-        if is_private {
-            let token_valid = filter
-                .session_token
-                .as_deref()
-                .map(|t| crate::auth::session::verify_token(&state.hmac_secret, t, album_id))
-                .unwrap_or(false);
-
-            if !token_valid {
-                return Err(AppError::Other("TOKEN_REQUIRED".into()));
-            }
-        }
+        crate::auth::access::ensure_album_access(
+            &conn,
+            state.hmac_secret.as_slice(),
+            album_id,
+            filter.session_token.as_deref(),
+        )?;
     }
 
     state.photos.list(&filter, cursor.as_deref(), limit)
 }
 
 /// Fetch a single photo's full record by ID. Returns `PHOTO_NOT_FOUND` if absent.
+///
+/// SEC-H3: private-album photos require a valid album-scoped `session_token`.
 #[tauri::command]
-pub async fn photos_get(id: String, state: State<'_, AppState>) -> Result<Photo, AppError> {
+pub async fn photos_get(
+    id: String,
+    session_token: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Photo, AppError> {
+    {
+        let conn = state.conn()?;
+        crate::auth::access::ensure_photo_access(
+            &conn,
+            state.hmac_secret.as_slice(),
+            &id,
+            session_token.as_deref(),
+        )?;
+    }
     state
         .photos
         .get(&id)?
@@ -119,15 +121,28 @@ pub async fn photos_get(id: String, state: State<'_, AppState>) -> Result<Photo,
 
 /// Fetch up to 100 photos by ID in a single DB round-trip. Returns `INVALID_PARAMS` if
 /// the batch exceeds 100 entries. Missing IDs are silently omitted from the result.
+///
+/// SEC-H3: if any requested photo belongs to a private album, the token must
+/// authorize that album; the whole batch is rejected otherwise.
 #[tauri::command]
 pub async fn photos_get_batch(
     ids: Vec<String>,
+    session_token: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Vec<Photo>, AppError> {
     if ids.len() > 100 {
         return Err(AppError::InvalidArgument(
             "Batch size exceeds limit of 100".into(),
         ));
+    }
+    {
+        let conn = state.conn()?;
+        crate::auth::access::ensure_photos_access(
+            &conn,
+            state.hmac_secret.as_slice(),
+            &ids,
+            session_token.as_deref(),
+        )?;
     }
     state.photos.get_batch(&ids)
 }

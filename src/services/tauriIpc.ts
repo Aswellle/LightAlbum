@@ -23,6 +23,7 @@ import type {
 } from '@/types/ipc'
 import { isIpcError } from '@/types/ipc'
 import { toast } from '@/stores/uiStore'
+import { getPrivateSessionToken } from '@/stores/privateSessionStore'
 import { locale } from '@/locales'
 import { notePhotoMutation } from '@/services/scanNotifications'
 
@@ -116,8 +117,11 @@ export const api = {
   photos: {
     list: (filter: PhotoFilter = {}, cursor?: string, limit = 100) =>
       ipc('photos_list', { filter, cursor, limit }),
-    get:         (id: string) => ipc('photos_get', { id }),
-    getBatch:    (ids: string[]) => ipc('photos_get_batch', { ids }),
+    // SEC-H3: 私密相册照片的按 ID 读取同样需要 token；会话存在时自动附上。
+    get:         (id: string) =>
+      ipc('photos_get', { id, sessionToken: getPrivateSessionToken() }),
+    getBatch:    (ids: string[]) =>
+      ipc('photos_get_batch', { ids, sessionToken: getPrivateSessionToken() }),
     update:      (id: string, params: PhotoUpdateParams) => ipc('photos_update', { id, params }),
     setFavorite: (id: string, value: boolean) => ipc('photos_favorite', { id, value }),
     delete:      (ids: string[]) => {
@@ -173,7 +177,8 @@ export const api = {
     update:  (params: AlbumUpdateParams) =>
       ipc('albums_update', params),
     delete:       (id: string) => ipc('albums_delete', { id }),
-    photos:       (albumId: string, cursor?: string, limit = 100) => ipc('album_photos_list', { albumId, cursor, limit }),
+    photos:       (albumId: string, cursor?: string, limit = 100) =>
+      ipc('album_photos_list', { albumId, cursor, limit, sessionToken: getPrivateSessionToken() }),
     addPhotos:    (albumId: string, photoIds: string[]) => ipc('album_photos_add', { albumId, photoIds }),
     removePhotos: (albumId: string, photoIds: string[]) => ipc('album_photos_remove', { albumId, photoIds }),
     reorder:      (albumId: string, orderedPhotoIds: string[]) => ipc('album_photos_reorder', { albumId, orderedPhotoIds }),
