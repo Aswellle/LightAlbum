@@ -55,6 +55,7 @@ import {
   removePhotosFromStores,
 } from '@/data/photos/photoMutations'
 import { api } from '@/services/tauriIpc'
+import { usePrivateSessionStore } from '@/stores/privateSessionStore'
 import { toast } from '@/stores/uiStore'
 import type { AlbumSummary } from '@/types/album'
 
@@ -76,6 +77,10 @@ const AlbumPickerPopover = memo(function AlbumPickerPopover({
   const [albums, setAlbums]         = useState<AlbumSummary[]>([])
   const [filterText, setFilterText] = useState('')
   const [loading, setLoading]       = useState(true)
+  const [privateAlbum, setPrivateAlbum] = useState<AlbumSummary | null>(null)
+  const [password, setPassword]     = useState('')
+  const [passwordError, setPasswordError] = useState<string | null>(null)
+  const [verifying, setVerifying]   = useState(false)
   const popoverRef                  = useRef<HTMLDivElement>(null)
   const queryClient                 = useQueryClient()
 
@@ -100,16 +105,54 @@ const AlbumPickerPopover = memo(function AlbumPickerPopover({
 
   const filtered = albums.filter((a) => a.name.toLowerCase().includes(filterText.toLowerCase()))
 
-  const handleAdd = useCallback(async (album: AlbumSummary) => {
-    onClose()
+  const performAdd = useCallback(async (album: AlbumSummary, token?: string) => {
     try {
-      await api.albums.addPhotos(album.id, selectedIds)
+      await api.albums.addPhotos(album.id, selectedIds, token)
       toast.success(`已将 ${selectedIds.length} 张照片加入「${album.name}」`)
       queryClient.invalidateQueries({ queryKey: ['albums'] })
+      onClose()
     } catch {
-      toast.error('加入相册失败')
+      if (album.isPrivate) {
+        // 已有 token 可能已过期：回到密码步骤，让用户重新解锁。
+        setPrivateAlbum(album)
+        setPassword('')
+        setPasswordError('会话已过期，请重新输入密码')
+      } else {
+        toast.error('加入相册失败')
+      }
     }
   }, [selectedIds, onClose, queryClient])
+
+  const handleAdd = useCallback((album: AlbumSummary) => {
+    // 私密相册必须先用密码换到绑定该相册的 token；已有的 token
+    // 只对同一相册有效，不能拿来解锁另一个私密相册。
+    const session = usePrivateSessionStore.getState()
+    if (album.isPrivate && session.albumId !== album.id) {
+      setPrivateAlbum(album)
+      setPassword('')
+      setPasswordError(null)
+      return
+    }
+    void performAdd(album)
+  }, [performAdd])
+
+  const handleUnlockAndAdd = useCallback(async () => {
+    if (!privateAlbum || verifying || password.length === 0) return
+    setVerifying(true)
+    setPasswordError(null)
+    try {
+      const token = await api.albums.verifyPassword(privateAlbum.id, password)
+      if (!token) {
+        setPasswordError('密码错误')
+        return
+      }
+      await performAdd(privateAlbum, token)
+    } catch {
+      setPasswordError('验证失败，请重试')
+    } finally {
+      setVerifying(false)
+    }
+  }, [privateAlbum, verifying, password, performAdd])
 
   const [pos, setPos] = useState({ top: 0, left: 0 })
   useEffect(() => {
@@ -137,6 +180,59 @@ const AlbumPickerPopover = memo(function AlbumPickerPopover({
         transformOrigin: 'top left',
       }}
     >
+      {privateAlbum ? (
+        <div style={{ padding: '14px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+          <div style={{ fontSize: 'var(--la-text-sm)', color: 'var(--la-text-primary)', fontWeight: 'var(--la-weight-medium)' }}>
+            「{privateAlbum.name}」需要密码
+          </div>
+          <input
+            autoFocus
+            type="password"
+            value={password}
+            onChange={(e) => { setPassword(e.target.value); setPasswordError(null) }}
+            onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void handleUnlockAndAdd() } }}
+            placeholder="输入相册密码"
+            aria-label="私密相册密码"
+            disabled={verifying}
+            style={{
+              width: '100%', height: '32px', padding: '0 8px',
+              fontSize: 'var(--la-text-sm)', backgroundColor: 'var(--la-bg-overlay)',
+              border: `1px solid ${passwordError ? 'var(--la-danger)' : 'var(--la-border-strong)'}`,
+              borderRadius: 'var(--la-radius-sm)',
+              color: 'var(--la-text-primary)', outline: 'none', boxSizing: 'border-box',
+            }}
+          />
+          {passwordError && (
+            <div style={{ fontSize: 'var(--la-text-xs)', color: 'var(--la-danger-text)' }}>{passwordError}</div>
+          )}
+          <div style={{ display: 'flex', gap: '8px' }}>
+            <button
+              onClick={() => { setPrivateAlbum(null); setPassword(''); setPasswordError(null) }}
+              style={{
+                flex: 1, height: '30px', borderRadius: 'var(--la-radius-sm)',
+                border: '1px solid var(--la-border)', backgroundColor: 'transparent',
+                color: 'var(--la-text-secondary)', fontSize: 'var(--la-text-xs)', cursor: 'default',
+              }}
+            >
+              返回
+            </button>
+            <button
+              onClick={() => { void handleUnlockAndAdd() }}
+              disabled={verifying || password.length === 0}
+              style={{
+                flex: 1, height: '30px', borderRadius: 'var(--la-radius-sm)', border: 'none',
+                backgroundColor: verifying || password.length === 0 ? 'var(--la-fill-disabled)' : 'var(--la-accent-fill)',
+                color: verifying || password.length === 0 ? 'var(--la-text-disabled)' : 'var(--la-text-on-accent)',
+                fontSize: 'var(--la-text-xs)', fontWeight: 'var(--la-weight-medium)',
+                cursor: verifying || password.length === 0 ? 'not-allowed' : 'default',
+              }}
+            >
+              {verifying ? '验证中…' : '解锁并加入'}
+            </button>
+          </div>
+        </div>
+      ) : (
+        <>
       <div style={{ padding: '8px', borderBottom: '1px solid var(--la-divider)' }}>
         <input
           autoFocus value={filterText} onChange={(e) => setFilterText(e.target.value)}
@@ -210,6 +306,8 @@ const AlbumPickerPopover = memo(function AlbumPickerPopover({
           新建相册并加入
         </button>
       </div>
+        </>
+      )}
     </motion.div>
   )
 })

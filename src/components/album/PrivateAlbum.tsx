@@ -1,22 +1,15 @@
 /**
  * @file src/components/album/PrivateAlbum.tsx
- * @description 私密相册 — 密码锁屏 + 创建向导（v3 — PinDot 颜色一致性修复）
+ * @description 私密相册 — 密码锁屏 + 创建向导。
  *
- * v3 修复：PinDot 填充圆点颜色深浅不一致
- *   根因：filled 圆点使用 `motion.div` + `initial={{ scale: 0 }}`。
- *   当用户连续输入多位数字时，不同时刻填入的格子其 spring 动画处于
- *   不同阶段（opacity/scale 插值中），视觉上颜色深浅参差不齐。
- *   memo() 缓存意味着已填格子不重新渲染，但 React key 变化或
- *   父组件重渲染会导致某些 motion.div 重置动画起始状态。
+ * v4：密码输入改为普通文本密码框，与后端 `album_create_private` 的
+ *     「至少 8 位 ASCII 字母或数字」规则一致。旧的 6 格数字 PIN 只能
+ *     输入数字，创建请求必然被 INVALID_PARAMS 拒绝，也无法解锁用
+ *     字母数字密码创建的相册。
  *
- *   修复：将 filled 圆点改为普通 `<div>` + CSS `transition`，
- *   通过 `opacity: filled ? 1 : 0` + `transform: scale(filled ? 1 : 0.5)`
- *   实现确定性过渡。无 spring 动画，无 Framer Motion 状态，
- *   所有已填圆点在动画完成后呈现完全一致的颜色。
- *
- * 继承 v2 修复：
- *   - window.addEventListener('keydown') 代替隐藏 input（PIN 输入修复）
+ * 继承修复：
  *   - 遮罩点击不关闭向导（退出保护）
+ *   - albumId 变化时重置 attempts / cooldown / 输入内容
  */
 
 import {
@@ -33,201 +26,79 @@ import { api } from '@/services/tauriIpc'
 import { Icon } from '@/components/common/Icon'
 import { PhotoGrid } from '@/components/grid/PhotoGrid'
 import { AlbumContext } from '@/components/album/AlbumView'
+import { validatePrivatePassword } from '@/components/album/privatePassword'
 import { usePrivateSessionStore } from '@/stores/privateSessionStore'
+import { usePreviewController } from '@/features/library/preview/PreviewController'
 import { useUiStore, selectCurrentView } from '@/stores/uiStore'
 import { toast } from '@/stores/uiStore'
 
 // ─────────────────────────────────────────────────────────
-//  PinDot — 单个 PIN 码格（v3：普通 div + CSS transition）
-// ─────────────────────────────────────────────────────────
-
-interface PinDotProps {
-  filled:   boolean
-  focused:  boolean
-  hasError: boolean
-}
-
-const PinDot = memo(function PinDot({ filled, focused, hasError }: PinDotProps) {
-  return (
-    <div style={{
-      width:           '52px',
-      height:          '60px',
-      borderRadius:    'var(--la-radius-lg)',
-      border:          `1.5px solid ${
-        hasError  ? 'var(--la-danger)'
-        : focused ? 'var(--la-accent)'
-        : filled  ? 'var(--la-border-strong)'
-        :           'var(--la-border)'
-      }`,
-      backgroundColor: hasError
-        ? 'var(--la-danger-subtle)'
-        : focused
-        ? 'var(--la-accent-subtle)'
-        : 'var(--la-bg-overlay)',
-      display:         'flex',
-      alignItems:      'center',
-      justifyContent:  'center',
-      transition:      'border-color 150ms ease, background-color 150ms ease',
-      flexShrink:      0,
-    }}>
-      {/* v3 修复：改用普通 div + CSS transition，消除 spring 动画导致的颜色不一致
-          所有已填格子使用相同的确定性过渡，保证颜色完全一致 */}
-      {filled ? (
-        <div
-          style={{
-            width:            '11px',
-            height:           '11px',
-            borderRadius:     '50%',
-            // 错误状态用 danger 色，正常状态用 text-primary（深色/浅色模式均正确）
-            backgroundColor:  hasError ? 'var(--la-danger)' : 'var(--la-text-primary)',
-            // CSS transform + opacity 过渡：GPU 合成，无 JS 计算
-            opacity:          1,
-            transform:        'scale(1)',
-            transition:       'transform 150ms cubic-bezier(0.34, 1.56, 0.64, 1), opacity 120ms ease',
-          }}
-        />
-      ) : focused ? (
-        // 当前焦点：光标闪烁（保留 motion 动画）
-        <motion.div
-          animate={{ opacity: [1, 0, 1] }}
-          transition={{ duration: 1.1, repeat: Infinity, ease: 'easeInOut' }}
-          style={{
-            width:           '2px',
-            height:          '26px',
-            borderRadius:    '1px',
-            backgroundColor: 'var(--la-accent)',
-          }}
-        />
-      ) : (
-        // 空格：隐藏但保持布局（保证填入动画从正确位置开始）
-        <div
-          style={{
-            width:      '11px',
-            height:     '11px',
-            borderRadius: '50%',
-            backgroundColor: 'var(--la-text-primary)',
-            opacity:    0,
-            transform:  'scale(0.5)',
-            transition: 'transform 150ms cubic-bezier(0.34, 1.56, 0.64, 1), opacity 120ms ease',
-          }}
-        />
-      )}
-    </div>
-  )
-})
-
-// ─────────────────────────────────────────────────────────
-//  PinRow — 6 格一行
-// ─────────────────────────────────────────────────────────
-
-interface PinRowProps {
-  digits:   string[]
-  hasError: boolean
-  shake:    boolean
-}
-
-function PinRow({ digits, hasError, shake }: PinRowProps) {
-  const filledCount = digits.filter(Boolean).length
-  return (
-    <motion.div
-      animate={shake ? { x: [-8, 8, -6, 6, -4, 4, 0] } : { x: 0 }}
-      transition={{ duration: 0.4, ease: 'easeOut' }}
-      style={{ display: 'flex', gap: '10px', alignItems: 'center' }}
-    >
-      {digits.map((d, i) => (
-        <PinDot
-          key={i}
-          filled={!!d}
-          focused={!hasError && i === filledCount}
-          hasError={hasError}
-        />
-      ))}
-    </motion.div>
-  )
-}
-
-// ─────────────────────────────────────────────────────────
-//  usePinInput — window 级键盘监听（v3 — albumId 隔离修复）
+//  PasswordField — 私密相册密码输入（替代旧的 6 位数字 PIN）
 // ─────────────────────────────────────────────────────────
 //
-// v3 修复：跨私密相册 attempts/cooldown 互相污染
-//   根因：AnimatePresence mode="sync" 在视图切换时，新旧两个
-//   PasswordLockScreen 同时挂载（~120ms 过渡期）。两个实例都以
-//   active=true 调用 usePinInput，注册了两个 window keydown 监听器，
-//   同一次击键会触发两个 handleComplete 回调，导致：
-//     - A 的正确密码同时触发 B 的 onUnlock（若密码相同）
-//     - A 的错误计数影响 B 的 attempts 状态
-//
-//   修复方案：模块级 `activeAlbumToken` 变量（字符串 token）。
-//   每次 usePinInput active=true 时，生成唯一 token 并写入该变量，
-//   声明本实例为"当前活跃的 PIN 输入"。键盘事件触发时，
-//   处理器先检查自己的 token 是否仍是最新的，不是则忽略该事件。
-//   新实例激活时覆盖旧 token，旧实例的处理器自动失效。
+// 后端 `album_create_private` / `album_set_private` 要求至少 8 位
+// ASCII 字母或数字；旧的 6 格 PIN 组件无法输入字母，导致创建/解锁
+// 请求必然被 INVALID_PARAMS 拒绝。这里统一改为普通密码输入框。
 
-/** 模块级：记录当前"有权处理键盘输入"的 PIN 实例 token */
-let activeAlbumToken = ''
+interface PasswordFieldProps {
+  value:        string
+  onChange:     (value: string) => void
+  onSubmit?:    () => void
+  ariaLabel:    string
+  placeholder?: string
+  autoFocus?:   boolean
+  autoComplete?: 'current-password' | 'new-password'
+  disabled?:    boolean
+  hasError?:    boolean
+  inputRef?:    React.RefObject<HTMLInputElement | null>
+}
 
-function usePinInput(
-  active:    boolean,
-  albumId:   string,
-  _digits:   string[],
-  setDigits: React.Dispatch<React.SetStateAction<string[]>>,
-  onComplete: (pin: string) => void,
-) {
-  // 使用 useRef 持久化本实例的 token，不触发重渲染
-  const myToken = useRef('')
-
-  useEffect(() => {
-    if (!active) return
-
-    // 声明本实例为当前活跃 PIN 输入（覆盖旧实例的 token）
-    const token = `${albumId}-${Date.now()}`
-    myToken.current    = token
-    activeAlbumToken   = token
-
-    const handler = (e: KeyboardEvent) => {
-      // token 不匹配：另一个 PasswordLockScreen 已激活，忽略
-      if (myToken.current !== activeAlbumToken) return
-
-      const tag = (e.target as HTMLElement)?.tagName?.toLowerCase()
-      if (tag === 'input') {
-        const inputEl = e.target as HTMLInputElement
-        if (inputEl.dataset.pinIgnore !== 'true') return
-      }
-
-      if (e.key === 'Backspace') {
-        setDigits((prev) => {
-          const next = [...prev]
-          const last = next.map((d, i) => (d ? i : -1)).filter((i) => i >= 0).pop()
-          if (last !== undefined) next[last] = ''
-          return next
-        })
-        e.preventDefault()
-        return
-      }
-
-      if (!/^\d$/.test(e.key)) return
-      e.preventDefault()
-
-      setDigits((prev) => {
-        const next = [...prev]
-        const firstEmpty = next.findIndex((d) => !d)
-        if (firstEmpty === -1) return prev
-        next[firstEmpty] = e.key
-        if (firstEmpty === 5) {
-          setTimeout(() => onComplete(next.join('')), 0)
+function PasswordField({
+  value, onChange, onSubmit, ariaLabel, placeholder,
+  autoFocus, autoComplete = 'current-password', disabled, hasError, inputRef,
+}: PasswordFieldProps) {
+  return (
+    <input
+      ref={inputRef}
+      type="password"
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault()
+          onSubmit?.()
         }
-        return next
-      })
-    }
-
-    window.addEventListener('keydown', handler)
-    return () => {
-      window.removeEventListener('keydown', handler)
-      // 本实例卸载时，若仍持有 token，释放它
-      if (activeAlbumToken === myToken.current) activeAlbumToken = ''
-    }
-  }, [active, albumId, setDigits, onComplete])
+      }}
+      placeholder={placeholder}
+      aria-label={ariaLabel}
+      aria-invalid={hasError || undefined}
+      autoFocus={autoFocus}
+      autoComplete={autoComplete}
+      disabled={disabled}
+      style={{
+        width: '100%',
+        maxWidth: '320px',
+        height: '46px',
+        padding: '0 14px',
+        borderRadius: 'var(--la-radius-md)',
+        backgroundColor: 'var(--la-bg-overlay)',
+        border: `1.5px solid ${hasError ? 'var(--la-danger)' : 'var(--la-border)'}`,
+        color: 'var(--la-text-primary)',
+        fontSize: 'var(--la-text-sm)',
+        outline: 'none',
+        boxSizing: 'border-box',
+        textAlign: 'center',
+        letterSpacing: '0.08em',
+        transition: 'border-color 150ms ease',
+      }}
+      onFocus={(e) => {
+        if (!hasError) e.currentTarget.style.borderColor = 'var(--la-accent)'
+      }}
+      onBlur={(e) => {
+        e.currentTarget.style.borderColor = hasError ? 'var(--la-danger)' : 'var(--la-border)'
+      }}
+    />
+  )
 }
 
 // ─────────────────────────────────────────────────────────
@@ -244,13 +115,14 @@ interface PasswordLockScreenProps {
 export const PasswordLockScreen = memo(function PasswordLockScreen({
   albumId, albumName, onUnlock, onBack,
 }: PasswordLockScreenProps) {
-  const [digits, setDigits]       = useState(['', '', '', '', '', ''])
-  const [shake, setShake]         = useState(false)
-  const [hasError, setHasError]   = useState(false)
-  const [errorMsg, setErrorMsg]   = useState<string | null>(null)
-  const [attempts, setAttempts]   = useState(0)
-  const [cooldown, setCooldown]   = useState(0)
+  const [password, setPassword] = useState('')
+  const [shake, setShake]       = useState(false)
+  const [hasError, setHasError] = useState(false)
+  const [errorMsg, setErrorMsg] = useState<string | null>(null)
+  const [attempts, setAttempts] = useState(0)
+  const [cooldown, setCooldown] = useState(0)
   const [verifying, setVerifying] = useState(false)
+  const inputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     if (cooldown <= 0) return
@@ -263,56 +135,56 @@ export const PasswordLockScreen = memo(function PasswordLockScreen({
     return () => clearInterval(id)
   }, [cooldown])
 
-  const resetPin = useCallback((withError?: string) => {
-    setTimeout(() => {
-      setDigits(['', '', '', '', '', ''])
-      setHasError(false)
-      setShake(false)
-      if (withError) setErrorMsg(withError)
-    }, 500)
-  }, [])
-
-  const handleComplete = useCallback(async (pin: string) => {
-    if (verifying || cooldown > 0) return
-    setVerifying(true)
-    try {
-      // SEC-H3: verifyPassword now returns an HMAC token string on success, null on failure
-      const token = await api.albums.verifyPassword(albumId, pin)
-      if (token) {
-        onUnlock(token)
-      } else {
-        const newAttempts = attempts + 1
-        setAttempts(newAttempts)
-        setHasError(true)
-        setShake(true)
-        if (newAttempts >= 3) {
-          setCooldown(10)
-          resetPin('连续错误次数过多，请等待冷却')
-        } else {
-          resetPin(`密码错误，还剩 ${3 - newAttempts} 次机会`)
-        }
-      }
-    } catch {
-      resetPin('验证失败，请重试')
-    } finally {
-      setVerifying(false)
-    }
-  }, [albumId, attempts, verifying, cooldown, onUnlock, resetPin])
-
-  // v3：传入 albumId，让 token 机制按相册隔离键盘输入
-  usePinInput(cooldown === 0 && !verifying, albumId, digits, setDigits, handleComplete)
-
-  // v3：albumId 变化时（React 复用组件实例切换相册），重置所有状态
-  // 防止 A 相册的 attempts/cooldown 残留影响 B 相册的解锁流程
+  // albumId 变化时（React 复用组件实例切换相册），重置所有状态，
+  // 防止 A 相册的 attempts/cooldown 残留影响 B 相册的解锁流程。
   useEffect(() => {
-    setDigits(['', '', '', '', '', ''])
+    setPassword('')
     setHasError(false)
     setShake(false)
     setErrorMsg(null)
     setAttempts(0)
     setCooldown(0)
     setVerifying(false)
+    const id = window.setTimeout(() => inputRef.current?.focus(), 80)
+    return () => window.clearTimeout(id)
   }, [albumId])
+
+  const handleSubmit = useCallback(async () => {
+    if (verifying || cooldown > 0 || password.length === 0) return
+    const candidate = password
+    setVerifying(true)
+    setErrorMsg(null)
+    try {
+      // SEC-H3: verifyPassword returns an HMAC token string on success, null on failure
+      const token = await api.albums.verifyPassword(albumId, candidate)
+      if (token) {
+        setPassword('')
+        onUnlock(token)
+      } else {
+        const newAttempts = attempts + 1
+        setAttempts(newAttempts)
+        setHasError(true)
+        setShake(true)
+        setPassword('')
+        if (newAttempts >= 3) {
+          setCooldown(10)
+          setErrorMsg('连续错误次数过多，请等待冷却')
+        } else {
+          setErrorMsg(`密码错误，还剩 ${3 - newAttempts} 次机会`)
+        }
+        window.setTimeout(() => {
+          setHasError(false)
+          setShake(false)
+          inputRef.current?.focus()
+        }, 500)
+      }
+    } catch {
+      setErrorMsg('验证失败，请重试')
+      inputRef.current?.focus()
+    } finally {
+      setVerifying(false)
+    }
+  }, [albumId, attempts, cooldown, onUnlock, password, verifying])
 
   const isCooling = cooldown > 0
 
@@ -376,12 +248,54 @@ export const PasswordLockScreen = memo(function PasswordLockScreen({
 
       <p style={{
         fontSize: 'var(--la-text-sm)', color: 'var(--la-text-secondary)',
-        margin: '0 0 40px', textAlign: 'center', lineHeight: '1.4',
+        margin: '0 0 24px', textAlign: 'center', lineHeight: '1.4',
       }}>
-        {isCooling ? `尝试次数过多，请等待 ${cooldown} 秒` : verifying ? '验证中…' : '输入 6 位数字密码'}
+        {isCooling ? `尝试次数过多，请等待 ${cooldown} 秒` : verifying ? '验证中…' : '输入相册密码'}
       </p>
 
-      <PinRow digits={digits} hasError={hasError} shake={shake} />
+      <form
+        onSubmit={(e) => { e.preventDefault(); void handleSubmit() }}
+        style={{ width: '100%', maxWidth: '320px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '12px' }}
+      >
+        <motion.div
+          animate={shake ? { x: [-8, 8, -6, 6, -4, 4, 0] } : { x: 0 }}
+          transition={{ duration: 0.4, ease: 'easeOut' }}
+          style={{ width: '100%' }}
+        >
+          <PasswordField
+            value={password}
+            onChange={setPassword}
+            onSubmit={() => { void handleSubmit() }}
+            ariaLabel="相册密码"
+            placeholder="请输入密码"
+            autoFocus
+            autoComplete="current-password"
+            disabled={verifying || isCooling}
+            hasError={hasError}
+            inputRef={inputRef}
+          />
+        </motion.div>
+
+        <button
+          type="submit"
+          disabled={verifying || isCooling || password.length === 0}
+          style={{
+            width: '100%', height: '42px', borderRadius: 'var(--la-radius-md)',
+            border: 'none',
+            backgroundColor: verifying || isCooling || password.length === 0
+              ? 'var(--la-fill-disabled)'
+              : 'var(--la-accent-fill)',
+            color: verifying || isCooling || password.length === 0
+              ? 'var(--la-text-disabled)'
+              : 'var(--la-text-on-accent)',
+            fontSize: 'var(--la-text-sm)', fontWeight: 'var(--la-weight-medium)',
+            cursor: verifying || isCooling || password.length === 0 ? 'not-allowed' : 'default',
+            transition: 'background-color 120ms ease',
+          }}
+        >
+          {verifying ? '验证中…' : '解锁'}
+        </button>
+      </form>
 
       <div style={{ height: '32px', marginTop: '16px', display: 'flex', alignItems: 'center' }}>
         <AnimatePresence mode="wait">
@@ -463,6 +377,8 @@ export function PrivateAlbumView({ albumId, albumName, hasPassword }: PrivateAlb
 
   // SEC-H3: re-lock when backend rejects the session token (called from usePhotoCollection)
   const handleTokenExpired = useCallback(() => {
+    // 令牌过期时预览层可能仍打开着私密照片；先关闭再上锁。
+    usePreviewController.getState().close()
     setSessionToken(null)
     usePrivateSessionStore.getState().clearSession(albumId)
     setUnlocked(false)
@@ -479,6 +395,8 @@ export function PrivateAlbumView({ albumId, albumName, hasPassword }: PrivateAlb
   useEffect(() => {
     const isHere = currentView.type === 'album' && currentView.albumId === albumId
     if (!isHere) {
+      // 离开相册时如果预览还开着，先关闭，避免私密照片残留在遮罩层。
+      usePreviewController.getState().close()
       setUnlocked(false)
       setSessionToken(null)  // SEC-H3: discard token when leaving the album
       usePrivateSessionStore.getState().clearSession(albumId)
@@ -578,68 +496,73 @@ type WizardStep = 'name' | 'password' | 'confirm'
 export const CreatePrivateAlbumDialog = memo(function CreatePrivateAlbumDialog({
   onClose, onCreated,
 }: CreatePrivateAlbumDialogProps) {
-  const [step, setStep]             = useState<WizardStep>('name')
-  const [albumName, setAlbumName]   = useState('私密相册')
-  const [password, setPassword]     = useState(['', '', '', '', '', ''])
-  const [confirmPin, setConfirmPin] = useState(['', '', '', '', '', ''])
-  const [nameError, setNameError]   = useState<string | null>(null)
-  const [pinError, setPinError]     = useState<string | null>(null)
-  const [pwShake, _setPwShake]      = useState(false)
-  const [cfShake, setCfShake]       = useState(false)
-  const [creating, setCreating]     = useState(false)
-  const nameInputRef                = useRef<HTMLInputElement>(null)
+  const [step, setStep]                   = useState<WizardStep>('name')
+  const [albumName, setAlbumName]         = useState('私密相册')
+  const [password, setPassword]           = useState('')
+  const [confirmPassword, setConfirmPassword] = useState('')
+  const [nameError, setNameError]         = useState<string | null>(null)
+  const [passwordError, setPasswordError] = useState<string | null>(null)
+  const [confirmError, setConfirmError]   = useState<string | null>(null)
+  const [pwShake, setPwShake]             = useState(false)
+  const [cfShake, setCfShake]             = useState(false)
+  const [creating, setCreating]           = useState(false)
+  const nameInputRef                      = useRef<HTMLInputElement>(null)
+  const passwordInputRef                  = useRef<HTMLInputElement>(null)
+  const confirmInputRef                   = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
-    if (step === 'name') {
-      setTimeout(() => nameInputRef.current?.focus(), 80)
-    }
+    const id = window.setTimeout(() => {
+      if (step === 'name') nameInputRef.current?.focus()
+      else if (step === 'password') passwordInputRef.current?.focus()
+      else confirmInputRef.current?.focus()
+    }, 80)
+    return () => window.clearTimeout(id)
   }, [step])
 
-  const handlePasswordComplete = useCallback((_pin: string) => {
-    setConfirmPin(['', '', '', '', '', ''])
-    setPinError(null)
-    setStep('confirm')
-  }, [])
-
-  const handleConfirmComplete = useCallback((pin: string) => {
-    const pw = password.join('')
-    if (pin !== pw) {
-      setPinError('两次密码不一致，请重试')
-      setCfShake(true)
-      setTimeout(() => {
-        setConfirmPin(['', '', '', '', '', ''])
-        setCfShake(false)
-        setPinError(null)
-      }, 600)
+  const handlePasswordNext = useCallback(() => {
+    const ruleError = validatePrivatePassword(password)
+    if (ruleError) {
+      setPasswordError(ruleError)
+      setPwShake(true)
+      window.setTimeout(() => setPwShake(false), 600)
+      passwordInputRef.current?.focus()
+      return
     }
+    setPasswordError(null)
+    setConfirmPassword('')
+    setConfirmError(null)
+    setStep('confirm')
   }, [password])
-
-  usePinInput(step === 'password', 'wizard-pw', password, setPassword, handlePasswordComplete)
-  usePinInput(step === 'confirm', 'wizard-cf', confirmPin, setConfirmPin, handleConfirmComplete)
 
   const handleCreate = useCallback(async () => {
     const name = albumName.trim()
-    if (!name) { setNameError('请输入相册名称'); return }
-    const pw = password.join('')
-    const cf = confirmPin.join('')
-    if (pw.length !== 6) { setStep('password'); return }
-    if (pw !== cf) { setPinError('两次密码不一致'); return }
+    if (!name) { setNameError('请输入相册名称'); setStep('name'); return }
+    const ruleError = validatePrivatePassword(password)
+    if (ruleError) { setPasswordError(ruleError); setStep('password'); return }
+    if (password !== confirmPassword) {
+      setConfirmError('两次密码不一致，请重试')
+      setCfShake(true)
+      window.setTimeout(() => setCfShake(false), 600)
+      return
+    }
     setCreating(true)
     try {
-      const album = await api.albums.createPrivate(name, pw)
+      const album = await api.albums.createPrivate(name, password)
       onCreated(album.id)
       onClose()
     } catch {
-      setPinError('创建失败，请重试')
+      setConfirmError('创建失败，请重试')
     } finally {
       setCreating(false)
     }
-  }, [albumName, password, confirmPin, onCreated, onClose])
+  }, [albumName, password, confirmPassword, onCreated, onClose])
 
-  const pwFilled    = password.every(Boolean)
-  const cfFilled    = confirmPin.every(Boolean)
-  const cfMatchesPw = cfFilled && confirmPin.join('') === password.join('')
-  const canCreate   = pwFilled && cfMatchesPw && !pinError
+  const passwordRuleError = validatePrivatePassword(password)
+  const confirmMismatch   = confirmPassword.length > 0 && confirmPassword !== password
+  const canCreate         = password.length > 0
+    && passwordRuleError == null
+    && confirmPassword.length > 0
+    && !confirmMismatch
 
   const stepLabels = ['相册名称', '设置密码', '确认密码']
   const stepIndex  = step === 'name' ? 0 : step === 'password' ? 1 : 2
@@ -648,6 +571,9 @@ export const CreatePrivateAlbumDialog = memo(function CreatePrivateAlbumDialog({
     <AnimatePresence>
       <motion.div
         key="create-private-overlay"
+        role="dialog"
+        aria-modal="true"
+        aria-label="新建私密相册"
         initial={{ opacity: 0 }}
         animate={{ opacity: 1 }}
         exit={{ opacity: 0 }}
@@ -731,7 +657,6 @@ export const CreatePrivateAlbumDialog = memo(function CreatePrivateAlbumDialog({
                     <input
                       ref={nameInputRef}
                       type="text"
-                      data-pin-ignore="true"
                       value={albumName}
                       onChange={(e) => { setAlbumName(e.target.value); setNameError(null) }}
                       onKeyDown={(e) => {
@@ -787,20 +712,50 @@ export const CreatePrivateAlbumDialog = memo(function CreatePrivateAlbumDialog({
                       fontSize: 'var(--la-text-sm)', color: 'var(--la-text-secondary)',
                       textAlign: 'center', margin: '0 0 20px',
                     }}>
-                      设置 6 位数字密码
+                      设置相册密码
                     </p>
-                    <PinRow digits={password} hasError={false} shake={pwShake} />
+                    <motion.div
+                      animate={pwShake ? { x: [-8, 8, -6, 6, -4, 4, 0] } : { x: 0 }}
+                      transition={{ duration: 0.4, ease: 'easeOut' }}
+                      style={{ width: '100%', display: 'flex', justifyContent: 'center' }}
+                    >
+                      <PasswordField
+                        value={password}
+                        onChange={(value) => { setPassword(value); setPasswordError(null) }}
+                        onSubmit={handlePasswordNext}
+                        ariaLabel="设置私密相册密码"
+                        placeholder="至少 8 位字母或数字"
+                        autoFocus
+                        autoComplete="new-password"
+                        hasError={!!passwordError}
+                        inputRef={passwordInputRef}
+                      />
+                    </motion.div>
+                    <div style={{ minHeight: '22px', marginTop: '8px', display: 'flex', alignItems: 'center' }}>
+                      <AnimatePresence mode="wait">
+                        {passwordError && (
+                          <motion.p
+                            key={passwordError}
+                            initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }}
+                            exit={{ opacity: 0 }} transition={{ duration: 0.15 }}
+                            style={{ fontSize: 'var(--la-text-xs)', color: 'var(--la-danger-text)', margin: 0, textAlign: 'center' }}
+                          >
+                            {passwordError}
+                          </motion.p>
+                        )}
+                      </AnimatePresence>
+                    </div>
                     <p style={{
                       fontSize: 'var(--la-text-xs)', color: 'var(--la-text-secondary)',
-                      textAlign: 'center', margin: '16px 0 0',
+                      textAlign: 'center', margin: '4px 0 0',
                     }}>
-                      请记住您的密码，忘记后将无法恢复
+                      至少 8 位，只能使用英文字母和数字
                     </p>
                     <p style={{
-                      fontSize: 'var(--la-text-xs)', color: 'var(--la-accent-text)',
-                      textAlign: 'center', margin: '10px 0 0',
+                      fontSize: 'var(--la-text-xs)', color: 'var(--la-text-secondary)',
+                      textAlign: 'center', margin: '8px 0 0',
                     }}>
-                      直接在键盘上输入数字即可
+                      请记住您的密码，忘记后将无法恢复
                     </p>
                   </motion.div>
                 )}
@@ -819,12 +774,29 @@ export const CreatePrivateAlbumDialog = memo(function CreatePrivateAlbumDialog({
                     }}>
                       再次输入密码确认
                     </p>
-                    <PinRow digits={confirmPin} hasError={!!pinError} shake={cfShake} />
-                    <div style={{ height: '28px', marginTop: '12px', display: 'flex', alignItems: 'center' }}>
+                    <motion.div
+                      animate={cfShake ? { x: [-8, 8, -6, 6, -4, 4, 0] } : { x: 0 }}
+                      transition={{ duration: 0.4, ease: 'easeOut' }}
+                      style={{ width: '100%', display: 'flex', justifyContent: 'center' }}
+                    >
+                      <PasswordField
+                        value={confirmPassword}
+                        onChange={(value) => { setConfirmPassword(value); setConfirmError(null) }}
+                        onSubmit={() => { void handleCreate() }}
+                        ariaLabel="确认私密相册密码"
+                        placeholder="再次输入密码"
+                        autoFocus
+                        autoComplete="new-password"
+                        disabled={creating}
+                        hasError={!!confirmError || confirmMismatch}
+                        inputRef={confirmInputRef}
+                      />
+                    </motion.div>
+                    <div style={{ minHeight: '28px', marginTop: '12px', display: 'flex', alignItems: 'center' }}>
                       <AnimatePresence mode="wait">
-                        {pinError && (
+                        {(confirmError || confirmMismatch) && (
                           <motion.p
-                            key={pinError}
+                            key={confirmError ?? 'mismatch'}
                             initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }}
                             exit={{ opacity: 0 }} transition={{ duration: 0.15 }}
                             style={{
@@ -832,17 +804,17 @@ export const CreatePrivateAlbumDialog = memo(function CreatePrivateAlbumDialog({
                               margin: 0, textAlign: 'center',
                             }}
                           >
-                            {pinError}
+                            {confirmError ?? '两次密码不一致'}
                           </motion.p>
                         )}
                       </AnimatePresence>
                     </div>
-                    {!pinError && (
+                    {!confirmError && !confirmMismatch && (
                       <p style={{
                         fontSize: 'var(--la-text-xs)', color: 'var(--la-accent-text)',
                         textAlign: 'center', margin: '4px 0 0',
                       }}>
-                        直接在键盘上输入数字即可
+                        输入完成后点击「创建私密相册」
                       </p>
                     )}
                   </motion.div>
@@ -859,8 +831,8 @@ export const CreatePrivateAlbumDialog = memo(function CreatePrivateAlbumDialog({
                   if (step === 'name') { onClose() }
                   if (step === 'password') { setStep('name') }
                   if (step === 'confirm') {
-                    setConfirmPin(['', '', '', '', '', ''])
-                    setPinError(null)
+                    setConfirmPassword('')
+                    setConfirmError(null)
                     setStep('password')
                   }
                 }}
@@ -901,25 +873,19 @@ export const CreatePrivateAlbumDialog = memo(function CreatePrivateAlbumDialog({
               {/* 步骤2 → 下一步 */}
               {step === 'password' && (
                 <button
-                  onClick={() => {
-                    if (pwFilled) {
-                      setConfirmPin(['', '', '', '', '', ''])
-                      setPinError(null)
-                      setStep('confirm')
-                    }
-                  }}
-                  disabled={!pwFilled}
+                  onClick={handlePasswordNext}
+                  disabled={password.length === 0}
                   style={{
                     flex: 1, height: '40px', borderRadius: 'var(--la-radius-md)',
-                    backgroundColor: pwFilled ? 'var(--la-accent-fill)' : 'var(--la-fill-disabled)',
-                    border: pwFilled ? 'none' : '1px solid var(--la-border)',
-                    color: pwFilled ? 'var(--la-text-on-accent)' : 'var(--la-text-disabled)',
+                    backgroundColor: password.length > 0 ? 'var(--la-accent-fill)' : 'var(--la-fill-disabled)',
+                    border: password.length > 0 ? 'none' : '1px solid var(--la-border)',
+                    color: password.length > 0 ? 'var(--la-text-on-accent)' : 'var(--la-text-disabled)',
                     fontSize: 'var(--la-text-sm)', fontWeight: 'var(--la-weight-medium)',
-                    cursor: pwFilled ? 'default' : 'not-allowed',
+                    cursor: password.length > 0 ? 'default' : 'not-allowed',
                     transition: 'background-color 100ms ease',
                   }}
-                  onMouseEnter={(e) => { if (pwFilled) e.currentTarget.style.backgroundColor = 'var(--la-accent-fill-hover)' }}
-                  onMouseLeave={(e) => { if (pwFilled) e.currentTarget.style.backgroundColor = 'var(--la-accent-fill)' }}
+                  onMouseEnter={(e) => { if (password.length > 0) e.currentTarget.style.backgroundColor = 'var(--la-accent-fill-hover)' }}
+                  onMouseLeave={(e) => { if (password.length > 0) e.currentTarget.style.backgroundColor = 'var(--la-accent-fill)' }}
                 >
                   下一步
                 </button>
