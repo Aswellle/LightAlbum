@@ -550,7 +550,13 @@ fn run_scan(
                         paths.push(p.file_path);
                     }
                 }
-                let _ = photo_db::soft_delete(&conn, &missing_ids);
+                // 不能调用 soft_delete：那会写入 deleted_at，把“文件暂时
+                // 不可达”当成用户主动删除，30 天后回收站清理会永久删除
+                // 原文件。mark_missing 保持 deleted_at = NULL，可被重新扫描
+                // 复活，也不会进入回收站自动清理。
+                for missing_path in &paths {
+                    let _ = photo_db::mark_missing(&conn, missing_path);
+                }
                 paths
             }
         }
