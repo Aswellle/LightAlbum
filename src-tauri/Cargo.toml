@@ -43,7 +43,11 @@ r2d2_sqlite         = "0.36"
 lru                 = "0.18.2"
 
 # 图片处理
-image = "0.25"
+# AVIF 由 Sharp sidecar 处理（pipeline 的 sidecar 分支），原生解码只需要
+# 常规格式。关闭默认特性可移除 ravif/rav1e 及其失修依赖（paste/rand 0.9）。
+image = { version = "0.25", default-features = false, features = [
+    "jpeg", "png", "webp", "bmp", "tiff", "gif",
+] }
 webp  = "0.3"
 
 # 相机 RAW 内嵌预览提取（CR2/CR3/NEF/ARW/DNG/ORF/RW2/RAF …）

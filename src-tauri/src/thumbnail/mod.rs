@@ -115,7 +115,7 @@ pub const RAW_FORMATS: &[&str] = &[
 pub const SIDECAR_FORMATS: &[&str] = &[
     "heic",
     "heif", // iPhone / HEIF（HEVC，sharp 预编译版不支持，sidecar 用 WASM 回退）
-    "avif", // AVIF（image crate 支持有限）
+    "avif", // AVIF（Rust 侧未启用原生编码器，统一交给 Sharp sidecar）
 ];
 
 pub fn is_raw_format(path: &std::path::Path) -> bool {
