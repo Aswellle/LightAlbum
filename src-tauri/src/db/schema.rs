@@ -40,7 +40,7 @@ use std::path::Path;
 
 /// 当前最新 schema 版本号。迁移备份逻辑使用此常量判断是否需要备份，
 /// 新增迁移版本时只需更新此处，无需修改 run_migrations 中的判断条件。
-const LATEST_VERSION: i32 = 5;
+const LATEST_VERSION: i32 = 6;
 
 /// 应用启动时调用，确保数据库 Schema 是最新状态
 ///
@@ -111,6 +111,19 @@ pub fn run_migrations(conn: &Connection, db_path: &Path) -> Result<()> {
         apply_v5_search_text(conn)?;
         conn.execute_batch("PRAGMA user_version = 5;")?;
         tracing::info!("Migration v5 applied successfully");
+    }
+
+    // V6：library_meta（持久化图库 revision，跨重启保持单调）
+    if version < 6 {
+        tracing::info!("Applying DB migration v6: library metadata");
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS library_meta (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );",
+        )?;
+        conn.execute_batch("PRAGMA user_version = 6;")?;
+        tracing::info!("Migration v6 applied successfully");
     }
 
     tracing::info!("Database schema is up to date (version {})", {

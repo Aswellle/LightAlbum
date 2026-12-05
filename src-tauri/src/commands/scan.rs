@@ -591,7 +591,9 @@ fn run_scan(
 
     let revision =
         if !added_paths.is_empty() || !modified_paths.is_empty() || !removed_paths.is_empty() {
-            revision.fetch_add(1, Ordering::SeqCst) + 1
+            let next = revision.fetch_add(1, Ordering::SeqCst) + 1;
+            crate::state::store_revision(&db, next);
+            next
         } else {
             revision.load(Ordering::SeqCst)
         };
