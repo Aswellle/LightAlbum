@@ -106,13 +106,35 @@ function TitleBarButton({ onClick, label, danger, children }: TitleBarButtonProp
 
 interface ResizeHandleProps { onPointerDown: (e: ReactPointerEvent) => void; isResizing: boolean }
 
+/**
+ * 侧边栏拖拽分隔条。
+ *
+ * 过去它是一条 4px 宽、背景透明的布局列，透出应用背景色 —— 在侧边栏与
+ * 工具栏 / 状态栏之间形成一条明显的黑色缝隙，把窗口切成互不相连的三块
+ * （浅色主题下尤其刺眼）。
+ *
+ * 现在分隔条不占布局宽度：命中区用绝对定位横跨边界，侧边栏的 1px 边框
+ * 直接与右侧内容区相接，整个外框是连续的一体。
+ */
 function SidebarResizeHandle({ onPointerDown, isResizing }: ResizeHandleProps) {
   return (
-    <div onPointerDown={onPointerDown} role="separator" aria-label="调整侧边栏宽度" aria-orientation="vertical"
-      style={{ width: '4px', flexShrink: 0, cursor: 'col-resize', position: 'relative', zIndex: 10, backgroundColor: isResizing ? 'var(--la-accent)' : 'transparent', transition: 'background-color 150ms ease' }}
-      onMouseEnter={(e) => { if (!isResizing) e.currentTarget.style.backgroundColor = 'var(--la-border-strong)' }}
-      onMouseLeave={(e) => { if (!isResizing) e.currentTarget.style.backgroundColor = 'transparent' }}
-    />
+    <div
+      onPointerDown={onPointerDown}
+      role="separator"
+      aria-label="调整侧边栏宽度"
+      aria-orientation="vertical"
+      style={{ width: 0, flexShrink: 0, position: 'relative', zIndex: 10, cursor: 'col-resize' }}
+    >
+      <div
+        style={{
+          position: 'absolute', top: 0, bottom: 0, left: '-3px', width: '7px',
+          backgroundColor: isResizing ? 'var(--la-accent)' : 'transparent',
+          transition: 'background-color 150ms ease',
+        }}
+        onMouseEnter={(e) => { if (!isResizing) e.currentTarget.style.backgroundColor = 'var(--la-border-strong)' }}
+        onMouseLeave={(e) => { if (!isResizing) e.currentTarget.style.backgroundColor = 'transparent' }}
+      />
+    </div>
   )
 }
 
