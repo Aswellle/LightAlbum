@@ -24,6 +24,7 @@ import { DateGroup } from '@/components/grid/DateGroup'
 import { GridItem } from '@/components/grid/GridItem'
 import { GridSkeleton } from '@/components/grid/GridSkeleton'
 import { GridEmptyState } from '@/components/grid/GridEmptyState'
+import { resolveGridState, type ViewContentHint } from './gridState'
 
 // ─────────────────────────────────────────────────────────
 //  EntityCell — 单实体订阅，实体变化只重渲染自身
@@ -110,6 +111,8 @@ interface VirtualPhotoGridProps {
   viewKey?: string
   onLoadMore?: () => void
   hasMore?: boolean
+  /** 视图元数据提供的空/非空提示（避免空视图闪骨架屏） */
+  contentHint?: ViewContentHint
 }
 
 export const VirtualPhotoGrid = memo(function VirtualPhotoGrid({
@@ -119,6 +122,7 @@ export const VirtualPhotoGrid = memo(function VirtualPhotoGrid({
   viewKey,
   onLoadMore,
   hasMore = false,
+  contentHint = 'unknown',
 }: VirtualPhotoGridProps) {
   const config = useLayoutStore(selectGridConfig)
   const { isFast, onScroll: onScrollVelocity } = useScrollVelocity()
@@ -156,13 +160,19 @@ export const VirtualPhotoGrid = memo(function VirtualPhotoGrid({
     [onScrollVelocity, onLoadMore, hasMore],
   )
 
-  // ── 内容 / 骨架屏 / 空态（三态互斥，判定与旧版一致）──
+  // ── 内容 / 骨架屏 / 空态 / 等待（四态互斥）──
   if (!config) return null
   const { columns, itemSize, gap } = config
   const orderedIds = collection?.orderedIds ?? []
-  const hasContent = isSynced && orderedIds.length > 0
-  const showSkeleton = !hasContent && (isLoading || !isSynced)
-  const showEmpty = !hasContent && !isLoading && isSynced
+  const state = resolveGridState({
+    synced:      isSynced,
+    loading:     isLoading,
+    itemCount:   orderedIds.length,
+    contentHint,
+  })
+  const hasContent   = state === 'content'
+  const showSkeleton = state === 'skeleton'
+  const showEmpty    = state === 'empty'
 
   return (
     <div
@@ -170,7 +180,7 @@ export const VirtualPhotoGrid = memo(function VirtualPhotoGrid({
       onScroll={handleScroll}
       data-testid="photo-grid"
       // 三态标记：E2E 逐帧断言「不出现空白网格 / 空态闪烁」的观测点
-      data-grid-state={hasContent ? 'content' : showSkeleton ? 'skeleton' : 'empty'}
+      data-grid-state={state}
       style={{
         height: '100%',
         overflowY: 'auto',

@@ -70,9 +70,9 @@ test.describe('启动阶段', () => {
     const favoritesNav = page.getByRole('button', { name: '收藏' })
     await expect(favoritesNav).toBeVisible({ timeout: 5_000 })
 
-    // 首次数据仍在途中（网格应为骨架屏）
+    // 首次数据仍在途中：已确认有照片时显示骨架屏；计数未知时保持静态等待
     const { gridState } = await lastProbe(page)
-    expect(['skeleton', 'none']).toContain(gridState)
+    expect(['skeleton', 'pending', 'none']).toContain(gridState)
 
     await favoritesNav.click()
 

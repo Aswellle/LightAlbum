@@ -19,6 +19,8 @@ import { useCallback, memo, useMemo } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { useQueryClient } from '@tanstack/react-query'
 import { useCollectionStore, selectFacadeCollection } from '@/stores/collectionStore'
+import { useViewContentHint } from '@/features/library/hooks/useViewContentHint'
+import { resolveGridState } from '@/features/library/grid/gridState'
 import { removePhotosFromStores } from '@/data/photos/photoMutations'
 import { VirtualPhotoGrid } from '@/features/library/grid/VirtualPhotoGrid'
 import {
@@ -419,10 +421,16 @@ function TrashEmptyState() {
 export function TrashView() {
   const { isLoading, isSynced, viewKey, loadMore, hasMore } = usePhotoQuery()
   const collection = useCollectionStore(selectFacadeCollection)
-  // 空态只在「内容已对应当前视图 + 确实没有照片 + 不在加载中」时出现，
-  //       否则进入回收站视图会先闪一下空态
-  const isEmpty =
-    isSynced && !isLoading && (collection?.orderedIds.length ?? 0) === 0
+  const contentHint = useViewContentHint()
+  // 四态判定：空回收站直接显示专属空态，不播放骨架屏；
+  //       是否为空由同步状态里的 deletedCount 提前提示。
+  const state = resolveGridState({
+    synced:      isSynced,
+    loading:     isLoading,
+    itemCount:   collection?.orderedIds.length ?? 0,
+    contentHint,
+  })
+  const isEmpty = state === 'empty'
 
   return (
     <div style={{ height: '100%', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
@@ -438,6 +446,7 @@ export function TrashView() {
             viewKey={viewKey}
             onLoadMore={loadMore}
             hasMore={hasMore}
+            contentHint={contentHint}
           />
         )}
       </div>

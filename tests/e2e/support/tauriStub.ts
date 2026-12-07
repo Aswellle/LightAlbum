@@ -257,10 +257,17 @@ export async function installTauriStub(page: Page, options: StubOptions = {}): P
                 gridDensity: 2,
                 sortBy: 'created_at',
                 sortAsc: false,
-                watchedFolders: [],
                 sidebarWidth: 220,
                 autoHidePreviewUI: true,
                 previewOnDoubleClick: false,
+                layoutMode: 'grid',
+                confirmBeforeDelete: true,
+                recycleBinRetentionDays: 30,
+                thumbnailCacheLimitMb: 5120,
+                thumbnailThreads: 0,
+                fileWatcherEnabled: true,
+                preloadThumbnails: true,
+                thumbnailBackfillOnStartup: true,
                 ...settings,
               }
             case 'photos_list': {
@@ -288,10 +295,22 @@ export async function installTauriStub(page: Page, options: StubOptions = {}): P
             case 'search_stats':
               if (delayMs) await sleep(delayMs)
               return {
-                totalPhotos:    photos.length,
-                totalAlbums:    0,
-                totalTags:      tags.length,
-                totalSizeBytes: 0,
+                totalPhotos:     photos.length,
+                totalFavorites:  favorites.length,
+                totalAlbums:     0,
+                totalTags:       tags.length,
+                totalSizeBytes:  0,
+                formatDistribution: {},
+                cameraDistribution: {},
+                dateRange:       { earliest: null, latest: null },
+                monthlyCounts:   [],
+              }
+            case 'library_get_sync_state':
+              return {
+                revision:     0,
+                photoCount:   photos.length,
+                deletedCount: 0,
+                lastScanAt:   null,
               }
             case 'albums_list':
             case 'albums_list_all':
