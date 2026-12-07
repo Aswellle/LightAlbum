@@ -31,6 +31,7 @@ import { api } from '@/services/tauriIpc'
 import { toast } from '@/stores/uiStore'
 import { VirtualPhotoGrid } from '@/features/library/grid/VirtualPhotoGrid'
 import { WaterfallGridV2 } from '@/features/library/grid/WaterfallGridV2'
+import { useViewContentHint } from '@/features/library/hooks/useViewContentHint'
 import { useQueryClient } from '@tanstack/react-query'
 
 const EMPTY_IDS: string[] = []
@@ -58,6 +59,9 @@ export function PhotoGrid() {
   const viewKey   = tagQuery.isTagSearch ? tagQuery.viewKey   : baseQuery.viewKey
   const loadMore  = tagQuery.isTagSearch ? tagQuery.loadMore : baseQuery.loadMore
   const hasMore   = tagQuery.isTagSearch ? tagQuery.hasMore  : baseQuery.hasMore
+
+  // 空视图不播放骨架屏：用视图元数据（总数/收藏数/相册计数等）提前判断。
+  const contentHint = useViewContentHint()
 
   // ── 键盘快捷键 ──
   useKeyboard(allIds)
@@ -130,6 +134,7 @@ export function PhotoGrid() {
         viewKey={viewKey}
         onLoadMore={loadMore}
         hasMore={hasMore}
+        contentHint={contentHint}
       />
     )
   }
@@ -142,6 +147,7 @@ export function PhotoGrid() {
       viewKey={viewKey}
       onLoadMore={loadMore}
       hasMore={hasMore}
+      contentHint={contentHint}
     />
   )
 }

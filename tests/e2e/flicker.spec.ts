@@ -17,6 +17,7 @@ import {
   assertNoBlankOrEmptyFrames,
   drainProbe,
   installTauriStub,
+  lastProbe,
   waitForView,
 } from './support/tauriStub'
 
@@ -68,6 +69,30 @@ test.describe('内容区无闪烁', () => {
     const last = frames[frames.length - 1]
     expect(last.gridState).toBe('content')
     expect(last.statusTotal).toBe(6)
+  })
+
+  test('切换到空视图：直接显示空态，不出现骨架屏', async ({ page }) => {
+    await installTauriStub(page, { favorites: [] })
+    await page.goto('/')
+    await page.waitForSelector('nav', { timeout: 15_000 })
+    await waitForView(page, 12)
+    await drainProbe(page)
+
+    await clickNavInPage(page, '收藏')
+    await expect
+      .poll(async () => {
+        const p = await lastProbe(page)
+        return { state: p.gridState, total: p.statusTotal }
+      }, { timeout: 15_000 })
+      .toMatchObject({ state: 'empty', total: 0 })
+
+    const clickAt = await readClickAt(page)
+    const frames = await drainProbe(page)
+    const afterClick = frames.filter((f) => f.ts >= clickAt)
+
+    expect(afterClick.length).toBeGreaterThan(0)
+    expect(afterClick.map((f) => f.gridState)).not.toContain('skeleton')
+    expect(afterClick[afterClick.length - 1].gridState).toBe('empty')
   })
 
   test('切换回已缓存视图：当帧完成替换，不出现骨架屏 / 空态 / 空白帧', async ({ page }) => {

@@ -37,6 +37,7 @@ import type { WaterfallItem } from '../layout/waterfallLayout'
 import { Icon } from '@/components/common/Icon'
 import { GridSkeleton } from '@/components/grid/GridSkeleton'
 import { GridEmptyState } from '@/components/grid/GridEmptyState'
+import { resolveGridState, type ViewContentHint } from './gridState'
 
 // ─────────────────────────────────────────────────────────
 //  单个瀑布流项目
@@ -176,6 +177,8 @@ interface WaterfallGridV2Props {
   viewKey?: string
   onLoadMore?: () => void
   hasMore?: boolean
+  /** 视图元数据提供的空/非空提示（避免空视图闪骨架屏） */
+  contentHint?: ViewContentHint
 }
 
 export const WaterfallGridV2 = memo(function WaterfallGridV2({
@@ -185,6 +188,7 @@ export const WaterfallGridV2 = memo(function WaterfallGridV2({
   viewKey,
   onLoadMore,
   hasMore = false,
+  contentHint = 'unknown',
 }: WaterfallGridV2Props) {
   const gridConfig = useLayoutStore(selectGridConfig)
   const { isFast, onScroll: onScrollVelocity } = useScrollVelocity()
@@ -230,12 +234,18 @@ export const WaterfallGridV2 = memo(function WaterfallGridV2({
 
   if (!config) return null
 
-  // ── 三态互斥（与固定网格一致）──
+  // ── 四态互斥（与固定网格一致）──
   const { columnCount, columnWidth, gap } = config
   const orderedIds = collection?.orderedIds ?? []
-  const hasContent = isSynced && orderedIds.length > 0
-  const showSkeleton = !hasContent && (isLoading || !isSynced)
-  const showEmpty = !hasContent && !isLoading && isSynced
+  const state = resolveGridState({
+    synced:      isSynced,
+    loading:     isLoading,
+    itemCount:   orderedIds.length,
+    contentHint,
+  })
+  const hasContent   = state === 'content'
+  const showSkeleton = state === 'skeleton'
+  const showEmpty    = state === 'empty'
 
   return (
     <div
@@ -243,7 +253,7 @@ export const WaterfallGridV2 = memo(function WaterfallGridV2({
       onScroll={handleScroll}
       data-testid="photo-grid"
       // 三态标记：E2E 逐帧断言「不出现空白网格 / 空态闪烁」的观测点
-      data-grid-state={hasContent ? 'content' : showSkeleton ? 'skeleton' : 'empty'}
+      data-grid-state={state}
       style={{
         height: '100%',
         overflowY: 'auto',
