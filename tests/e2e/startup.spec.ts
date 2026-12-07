@@ -18,8 +18,10 @@ import {
   expectNoRenderCrash,
   installTauriStub,
   lastProbe,
+  readAlbumsResolvedAt,
   readInvokes,
   readListResolvedAt,
+  readTagsResolvedAt,
 } from './support/tauriStub'
 
 const DELAY_MS = 1_500
@@ -48,8 +50,13 @@ test.describe('启动阶段', () => {
       .map((f) => `${f.albumHint ? 'A' : '-'}${f.tagHint ? 'T' : '-'}@${Math.round(f.ts)}`)
       .join(' ')
 
-    // 核心回归不变量：数据到达之前的任何一帧都不得出现空态引导文案
-    const premature = frames.filter((f) => (f.albumHint || f.tagHint) && f.ts < resolvedAt)
+    // 核心回归不变量：各自的数据到达之前，不得出现对应的空态引导文案。
+    // 两个列表请求独立返回，不能用「最晚一个」的时间统一判断。
+    const albumsAt = await readAlbumsResolvedAt(page)
+    const tagsAt   = await readTagsResolvedAt(page)
+    const premature = frames.filter(
+      (f) => (f.albumHint && f.ts < albumsAt) || (f.tagHint && f.ts < tagsAt),
+    )
     expect(premature.length, trace).toBe(0)
 
     // 守卫：采样必须覆盖到「数据到达之后」，否则上面的 0 可能是「没采到」造成的假通过
