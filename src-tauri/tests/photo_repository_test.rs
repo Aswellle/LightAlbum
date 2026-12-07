@@ -291,6 +291,56 @@ fn test_purge_old_trash_only_removes_expired() {
     assert!(photo_db::get_by_id(&conn, &recent_id).unwrap().is_some());
 }
 
+/// 设置页的回收站保留期必须真正传给 SQL：7 天保留期下，10 天前删除的
+/// 照片被清理，2 天前删除的照片保留。
+#[test]
+fn test_purge_old_trash_uses_configured_retention_days() {
+    use light_album_lib::db::photo as photo_db;
+
+    let (_dir, repo, pool) = make_repo();
+    repo.insert_batch(&[
+        sample_photo("/photos/ten-days.jpg"),
+        sample_photo("/photos/two-days.jpg"),
+    ])
+    .unwrap();
+
+    let conn = pool.get().unwrap();
+    let ten_days_id = photo_db::get_by_path(&conn, "/photos/ten-days.jpg")
+        .unwrap()
+        .unwrap()
+        .id;
+    let two_days_id = photo_db::get_by_path(&conn, "/photos/two-days.jpg")
+        .unwrap()
+        .unwrap()
+        .id;
+    drop(conn);
+
+    repo.soft_delete(&[ten_days_id.clone(), two_days_id.clone()])
+        .unwrap();
+
+    {
+        let conn = pool.get().unwrap();
+        conn.execute(
+            "UPDATE photos SET deleted_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 days') WHERE id = ?1",
+            rusqlite::params![ten_days_id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE photos SET deleted_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-2 days') WHERE id = ?1",
+            rusqlite::params![two_days_id],
+        )
+        .unwrap();
+    }
+
+    let expired = repo.purge_old_trash(7).unwrap();
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].0, ten_days_id);
+
+    let conn = pool.get().unwrap();
+    assert!(photo_db::get_by_id(&conn, &ten_days_id).unwrap().is_none());
+    assert!(photo_db::get_by_id(&conn, &two_days_id).unwrap().is_some());
+}
+
 /// Regression test for the data-loss fix: photos the file watcher marked missing
 /// (mark_missing → is_deleted=1, deleted_at=NULL) are NOT user trash and must never
 /// be auto-purged — their original files may just be temporarily offline (unplugged
