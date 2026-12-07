@@ -232,6 +232,16 @@ impl ThumbnailCache {
     pub fn max_bytes(&self) -> u64 {
         self.max_bytes
     }
+
+    /// 运行时调整缓存上限。上限降低时立即按 LRU 驱逐，直到回落到阈值内。
+    pub fn set_max_bytes(&mut self, max_bytes: u64) {
+        self.max_bytes = max_bytes.max(1);
+        if self.used_bytes > self.max_bytes {
+            // 没有正在写入的条目，不需要保护任何 key。
+            self.evict_if_needed("");
+        }
+    }
+
     pub fn entry_count(&self) -> usize {
         self.lru.len()
     }
@@ -314,5 +324,34 @@ mod tests {
         );
         assert!(!old.exists(), "old unindexed thumbnail should be evicted");
         assert_eq!(cache.used_bytes(), 60);
+    }
+
+    #[test]
+    fn lowering_max_bytes_evicts_least_recently_used_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = dir.path().join("bb");
+        std::fs::create_dir_all(&bucket).unwrap();
+
+        let mut cache = ThumbnailCache::new(dir.path().to_path_buf(), 1_000);
+        for (id, size) in [("p1", 100u8), ("p2", 100), ("p3", 100)] {
+            let path = bucket.join(format!("{id}.s.webp"));
+            std::fs::write(&path, vec![size; 100]).unwrap();
+            cache.insert(id, "s", path);
+        }
+        assert_eq!(cache.used_bytes(), 300);
+
+        cache.set_max_bytes(150);
+
+        assert!(cache.max_bytes() == 150);
+        assert!(cache.used_bytes() <= 150);
+        assert!(
+            !bucket.join("p1.s.webp").exists(),
+            "oldest entry should be evicted"
+        );
+        assert!(!bucket.join("p2.s.webp").exists());
+        assert!(
+            bucket.join("p3.s.webp").exists(),
+            "most recent entry should survive"
+        );
     }
 }

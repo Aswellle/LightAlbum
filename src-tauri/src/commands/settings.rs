@@ -10,10 +10,10 @@
 use crate::error::AppError;
 use crate::state::{AppSettings, AppState};
 use serde::Serialize;
-use tauri::State;
+use tauri::{AppHandle, State};
 
 // ─────────────────────────────────────────────────────────
-//  settings_get（不变）
+//  settings_get
 // ─────────────────────────────────────────────────────────
 
 /// Return the current application settings loaded from disk (or defaults if no settings file exists).
@@ -22,48 +22,128 @@ pub async fn settings_get(state: State<'_, AppState>) -> Result<AppSettings, App
     Ok(state.load_settings())
 }
 
+/// 应用设置后需要同步到运行时组件的副作用。
+#[derive(Debug, Default, PartialEq)]
+struct SettingsEffects {
+    /// 新的缩略图缓存上限（字节）；只在数值变化时出现
+    cache_limit_bytes: Option<u64>,
+    /// 文件监听开关的新值；只在开关变化时出现
+    watcher_enabled: Option<bool>,
+}
+
+/// 把 JSON patch 合并进 `current`，返回需要应用到运行时的副作用。
+///
+/// 所有数值字段都在这里夹取到安全范围；未知字段与非法枚举值直接忽略。
+fn apply_settings_patch(current: &mut AppSettings, patch: &serde_json::Value) -> SettingsEffects {
+    let mut effects = SettingsEffects::default();
+    let Some(obj) = patch.as_object() else {
+        return effects;
+    };
+
+    if let Some(v) = obj.get("theme").and_then(|v| v.as_str()) {
+        if matches!(v, "light" | "dark" | "system") {
+            current.theme = v.to_string();
+        }
+    }
+    if let Some(v) = obj.get("gridDensity").and_then(|v| v.as_u64()) {
+        current.grid_density = (v as u32).clamp(1, 4);
+    }
+    if let Some(v) = obj.get("sortBy").and_then(|v| v.as_str()) {
+        let valid = ["created_at", "imported_at", "file_name", "file_size"];
+        if valid.contains(&v) {
+            current.sort_by = v.to_string();
+        }
+    }
+    if let Some(v) = obj.get("sortAsc").and_then(|v| v.as_bool()) {
+        current.sort_asc = v;
+    }
+    if let Some(v) = obj.get("sidebarWidth").and_then(|v| v.as_u64()) {
+        current.sidebar_width = (v as u32).clamp(160, 320);
+    }
+    if let Some(v) = obj.get("autoHidePreviewUi").and_then(|v| v.as_bool()) {
+        current.auto_hide_preview_ui = v;
+    }
+    if let Some(v) = obj.get("previewOnDoubleClick").and_then(|v| v.as_bool()) {
+        current.preview_on_double_click = v;
+    }
+    if let Some(v) = obj.get("layoutMode").and_then(|v| v.as_str()) {
+        if matches!(v, "grid" | "waterfall") {
+            current.layout_mode = v.to_string();
+        }
+    }
+    if let Some(v) = obj.get("confirmBeforeDelete").and_then(|v| v.as_bool()) {
+        current.confirm_before_delete = v;
+    }
+    if let Some(v) = obj.get("recycleBinRetentionDays").and_then(|v| v.as_u64()) {
+        current.recycle_bin_retention_days = (v as u32).clamp(1, 365);
+    }
+    if let Some(v) = obj.get("thumbnailCacheLimitMb").and_then(|v| v.as_u64()) {
+        let mb = (v as u32).clamp(256, 102_400);
+        if mb != current.thumbnail_cache_limit_mb {
+            current.thumbnail_cache_limit_mb = mb;
+            effects.cache_limit_bytes = Some(u64::from(mb) * 1024 * 1024);
+        }
+    }
+    if let Some(v) = obj.get("thumbnailThreads").and_then(|v| v.as_u64()) {
+        current.thumbnail_threads = (v as u32).clamp(0, 8);
+    }
+    if let Some(v) = obj.get("fileWatcherEnabled").and_then(|v| v.as_bool()) {
+        if v != current.file_watcher_enabled {
+            current.file_watcher_enabled = v;
+            effects.watcher_enabled = Some(v);
+        }
+    }
+    if let Some(v) = obj.get("preloadThumbnails").and_then(|v| v.as_bool()) {
+        current.preload_thumbnails = v;
+    }
+    if let Some(v) = obj
+        .get("thumbnailBackfillOnStartup")
+        .and_then(|v| v.as_bool())
+    {
+        current.thumbnail_backfill_on_startup = v;
+    }
+
+    effects
+}
+
 // ─────────────────────────────────────────────────────────
-//  settings_update（不变）
+//  settings_update
 // ─────────────────────────────────────────────────────────
 
 /// Patch application settings. Only recognized fields in the JSON object are applied;
 /// unknown keys are silently ignored. Returns the full updated settings.
-/// Validated ranges: `gridDensity` 1–4, `sidebarWidth` 160–320.
+///
+/// 部分设置会立即同步到运行时：缩略图缓存上限、文件监听开关。
+/// 缩略图线程数与启动补全开关在下次启动时生效。
 #[tauri::command]
 pub async fn settings_update(
     settings: serde_json::Value,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<AppSettings, AppError> {
     let mut current = state.load_settings();
+    let effects = apply_settings_patch(&mut current, &settings);
+    state.save_settings(&current)?;
 
-    if let Some(obj) = settings.as_object() {
-        if let Some(v) = obj.get("theme").and_then(|v| v.as_str()) {
-            current.theme = v.to_string();
-        }
-        if let Some(v) = obj.get("gridDensity").and_then(|v| v.as_u64()) {
-            current.grid_density = (v as u32).clamp(1, 4);
-        }
-        if let Some(v) = obj.get("sortBy").and_then(|v| v.as_str()) {
-            let valid = ["created_at", "imported_at", "file_name", "file_size"];
-            if valid.contains(&v) {
-                current.sort_by = v.to_string();
-            }
-        }
-        if let Some(v) = obj.get("sortAsc").and_then(|v| v.as_bool()) {
-            current.sort_asc = v;
-        }
-        if let Some(v) = obj.get("sidebarWidth").and_then(|v| v.as_u64()) {
-            current.sidebar_width = (v as u32).clamp(160, 320);
-        }
-        if let Some(v) = obj.get("autoHidePreviewUi").and_then(|v| v.as_bool()) {
-            current.auto_hide_preview_ui = v;
-        }
-        if let Some(v) = obj.get("previewOnDoubleClick").and_then(|v| v.as_bool()) {
-            current.preview_on_double_click = v;
+    if let Some(enabled) = effects.watcher_enabled {
+        if enabled {
+            state.start_watcher(app.clone());
+        } else {
+            state.stop_watcher();
         }
     }
 
-    state.save_settings(&current)?;
+    if let Some(bytes) = effects.cache_limit_bytes {
+        let cache = std::sync::Arc::clone(&state.cache);
+        // 驱逐会删除磁盘文件，放到阻塞线程执行，避免卡住 IPC。
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(mut cache) = cache.lock() {
+                cache.set_max_bytes(bytes);
+            }
+        })
+        .await;
+    }
+
     Ok(current)
 }
 
@@ -201,7 +281,97 @@ pub async fn storage_open_data_dir(
 
 #[cfg(test)]
 mod tests {
-    use super::remove_thumbnail_files;
+    use super::{apply_settings_patch, remove_thumbnail_files};
+    use crate::state::AppSettings;
+
+    #[test]
+    fn old_settings_without_new_fields_keep_defaults() {
+        // 0.7.x 及更早版本写出的 settings.json 没有新字段。
+        let parsed: AppSettings = serde_json::from_str(
+            r#"{
+                "theme": "dark",
+                "gridDensity": 3,
+                "sortBy": "created_at",
+                "sortAsc": false,
+                "sidebarWidth": 240,
+                "autoHidePreviewUi": true,
+                "previewOnDoubleClick": false
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(parsed.theme, "dark");
+        assert_eq!(parsed.sidebar_width, 240);
+        assert_eq!(parsed.layout_mode, "grid");
+        assert!(parsed.confirm_before_delete);
+        assert_eq!(parsed.recycle_bin_retention_days, 30);
+        assert_eq!(parsed.thumbnail_cache_limit_mb, 5120);
+        assert_eq!(parsed.thumbnail_threads, 0);
+        assert!(parsed.file_watcher_enabled);
+        assert!(parsed.preload_thumbnails);
+        assert!(parsed.thumbnail_backfill_on_startup);
+    }
+
+    #[test]
+    fn patch_clamps_values_and_reports_runtime_effects() {
+        let mut settings = AppSettings::default();
+        let effects = apply_settings_patch(
+            &mut settings,
+            &serde_json::json!({
+                "recycleBinRetentionDays": 9999,
+                "thumbnailCacheLimitMb": 10,
+                "thumbnailThreads": 99,
+                "fileWatcherEnabled": false,
+                "layoutMode": "waterfall",
+                "confirmBeforeDelete": false,
+                "preloadThumbnails": false
+            }),
+        );
+
+        assert_eq!(settings.recycle_bin_retention_days, 365);
+        assert_eq!(settings.thumbnail_cache_limit_mb, 256);
+        assert_eq!(settings.thumbnail_threads, 8);
+        assert!(!settings.file_watcher_enabled);
+        assert_eq!(settings.layout_mode, "waterfall");
+        assert!(!settings.confirm_before_delete);
+        assert!(!settings.preload_thumbnails);
+
+        assert_eq!(effects.cache_limit_bytes, Some(256 * 1024 * 1024));
+        assert_eq!(effects.watcher_enabled, Some(false));
+    }
+
+    #[test]
+    fn patch_ignores_invalid_enums_and_unknown_fields() {
+        let mut settings = AppSettings::default();
+        let effects = apply_settings_patch(
+            &mut settings,
+            &serde_json::json!({
+                "theme": "purple",
+                "sortBy": "exif",
+                "layoutMode": "carousel",
+                "unknownSetting": true
+            }),
+        );
+
+        assert_eq!(settings.theme, "system");
+        assert_eq!(settings.sort_by, "created_at");
+        assert_eq!(settings.layout_mode, "grid");
+        assert_eq!(effects, super::SettingsEffects::default());
+    }
+
+    #[test]
+    fn unchanged_watcher_and_cache_values_do_not_report_effects() {
+        let mut settings = AppSettings::default();
+        let effects = apply_settings_patch(
+            &mut settings,
+            &serde_json::json!({
+                "fileWatcherEnabled": true,
+                "thumbnailCacheLimitMb": 5120
+            }),
+        );
+
+        assert_eq!(effects, super::SettingsEffects::default());
+    }
 
     #[test]
     fn remove_thumbnail_files_recurses_into_hash_buckets() {

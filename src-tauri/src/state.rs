@@ -162,6 +162,10 @@ impl AppState {
         std::fs::create_dir_all(&data_dir)?;
         std::fs::create_dir_all(&thumb_dir)?;
 
+        // 缓存上限在构造缓存之前就要确定，因此这里直接读 settings.json。
+        // 之后的 pipeline / watcher 启动也会再次读取（设置可在运行时修改）。
+        let startup_settings = read_settings_file(&data_dir);
+
         let db_path = data_dir.join("library.db");
         tracing::info!("Database: {}", db_path.display());
 
@@ -187,7 +191,13 @@ impl AppState {
         let undo: Arc<dyn UndoRepository> =
             Arc::new(SqliteUndoRepository::new(Arc::clone(&db_arc)));
 
-        let cache = cache::new_shared(thumb_dir.clone(), cache::DEFAULT_MAX_BYTES);
+        let cache_limit_bytes = u64::from(
+            startup_settings
+                .thumbnail_cache_limit_mb
+                .clamp(256, 102_400),
+        ) * 1024
+            * 1024;
+        let cache = cache::new_shared(thumb_dir.clone(), cache_limit_bytes);
         let sidecar = Arc::new(Mutex::new(SidecarHandle::new(data_dir.clone())));
 
         // SEC-H3: generate 32-byte HMAC secret from two random UUIDs (UUID v4 is OS-backed CSPRNG)
@@ -259,7 +269,14 @@ impl AppState {
 
     /// 启动缩略图工作线程池（Round-3 F-02：&self 签名）
     pub fn start_pipeline(&self, app: tauri::AppHandle) {
-        let worker_count = (num_cpus() / 2).clamp(1, 4);
+        // 0 = 自动：沿用 min(CPU/2, 4)；否则使用用户在性能设置中选择的值
+        // （修改后下次启动生效，避免在缩略图任务进行中重建线程池）。
+        let settings = self.load_settings();
+        let worker_count = if settings.thumbnail_threads == 0 {
+            (num_cpus() / 2).clamp(1, 4)
+        } else {
+            (settings.thumbnail_threads as usize).clamp(1, 8)
+        };
         let pipeline = Arc::new(ThumbnailPipeline::new());
         let p_clone = Arc::clone(&pipeline);
 
@@ -293,6 +310,11 @@ impl AppState {
     /// 调用时机：lib.rs setup，在 start_pipeline 之后。
     /// 注意：watcher（Debouncer）必须保持存活，存入 self.watcher。
     pub fn start_watcher(&self, app: tauri::AppHandle) {
+        // 已启动时不重复创建监听线程（设置页可反复开关）。
+        if self.watcher.lock().unwrap().is_some() {
+            return;
+        }
+
         // 1. 读取已有 watched_folders（启动时恢复监听）
         let folders: Vec<String> = self
             .conn()
@@ -341,6 +363,16 @@ impl AppState {
         tracing::info!("Filesystem watcher started for {} folder(s)", folders.len());
     }
 
+    /// 停止文件系统监听（设置页关闭「实时监听文件变化」时调用）。
+    ///
+    /// 丢弃 watcher 后，事件通道关闭，后台消费线程会自行退出。
+    pub fn stop_watcher(&self) {
+        let mut lock = self.watcher.lock().unwrap();
+        if lock.take().is_some() {
+            tracing::info!("Filesystem watcher stopped");
+        }
+    }
+
     /// 动态注册新文件夹（import_scan 成功后调用）
     pub fn register_watch(&self, path: &PathBuf) {
         let mut lock = self.watcher.lock().unwrap();
@@ -366,16 +398,7 @@ impl AppState {
     }
 
     pub fn load_settings(&self) -> AppSettings {
-        let path = self.data_dir.join("settings.json");
-        if path.exists() {
-            if let Ok(raw) = std::fs::read_to_string(&path) {
-                if let Ok(s) = serde_json::from_str(&raw) {
-                    return s;
-                }
-            }
-            tracing::warn!("Failed to parse settings.json, using defaults");
-        }
-        AppSettings::default()
+        read_settings_file(&self.data_dir)
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<()> {
@@ -438,7 +461,11 @@ impl AppState {
     /// 触发，导致 README/CLAUDE.md 宣称的「30 天自动清除」从未真正发生，回收站
     /// 中过期照片会无限期保留（原文件 + 缩略图都占着磁盘空间）。
     pub fn run_trash_purge(&self) -> Vec<String> {
-        let expired = match self.photos.purge_old_trash() {
+        let retention_days = self
+            .load_settings()
+            .recycle_bin_retention_days
+            .clamp(1, 365);
+        let expired = match self.photos.purge_old_trash(retention_days) {
             Ok(rows) => rows,
             Err(e) => {
                 tracing::error!("Trash auto-purge: DB error: {e}");
@@ -790,16 +817,53 @@ pub struct ScanStatus {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
     pub theme: String,
     pub grid_density: u32,
     pub sort_by: String,
     pub sort_asc: bool,
-    pub watched_folders: Vec<String>,
     pub sidebar_width: u32,
     pub auto_hide_preview_ui: bool,
     pub preview_on_double_click: bool,
+    /// 启动时使用的布局：grid / waterfall
+    pub layout_mode: String,
+    /// 将照片移入回收站前是否弹出确认框（永久删除始终确认）
+    pub confirm_before_delete: bool,
+    /// 回收站照片的保留天数
+    pub recycle_bin_retention_days: u32,
+    /// 缩略图磁盘缓存上限（MB）
+    pub thumbnail_cache_limit_mb: u32,
+    /// 缩略图工作线程数；0 = 自动
+    pub thumbnail_threads: u32,
+    /// 是否启用文件系统实时监听
+    pub file_watcher_enabled: bool,
+    /// 是否在滚动时预加载缩略图（前端偏好）
+    pub preload_thumbnails: bool,
+    /// 启动时是否为缺失缩略图排队补全
+    pub thumbnail_backfill_on_startup: bool,
+}
+
+/// 读取 `data_dir/settings.json`；文件缺失或解析失败时返回默认值。
+///
+/// 使用 `#[serde(default)]`，旧版本写入的 settings.json 缺少新字段时
+/// 会逐字段回退到默认值，而不是整份设置解析失败。
+pub fn read_settings_file(data_dir: &std::path::Path) -> AppSettings {
+    let path = data_dir.join("settings.json");
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => match serde_json::from_str(&raw) {
+            Ok(settings) => settings,
+            Err(e) => {
+                tracing::warn!("Failed to parse settings.json, using defaults: {e}");
+                AppSettings::default()
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => AppSettings::default(),
+        Err(e) => {
+            tracing::warn!("Failed to read settings.json, using defaults: {e}");
+            AppSettings::default()
+        }
+    }
 }
 
 impl Default for AppSettings {
@@ -809,10 +873,17 @@ impl Default for AppSettings {
             grid_density: 2,
             sort_by: "created_at".into(),
             sort_asc: false,
-            watched_folders: vec![],
             sidebar_width: 220,
             auto_hide_preview_ui: true,
             preview_on_double_click: false,
+            layout_mode: "grid".into(),
+            confirm_before_delete: true,
+            recycle_bin_retention_days: 30,
+            thumbnail_cache_limit_mb: 5120,
+            thumbnail_threads: 0,
+            file_watcher_enabled: true,
+            preload_thumbnails: true,
+            thumbnail_backfill_on_startup: true,
         }
     }
 }
