@@ -93,6 +93,9 @@ test.describe('内容区无闪烁', () => {
     expect(afterClick.length).toBeGreaterThan(0)
     expect(afterClick.map((f) => f.gridState)).not.toContain('skeleton')
     expect(afterClick[afterClick.length - 1].gridState).toBe('empty')
+
+    // 空视图没有可选对象：批量选择入口必须不可用。
+    await expect(page.getByRole('button', { name: '选择照片' })).toBeDisabled()
   })
 
   test('切换回已缓存视图：当帧完成替换，不出现骨架屏 / 空态 / 空白帧', async ({ page }) => {
