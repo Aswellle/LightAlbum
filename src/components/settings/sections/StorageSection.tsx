@@ -22,6 +22,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   SettingSection,
   SettingRow,
+  SettingSelect,
   ActionButton,
   SettingNote,
 } from '../SettingsUI'
@@ -50,8 +51,25 @@ function formatBytes(bytes: number): string {
 //  StorageSection
 // ─────────────────────────────────────────────────────────
 
+const RETENTION_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: '7',   label: '7 天' },
+  { value: '14',  label: '14 天' },
+  { value: '30',  label: '30 天（默认）' },
+  { value: '60',  label: '60 天' },
+  { value: '90',  label: '90 天' },
+]
+
+const CACHE_LIMIT_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: '1024',  label: '1 GB' },
+  { value: '2048',  label: '2 GB' },
+  { value: '5120',  label: '5 GB（默认）' },
+  { value: '10240', label: '10 GB' },
+  { value: '20480', label: '20 GB' },
+]
+
 export const StorageSection = memo(function StorageSection({
-  settings: _settings,
+  settings,
+  onChange,
 }: StorageSectionProps) {
   const [clearingCache, setClearingCache] = useState(false)
   const [openingDir, setOpeningDir]       = useState(false)
@@ -135,21 +153,32 @@ export const StorageSection = memo(function StorageSection({
           />
         </SettingRow>
 
+      </SettingSection>
+
+      {/* ── 自动清理 ── */}
+      <SettingSection title="自动清理" icon="refresh-cw">
         <SettingRow
-          label="数据库版本"
-          description="SQLite 数据库的 Schema 版本"
+          label="回收站保留期"
+          description="超过保留期的照片会在每日自动清理时从磁盘永久删除。修改后在下次清理周期生效。"
         >
-          <span style={{
-            fontSize:        'var(--la-text-xs)',
-            color:           'var(--la-text-secondary)',
-            backgroundColor: 'var(--la-bg-overlay)',
-            border:          '1px solid var(--la-border)',
-            borderRadius:    'var(--la-radius-sm)',
-            padding:         '3px 10px',
-            fontFamily:      'var(--la-font-mono)',
-          }}>
-            V2
-          </span>
+          <SettingSelect
+            options={RETENTION_OPTIONS}
+            value={String(settings.recycleBinRetentionDays ?? 30)}
+            onChange={(v) => onChange({ recycleBinRetentionDays: Number(v) })}
+            width={150}
+          />
+        </SettingRow>
+
+        <SettingRow
+          label="缩略图缓存上限"
+          description="达到上限后自动删除最久未使用的缩略图；调低上限会立即开始清理。"
+        >
+          <SettingSelect
+            options={CACHE_LIMIT_OPTIONS}
+            value={String(settings.thumbnailCacheLimitMb ?? 5120)}
+            onChange={(v) => onChange({ thumbnailCacheLimitMb: Number(v) })}
+            width={150}
+          />
         </SettingRow>
       </SettingSection>
 

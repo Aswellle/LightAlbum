@@ -24,7 +24,7 @@ import {
   useThumbnailPriority,
 } from '@/hooks/useThumbnail'
 import { useLayoutStore, selectGridConfig } from '@/stores/layoutStore'
-import { useUiStore } from '@/stores/uiStore'
+import { useUiStore, selectPreloadThumbnails } from '@/stores/uiStore'
 import { usePreviewController } from '@/features/library/preview/PreviewController'
 import { useSelectionStore, selectIsSelected } from '@/stores/selectionStore'
 import { useAlbumContext } from '@/components/album/AlbumView'
@@ -191,6 +191,7 @@ export const WaterfallGridV2 = memo(function WaterfallGridV2({
   contentHint = 'unknown',
 }: WaterfallGridV2Props) {
   const gridConfig = useLayoutStore(selectGridConfig)
+  const preloadThumbnails = useUiStore(selectPreloadThumbnails)
   const { isFast, onScroll: onScrollVelocity } = useScrollVelocity()
 
   const config = useMemo(() => {
@@ -216,7 +217,7 @@ export const WaterfallGridV2 = memo(function WaterfallGridV2({
   })
 
   // 可见项（含 overscan）以 low 预取；快速滚动时跳过，中心项停止滚动后提升到 high
-  usePreloadThumbnails(visiblePhotoIds, 'm', isFast)
+  usePreloadThumbnails(visiblePhotoIds, 'm', isFast, preloadThumbnails)
   useThumbnailPriority(centerPhotoId, 'm', !isFast)
 
   // ── 滚动：速度上报 + 触底加载更多 ──

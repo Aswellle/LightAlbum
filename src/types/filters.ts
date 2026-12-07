@@ -58,10 +58,25 @@ export interface AppSettings {
   gridDensity: GridDensityLevel
   sortBy: PhotoSortField
   sortAsc: boolean
-  watchedFolders: string[]
   sidebarWidth: number
   autoHidePreviewUI: boolean
   previewOnDoubleClick: boolean
+  /** 启动时使用的布局 */
+  layoutMode: 'grid' | 'waterfall'
+  /** 移入回收站前是否确认（永久删除始终确认） */
+  confirmBeforeDelete: boolean
+  /** 回收站照片保留天数 */
+  recycleBinRetentionDays: number
+  /** 缩略图磁盘缓存上限（MB） */
+  thumbnailCacheLimitMb: number
+  /** 缩略图工作线程数，0 = 自动 */
+  thumbnailThreads: number
+  /** 是否启用文件系统实时监听 */
+  fileWatcherEnabled: boolean
+  /** 是否在滚动时预加载缩略图 */
+  preloadThumbnails: boolean
+  /** 启动时是否补全缺失缩略图 */
+  thumbnailBackfillOnStartup: boolean
 }
 
 export interface StorageInfo {

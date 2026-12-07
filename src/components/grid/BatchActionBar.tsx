@@ -49,6 +49,7 @@ import {
   selectSelectedCount,
   selectIsSelectionMode,
 } from '@/stores/selectionStore'
+import { useUiStore, selectConfirmBeforeDelete } from '@/stores/uiStore'
 import { usePhotoEntityStore } from '@/stores/photoEntityStore'
 import {
   patchPhotoInStores,
@@ -372,6 +373,7 @@ export const BatchActionBar = memo(function BatchActionBar({ allIds, totalCount 
 
   const queryClient    = useQueryClient()
   const confirm        = useConfirmDialog()
+  const confirmBeforeDelete = useUiStore(selectConfirmBeforeDelete)
   // Fix: disable batch ops in private album (isPrivateAlbum from AlbumContext)
   const { isPrivateAlbum } = useAlbumContext()
 
@@ -420,11 +422,13 @@ export const BatchActionBar = memo(function BatchActionBar({ allIds, totalCount 
 
   const handleDelete = useCallback(async () => {
     if (selectedArr.length === 0) return
-    const ok = await confirm({
-      title: `删除 ${selectedArr.length} 张照片`, message: '照片将移入回收站，可在回收站中恢复',
-      confirmLabel: '删除', variant: 'danger', detail: `已选中 ${selectedArr.length} 张 / 共 ${totalCount} 张`,
-    })
-    if (!ok) return
+    if (confirmBeforeDelete) {
+      const ok = await confirm({
+        title: `删除 ${selectedArr.length} 张照片`, message: '照片将移入回收站，可在回收站中恢复',
+        confirmLabel: '删除', variant: 'danger', detail: `已选中 ${selectedArr.length} 张 / 共 ${totalCount} 张`,
+      })
+      if (!ok) return
+    }
     try {
       await api.photos.delete(selectedArr)
       removePhotosFromStores(selectedArr)
@@ -439,7 +443,7 @@ export const BatchActionBar = memo(function BatchActionBar({ allIds, totalCount 
         },
       })
     } catch { toast.error('删除失败，请重试') }
-  }, [selectedArr, totalCount, exitSelectionMode, queryClient, confirm])
+  }, [selectedArr, totalCount, exitSelectionMode, queryClient, confirm, confirmBeforeDelete])
 
   // 视图变为空（删除最后一张、切换筛选条件等）时自动退出选择模式，
   // 避免留下一个没有任何可操作对象的批量操作栏。

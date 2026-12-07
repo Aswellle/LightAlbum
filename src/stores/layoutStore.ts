@@ -80,7 +80,10 @@ export const useLayoutStore = create<LayoutStore>()(
     sortAsc:        false,        // 默认倒序：最新照片在前
 
     // ── 布局模式 ──
-    setMode: (mode) => set({ mode }),
+    setMode: (mode) => {
+      set({ mode })
+      scheduleLayoutModePersist(mode)
+    },
 
     // ── 密度 ──
     setDensity: (density) => {
@@ -143,11 +146,24 @@ export const useLayoutStore = create<LayoutStore>()(
 //  排序持久化（防抖 500ms，避免频繁写盘）
 // ─────────────────────────────────────────────────────────
 
-let persistTimer: ReturnType<typeof setTimeout> | null = null
+let sortPersistTimer: ReturnType<typeof setTimeout> | null = null
+let modePersistTimer: ReturnType<typeof setTimeout> | null = null
+
+function scheduleLayoutModePersist(mode: LayoutMode) {
+  if (modePersistTimer) clearTimeout(modePersistTimer)
+  modePersistTimer = setTimeout(async () => {
+    try {
+      const { api } = await import('@/services/tauriIpc')
+      await api.settings.update({ layoutMode: mode })
+    } catch {
+      // 持久化失败不影响当前会话体验，静默忽略
+    }
+  }, 500)
+}
 
 function scheduleSortPersist(sortBy: PhotoSortField, sortAsc: boolean) {
-  if (persistTimer) clearTimeout(persistTimer)
-  persistTimer = setTimeout(async () => {
+  if (sortPersistTimer) clearTimeout(sortPersistTimer)
+  sortPersistTimer = setTimeout(async () => {
     try {
       // 动态导入避免循环依赖
       const { api } = await import('@/services/tauriIpc')

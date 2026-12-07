@@ -3,9 +3,11 @@
  * @description 通用设置分区
  *
  * 包含：
- *   - 主题切换（浅色 / 深色 / 跟随系统）→ 即时写 uiStore.setTheme
  *   - 默认排序字段 + 升降序
  *   - 预览行为（单击/双击进入大图、自动隐藏 UI）
+ *   - 删除行为（移入回收站前是否确认）
+ *
+ * 主题、网格布局等外观项统一放在「外观」分区。
  */
 
 import { memo, useCallback } from 'react'
@@ -18,7 +20,7 @@ import {
 } from '../SettingsUI'
 import { useUiStore } from '@/stores/uiStore'
 import { useLayoutStore } from '@/stores/layoutStore'
-import type { AppSettings, AppTheme, PhotoSortField } from '@/types/ipc'
+import type { AppSettings, PhotoSortField } from '@/types/ipc'
 
 // ─────────────────────────────────────────────────────────
 //  类型
@@ -28,16 +30,6 @@ interface GeneralSectionProps {
   settings: AppSettings
   onChange: (partial: Partial<AppSettings>) => void
 }
-
-// ─────────────────────────────────────────────────────────
-//  主题选项
-// ─────────────────────────────────────────────────────────
-
-const THEME_OPTIONS = [
-  { value: 'light'  as AppTheme, label: '浅色', icon: 'sun'     as const, title: '浅色主题' },
-  { value: 'dark'   as AppTheme, label: '深色', icon: 'moon'    as const, title: '深色主题' },
-  { value: 'system' as AppTheme, label: '跟随', icon: 'monitor' as const, title: '跟随系统' },
-]
 
 // ─────────────────────────────────────────────────────────
 //  排序选项
@@ -63,10 +55,10 @@ export const GeneralSection = memo(function GeneralSection({
   settings,
   onChange,
 }: GeneralSectionProps) {
-  const setTheme   = useUiStore((s) => s.setTheme)
   const setSort    = useLayoutStore((s) => s.setSort)
   const setPreviewOnDoubleClick = useUiStore((s) => s.setPreviewOnDoubleClick)
   const setAutoHidePreviewUi    = useUiStore((s) => s.setAutoHidePreviewUi)
+  const setConfirmBeforeDelete  = useUiStore((s) => s.setConfirmBeforeDelete)
 
   // 预览行为：即时写 uiStore（网格/预览立刻按新偏好工作），同时保存
   const handlePreviewOnDoubleClickChange = useCallback((v: boolean) => {
@@ -79,11 +71,10 @@ export const GeneralSection = memo(function GeneralSection({
     onChange({ autoHidePreviewUI: v })
   }, [setAutoHidePreviewUi, onChange])
 
-  // 主题变更：即时写 uiStore（立即生效），同时 debounce 保存
-  const handleThemeChange = useCallback((theme: AppTheme) => {
-    setTheme(theme)
-    onChange({ theme })
-  }, [setTheme, onChange])
+  const handleConfirmBeforeDeleteChange = useCallback((v: boolean) => {
+    setConfirmBeforeDelete(v)
+    onChange({ confirmBeforeDelete: v })
+  }, [setConfirmBeforeDelete, onChange])
 
   // 排序变更：即时写 layoutStore，同时 debounce 保存
   const handleSortByChange = useCallback((sortBy: PhotoSortField) => {
@@ -99,20 +90,6 @@ export const GeneralSection = memo(function GeneralSection({
 
   return (
     <div>
-      {/* ── 主题 ── */}
-      <SettingSection title="主题" icon="monitor">
-        <SettingRow
-          label="外观主题"
-          description="选择应用的颜色主题，「跟随系统」将根据 Windows 主题自动切换"
-        >
-          <SegmentedControl
-            options={THEME_OPTIONS}
-            value={settings.theme}
-            onChange={handleThemeChange}
-          />
-        </SettingRow>
-      </SettingSection>
-
       {/* ── 排序 ── */}
       <SettingSection title="默认排序" icon="chevron-down">
         <SettingRow label="排序字段" description="照片网格的默认排序方式">
@@ -154,6 +131,20 @@ export const GeneralSection = memo(function GeneralSection({
             checked={settings.autoHidePreviewUI}
             onChange={handleAutoHidePreviewUiChange}
             label="自动隐藏预览界面"
+          />
+        </SettingRow>
+      </SettingSection>
+
+      {/* ── 删除行为 ── */}
+      <SettingSection title="删除行为" icon="trash">
+        <SettingRow
+          label="移入回收站前确认"
+          description="关闭后右键删除或按 Delete 会立即把照片移入回收站（仍可撤销）。永久删除始终需要确认。"
+        >
+          <ToggleSwitch
+            checked={settings.confirmBeforeDelete ?? true}
+            onChange={handleConfirmBeforeDeleteChange}
+            label="移入回收站前确认"
           />
         </SettingRow>
       </SettingSection>
