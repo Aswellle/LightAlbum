@@ -95,4 +95,47 @@ describe('usePhotoCollection', () => {
 
     await waitFor(() => expect(result.current.collection?.orderedIds).toEqual(['c']))
   })
+
+  it('切换排序方向时沿用上一份照片，不出现空集合帧', async () => {
+    fetchPhotoPageMock.mockResolvedValueOnce(page(['a', 'b'], null, 2))
+
+    const { result, rerender } = renderHook(
+      ({ filter }: { filter: PhotoFilter }) => usePhotoCollection(filter),
+      { initialProps: { filter: FILTER_A }, wrapper: createWrapper() },
+    )
+
+    await waitFor(() => expect(result.current.collection?.orderedIds).toEqual(['a', 'b']))
+
+    // 新顺序还在路上：集合必须继续持有旧数据，否则网格会先闪一帧骨架屏 / 空态。
+    let resolveNext: (value: PhotoPage) => void = () => {}
+    fetchPhotoPageMock.mockImplementationOnce(
+      () => new Promise<PhotoPage>((resolve) => { resolveNext = resolve }),
+    )
+    rerender({ filter: FILTER_B })
+
+    await waitFor(() => expect(result.current.collection?.orderedIds).toEqual(['a', 'b']))
+    expect(result.current.isInitialLoading).toBe(false)
+
+    resolveNext(page(['b', 'a'], null, 2))
+    await waitFor(() => expect(result.current.collection?.orderedIds).toEqual(['b', 'a']))
+  })
+
+  it('切换照片集合（非排序变化）时不沿用上一份数据', async () => {
+    fetchPhotoPageMock.mockResolvedValueOnce(page(['a'], null, 1))
+
+    const { result, rerender } = renderHook(
+      ({ filter }: { filter: PhotoFilter }) => usePhotoCollection(filter),
+      { initialProps: { filter: FILTER_A }, wrapper: createWrapper() },
+    )
+
+    await waitFor(() => expect(result.current.collection?.orderedIds).toEqual(['a']))
+
+    fetchPhotoPageMock.mockImplementationOnce(
+      () => new Promise<PhotoPage>(() => {}),
+    )
+    rerender({ filter: { ...FILTER_A, favoritesOnly: true } })
+
+    // 收藏视图没有数据时绝不能把「所有照片」画进去。
+    await waitFor(() => expect(result.current.collection?.orderedIds).toEqual([]))
+  })
 })

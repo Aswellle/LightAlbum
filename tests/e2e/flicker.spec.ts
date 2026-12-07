@@ -153,4 +153,34 @@ test.describe('内容区无闪烁', () => {
     expect(last.gridState).toBe('content')
     expect(last.statusTotal).toBe(4)
   })
+
+  test('切换排序方向：照片原地重排，不闪骨架屏 / 空态', async ({ page }) => {
+    await waitForView(page, 12)
+    await drainProbe(page)
+
+    await page.getByRole('button', { name: '排序方式' }).click()
+    await page.evaluate(() => {
+      const w = window as unknown as { __clickAt?: number }
+      w.__clickAt = performance.now()
+    })
+    await page.getByRole('button', { name: '↑ 从早到晚' }).click()
+
+    // 新顺序到达之前，网格必须继续显示同一批照片。
+    await expect
+      .poll(async () => {
+        const p = await lastProbe(page)
+        return { state: p.gridState, items: p.gridItems }
+      }, { timeout: 5_000 })
+      .toMatchObject({ state: 'content', items: 12 })
+
+    const clickAt    = await readClickAt(page)
+    const frames     = await drainProbe(page)
+    const afterClick = frames.filter((f) => f.ts >= clickAt)
+
+    const trace = afterClick.map((f) => `${f.gridState}/${f.gridItems}@${Math.round(f.ts)}`).join(' ')
+    expect(afterClick.length, trace).toBeGreaterThan(0)
+    expect(afterClick.map((f) => f.gridState), trace).not.toContain('skeleton')
+    expect(afterClick.map((f) => f.gridState), trace).not.toContain('empty')
+    for (const f of afterClick) expect(f.statusTotal, trace).toBe(12)
+  })
 })

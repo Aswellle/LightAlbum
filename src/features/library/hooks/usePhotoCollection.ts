@@ -66,12 +66,25 @@ export interface UsePhotoCollectionResult {
 //  Hook
 // ─────────────────────────────────────────────────────────
 
+/**
+ * 「哪些照片」的集合标识 —— 忽略排序字段。
+ *
+ * 切换排序（拍摄时间升/降序、或换排序字段）时照片集合本身没有变化，
+ * 只是顺序变了。保留这个标识可以让查询在新顺序到达前沿用旧数据，
+ * 避免先闪一帧骨架屏再出现照片。
+ */
+function buildPhotoSetKey(filter: PhotoFilter): string {
+  const { sortBy: _sortBy, sortAsc: _sortAsc, ...rest } = filter
+  return buildCollectionKey(rest)
+}
+
 export function usePhotoCollection(
   filter: PhotoFilter,
   options: { enabled?: boolean } = {},
 ): UsePhotoCollectionResult {
   const { enabled = true } = options
   const collectionKey = useMemo(() => buildCollectionKey(filter), [filter])
+  const photoSetKey = useMemo(() => buildPhotoSetKey(filter), [filter])
 
   const upsertMany = usePhotoEntityStore((s) => s.upsertMany)
   const ensureCollection = useCollectionStore((s) => s.ensureCollection)
@@ -103,6 +116,20 @@ export function usePhotoCollection(
     staleTime: Infinity,
     gcTime: 10 * 60 * 1000,
     enabled,
+    // 仅切换排序时沿用上一份数据：
+    //   同一批照片换一个顺序，没必要先清空再重新加载 —— 那会让网格
+    //   闪一帧骨架屏（或空态）再显示照片。照片集合本身变了（切视图、
+    //   改筛选）时不能沿用，否则会把上一个视图的照片画进新视图。
+    placeholderData: (previousData, previousQuery) => {
+      const previousKey = previousQuery?.queryKey[2]
+      if (typeof previousKey !== 'string') return undefined
+      try {
+        const previousFilter = JSON.parse(previousKey) as PhotoFilter
+        return buildPhotoSetKey(previousFilter) === photoSetKey ? previousData : undefined
+      } catch {
+        return undefined
+      }
+    },
   })
 
   // 跟踪已同步的页数与集合键，实现增量追加
