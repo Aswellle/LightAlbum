@@ -20,6 +20,7 @@ import { AppearanceSection } from '@/components/settings/sections/AppearanceSect
 import { PerformanceSection } from '@/components/settings/sections/PerformanceSection'
 import { useUiStore } from '@/stores/uiStore'
 import { useLayoutStore } from '@/stores/layoutStore'
+import { api } from '@/services/tauriIpc'
 import type { AppSettings } from '@/types/ipc'
 
 const baseSettings: AppSettings = {
@@ -65,7 +66,7 @@ describe('settings sections wiring', () => {
     expect(onChange).toHaveBeenCalledWith({ confirmBeforeDelete: false })
   })
 
-  it('appearance: theme and layout controls update their stores', () => {
+  it('appearance: theme and layout controls update their stores', async () => {
     const onChange = vi.fn()
     render(<AppearanceSection settings={baseSettings} onChange={onChange} />)
 
@@ -77,6 +78,10 @@ describe('settings sections wiring', () => {
     fireEvent.click(screen.getByRole('button', { name: '瀑布流' }))
 
     expect(useLayoutStore.getState().mode).toBe('waterfall')
+    // 布局切换会防抖写回 AppSettings，重启后保持。
+    await vi.waitFor(() => {
+      expect(vi.mocked(api.settings.update)).toHaveBeenCalledWith({ layoutMode: 'waterfall' })
+    }, { timeout: 2_000 })
   })
 
   it('performance: preload and thread controls update settings', () => {
