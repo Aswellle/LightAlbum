@@ -170,7 +170,6 @@ function TagEditorDialog({ photoId, onClose }: TagEditorDialogProps) {
         animate={{ opacity: 1 }}
         exit={{ opacity: 0 }}
         transition={{ duration: 0.15 }}
-        onClick={onClose}
         style={{
           position: 'fixed', inset: 0,
           backgroundColor: 'rgba(0,0,0,0.55)',

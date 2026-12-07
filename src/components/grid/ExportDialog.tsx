@@ -107,7 +107,6 @@ export function ExportDialog({ photoIds, onClose }: ExportDialogProps) {
     <div
       className="fixed inset-0 flex items-center justify-center"
       style={{ zIndex: 'var(--la-z-modal)', backgroundColor: 'rgba(0,0,0,0.55)' }}
-      onClick={(e) => { if (e.target === e.currentTarget && !running) onClose() }}
     >
       <motion.div
         initial={{ opacity: 0, scale: 0.95, y: 8 }}

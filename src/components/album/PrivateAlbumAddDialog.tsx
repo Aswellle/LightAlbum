@@ -106,9 +106,6 @@ export function PrivateAlbumAddDialog() {
             zIndex: 'var(--la-z-modal)' as unknown as number,
             backgroundColor: 'rgba(0,0,0,0.55)',
           }}
-          onClick={(e) => {
-            if (e.target === e.currentTarget && !verifying) close(request)
-          }}
         >
           <motion.div
             initial={{ opacity: 0, scale: 0.95, y: 8 }}

@@ -164,7 +164,6 @@ export function ConfirmDialog({
             animate={{ opacity: 1 }}
             exit={{    opacity: 0 }}
             transition={{ duration: 0.15 }}
-            onClick={onCancel}
             style={{
               position:        'fixed',
               inset:           0,

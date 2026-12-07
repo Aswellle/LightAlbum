@@ -61,7 +61,6 @@ export function CreateAlbumDialog({ onClose, onCreated }: CreateAlbumDialogProps
       aria-modal="true"
       aria-label="新建相册"
       style={{ zIndex: 'var(--la-z-modal)', backgroundColor: 'rgba(0,0,0,0.55)' }}
-      onClick={(e) => { if (e.target === e.currentTarget) onClose() }}
     >
       <motion.div
         initial={{ opacity: 0, scale: 0.95, y: 8 }}

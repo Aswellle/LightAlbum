@@ -150,7 +150,6 @@ export const CoverPicker = memo(function CoverPicker({
         animate={{ opacity: 1 }}
         exit={{ opacity: 0 }}
         transition={{ duration: 0.15 }}
-        onClick={onClose}
         style={{
           position:          'fixed',
           inset:              0,
