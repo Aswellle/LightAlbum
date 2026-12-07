@@ -9,27 +9,29 @@ import { GridEmptyState } from '@/components/grid/GridEmptyState'
 
 afterEach(cleanup)
 
+function requireElement<T extends Element>(element: T | null): T {
+  if (!element) throw new Error('expected element to exist')
+  return element
+}
+
 describe('GridEmptyState', () => {
   it('keeps the photo motif centered in the 48×48 viewBox', () => {
     const { container } = render(<GridEmptyState />)
-    const svg = container.querySelector('svg')
-    expect(svg).not.toBeNull()
-    expect(svg!.getAttribute('viewBox')).toBe('0 0 48 48')
+    const svg = requireElement(container.querySelector('svg'))
+    expect(svg.getAttribute('viewBox')).toBe('0 0 48 48')
 
-    const frame = svg!.querySelector('rect')
-    expect(frame).not.toBeNull()
-
-    const x = Number(frame!.getAttribute('x'))
-    const y = Number(frame!.getAttribute('y'))
-    const width = Number(frame!.getAttribute('width'))
-    const height = Number(frame!.getAttribute('height'))
+    const frame = requireElement(svg.querySelector('rect'))
+    const x = Number(frame.getAttribute('x'))
+    const y = Number(frame.getAttribute('y'))
+    const width = Number(frame.getAttribute('width'))
+    const height = Number(frame.getAttribute('height'))
 
     // 外框中心必须落在 viewBox 中心 (24, 24)，否则在圆形底板里会显得偏上/偏下。
     expect(x + width / 2).toBe(24)
     expect(y + height / 2).toBe(24)
 
     // 太阳与山峦都必须在外框内部。
-    const sun = svg!.querySelector('circle')!
+    const sun = requireElement(svg.querySelector('circle'))
     const sunX = Number(sun.getAttribute('cx'))
     const sunY = Number(sun.getAttribute('cy'))
     expect(sunX).toBeGreaterThan(x)
@@ -40,8 +42,8 @@ describe('GridEmptyState', () => {
 
   it('centers the illustration inside the circular backdrop', () => {
     const { container } = render(<GridEmptyState />)
-    const svg = container.querySelector('svg')!
-    const backdrop = svg.parentElement as HTMLElement
+    const svg = requireElement(container.querySelector('svg'))
+    const backdrop = requireElement(svg.parentElement)
 
     expect(backdrop.style.display).toBe('flex')
     expect(backdrop.style.alignItems).toBe('center')
