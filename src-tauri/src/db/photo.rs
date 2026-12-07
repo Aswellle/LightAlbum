@@ -469,7 +469,7 @@ pub fn update_thumbnails(
     Ok(())
 }
 
-/// 删除回收站中超过 30 天的照片记录，返回 (id, file_path, file_hash) 供调用方
+/// 删除回收站中超过 `retention_days` 天的照片记录，返回 (id, file_path, file_hash) 供调用方
 /// 删除对应的原文件与缩略图文件（本函数只负责 DB 行，不触碰文件系统）。
 ///
 /// BUGFIX: 原实现直接执行 `DELETE ... WHERE deleted_at < ...` 并只返回受影响行数，
@@ -481,17 +481,21 @@ pub fn update_thumbnails(
 ///     （is_deleted 置 0）在写锁下不会被误删；
 ///   - `deleted_at IS NOT NULL`：watcher 的 mark_missing 标记缺失的照片不参与自动
 ///     清除（它们不是用户主动删除的回收站内容，原文件可能只是暂时离线）。
-pub fn purge_old_trash(conn: &Connection) -> Result<Vec<(String, String, String)>> {
+pub fn purge_old_trash(
+    conn: &Connection,
+    retention_days: u32,
+) -> Result<Vec<(String, String, String)>> {
     let tx = conn.unchecked_transaction()?;
     let mut stmt = tx.prepare(
         "DELETE FROM photos \
          WHERE is_deleted = 1 \
            AND deleted_at IS NOT NULL \
-           AND deleted_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-30 days') \
+           AND deleted_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?1) \
          RETURNING id, file_path, file_hash",
     )?;
+    let modifier = format!("-{} days", retention_days.max(1));
     let expired: Vec<(String, String, String)> = stmt
-        .query_map([], |row| {
+        .query_map([&modifier], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,

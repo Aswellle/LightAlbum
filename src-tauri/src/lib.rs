@@ -131,8 +131,12 @@ pub fn run() {
                     .set_resource_dir(resource_dir);
             }
 
+            let startup_settings = state_arc.load_settings();
+
             state_arc.start_pipeline(app.handle().clone());
-            state_arc.start_watcher(app.handle().clone());
+            if startup_settings.file_watcher_enabled {
+                state_arc.start_watcher(app.handle().clone());
+            }
 
             {
                 let cache = std::sync::Arc::clone(&state_arc.cache);
@@ -142,7 +146,7 @@ pub fn run() {
                 });
             }
 
-            {
+            if startup_settings.thumbnail_backfill_on_startup {
                 let db = state_arc.db.clone();
                 let pipeline: Option<std::sync::Arc<thumbnail::pipeline::ThumbnailPipeline>> =
                     state_arc.pipeline.lock().unwrap().clone();

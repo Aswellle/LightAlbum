@@ -281,7 +281,7 @@ fn test_purge_old_trash_only_removes_expired() {
         .unwrap();
     }
 
-    let expired = repo.purge_old_trash().unwrap();
+    let expired = repo.purge_old_trash(30).unwrap();
     assert_eq!(expired.len(), 1);
     assert_eq!(expired[0].0, old_id);
 
@@ -322,7 +322,7 @@ fn test_purge_old_trash_skips_watcher_missing() {
     }
 
     // Even though the row is soft-deleted, it must NOT be auto-purged (deleted_at NULL).
-    let expired = repo.purge_old_trash().unwrap();
+    let expired = repo.purge_old_trash(30).unwrap();
     assert!(
         expired.is_empty(),
         "watcher-missing rows must not be auto-purged"
