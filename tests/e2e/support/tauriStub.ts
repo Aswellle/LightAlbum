@@ -216,6 +216,21 @@ export async function installTauriStub(page: Page, options: StubOptions = {}): P
         total: items.length,
       })
 
+      // 侧边栏的空态提示依赖相册与标签两组列表都到达；
+      // 只记录其中一组会让「另一组先返回」被误判为提前渲染空态。
+      let albumsResolved = false
+      let tagsResolved   = false
+      const markAlbumsResolved = () => {
+        albumsResolved = true
+        w.__stubAlbumsResolvedAt = performance.now()
+        if (tagsResolved) w.__stubListResolvedAt = performance.now()
+      }
+      const markTagsResolved = () => {
+        tagsResolved = true
+        w.__stubTagsResolvedAt = performance.now()
+        if (albumsResolved) w.__stubListResolvedAt = performance.now()
+      }
+
       w.__TAURI_INTERNALS__ = {
         transformCallback(cb: unknown) {
           const id = Math.floor(Math.random() * 1_000_000_000)
@@ -316,10 +331,11 @@ export async function installTauriStub(page: Page, options: StubOptions = {}): P
             case 'albums_list_all':
               if (delayMs) await sleep(delayMs)
               // 列表数据真正到达的时刻：此前的空态提示都属于「闪烁」
-              w.__stubListResolvedAt = performance.now()
+              markAlbumsResolved()
               return []
             case 'tags_list':
               if (delayMs) await sleep(delayMs)
+              markTagsResolved()
               return tags
             case 'folders_list':
               if (delayMs) await sleep(delayMs)
@@ -409,6 +425,18 @@ export async function readInvokes(page: Page): Promise<InvokeRecord[]> {
 export async function readListResolvedAt(page: Page): Promise<number> {
   return page.evaluate(
     () => (window as unknown as { __stubListResolvedAt?: number }).__stubListResolvedAt ?? 0,
+  )
+}
+
+export async function readAlbumsResolvedAt(page: Page): Promise<number> {
+  return page.evaluate(
+    () => (window as unknown as { __stubAlbumsResolvedAt?: number }).__stubAlbumsResolvedAt ?? 0,
+  )
+}
+
+export async function readTagsResolvedAt(page: Page): Promise<number> {
+  return page.evaluate(
+    () => (window as unknown as { __stubTagsResolvedAt?: number }).__stubTagsResolvedAt ?? 0,
   )
 }
 
