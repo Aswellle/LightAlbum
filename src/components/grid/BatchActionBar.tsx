@@ -441,7 +441,14 @@ export const BatchActionBar = memo(function BatchActionBar({ allIds, totalCount 
     } catch { toast.error('删除失败，请重试') }
   }, [selectedArr, totalCount, exitSelectionMode, queryClient, confirm])
 
+  // 视图变为空（删除最后一张、切换筛选条件等）时自动退出选择模式，
+  // 避免留下一个没有任何可操作对象的批量操作栏。
+  useEffect(() => {
+    if (isSelectionMode && totalCount === 0) exitSelectionMode()
+  }, [isSelectionMode, totalCount, exitSelectionMode])
+
   const handleSelectAll = useCallback(() => {
+    if (allIds.length === 0) return
     if (isAllSelected) { clearSelection() } else { selectAll(allIds) }
   }, [isAllSelected, clearSelection, selectAll, allIds])
 
@@ -472,6 +479,7 @@ export const BatchActionBar = memo(function BatchActionBar({ allIds, totalCount 
           label={isAllSelected ? '取消全选' : `全选（${allIds.length}）`}
           icon={isAllSelected ? 'check-square' : 'square'}
           active={isAllSelected}
+          disabled={allIds.length === 0}
         />
 
         <div style={{ width: 1, height: 18, backgroundColor: 'rgba(255,255,255,0.35)', flexShrink: 0 }} />

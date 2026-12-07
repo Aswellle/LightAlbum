@@ -130,6 +130,8 @@ export function useKeyboard(allIds: string[]) {
       // Ctrl+A：进入选择模式（若未激活）并全选
       case e.ctrlKey && e.key === 'a':
         e.preventDefault()
+        // 空视图没有可选对象，不要进入一个无法操作的选择模式。
+        if (allIds.length === 0) break
         if (!sel.isSelectionMode) {
           sel.enterSelectionMode()
         }

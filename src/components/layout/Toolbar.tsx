@@ -319,7 +319,8 @@ export function Toolbar({ allIds = [], totalCount = 0 }: ToolbarProps) {
               size="md"
               icon="check-square"
               onClick={enterSelection}
-              title="进入选择模式，多选照片"
+              disabled={totalCount === 0}
+              title={totalCount === 0 ? '当前视图没有照片' : '进入选择模式，多选照片'}
               aria-label="选择照片"
               style={{ borderColor: 'var(--la-border-strong)' }}
             >
