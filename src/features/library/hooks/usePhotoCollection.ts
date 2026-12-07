@@ -104,6 +104,7 @@ export function usePhotoCollection(
     fetchNextPage,
     hasNextPage,
     isFetchingNextPage,
+    isPlaceholderData,
     isLoading,
     error,
     refetch,
@@ -197,9 +198,12 @@ export function usePhotoCollection(
 
   const loadMore = useCallback(
     () => {
+      // 占位数据属于上一份排序：此时翻页会把新顺序的第 2 页接到旧首页后面，
+      // 等真正的首页到达后又要整体替换。等首页落地再翻页。
+      if (isPlaceholderData) return
       if (hasNextPage && !isFetchingNextPage) fetchNextPage()
     },
-    [hasNextPage, isFetchingNextPage, fetchNextPage],
+    [hasNextPage, isFetchingNextPage, isPlaceholderData, fetchNextPage],
   )
 
   const refresh = useCallback(() => {
