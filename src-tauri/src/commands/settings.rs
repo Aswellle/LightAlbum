@@ -121,9 +121,15 @@ pub async fn settings_update(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<AppSettings, AppError> {
-    let mut current = state.load_settings();
-    let effects = apply_settings_patch(&mut current, &settings);
-    state.save_settings(&current)?;
+    // 不同组件（主题、排序、布局、设置页）会各自防抖保存；
+    // 读-改-写必须在同一把锁内完成，否则并发请求会互相覆盖字段。
+    let (current, effects) = {
+        let _guard = state.settings_lock.lock().unwrap();
+        let mut current = state.load_settings();
+        let effects = apply_settings_patch(&mut current, &settings);
+        state.save_settings(&current)?;
+        (current, effects)
+    };
 
     if let Some(enabled) = effects.watcher_enabled {
         if enabled {

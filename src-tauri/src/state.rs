@@ -132,6 +132,11 @@ pub struct AppState {
     /// Mutex 保护，供 import_scan / folders_remove 命令动态注册/注销路径
     pub watcher: Mutex<Option<FsWatcher>>,
 
+    /// 串行化 settings.json 的读-改-写。
+    /// 主题、排序、布局、侧边栏宽度等来自不同组件的防抖保存可能同时到达，
+    /// 没有这把锁时后写入的响应会覆盖先写入的字段。
+    pub settings_lock: Mutex<()>,
+
     /// SEC-C1：私密相册 PIN 暴力破解保护 — album_id → 失败记录
     pub(crate) failed_attempts: Arc<Mutex<std::collections::HashMap<String, FailedAttempts>>>,
 
@@ -223,6 +228,7 @@ impl AppState {
             cache,
             sidecar,
             watcher: Mutex::new(None),
+            settings_lock: Mutex::new(()),
             failed_attempts: Arc::new(Mutex::new(std::collections::HashMap::new())),
             hmac_secret,
             revision: Arc::new(AtomicU64::new(0)),
