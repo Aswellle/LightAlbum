@@ -13,6 +13,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **空视图闪骨架屏** —— 首次进入没有照片的视图时会先播放一小段骨架屏动画；现在用视图计数提前判断空/非空，空视图直接显示空态，只有已知有照片的视图才播放骨架屏。`src/features/library/grid/gridState.ts`、`src/features/library/hooks/useViewContentHint.ts`
 - **空视图仍可进入批量选择** —— 当前视图没有照片时禁用「选择」按钮、忽略 Ctrl+A，并在视图变空时自动退出选择模式。`src/components/layout/Toolbar.tsx`、`src/hooks/useKeyboard.ts`、`src/components/grid/BatchActionBar.tsx`
 - **点击遮罩误关设置与对话框** —— 设置、标签编辑、封面选择、新建相册、导出、确认框等模态框不再因为点击遮罩而关闭，减少误触导致的操作丢失。`src/components/settings/SettingsPage.tsx`、`src/components/common/`、`src/components/album/`
+- **侧边栏与工具栏、状态栏之间的缝隙** —— 侧边栏右侧的拖拽分隔条原本是一条 4px 宽、背景透明的布局列，透出应用背景色，把窗口切成互不相连的三块；改为不占布局宽度的绝对定位命中区后，侧边栏边框直接与内容区相接，拖拽调整宽度的能力保持不变。`src/components/layout/AppShell.tsx`
+- **切换排序方向时闪骨架屏** —— 拍摄时间「从早到晚 / 从晚到早」切换会清空当前集合再重新加载，期间闪一帧骨架屏与空态；现在只在排序变化时沿用上一份照片，新顺序到达后原地重排，切视图或改筛选仍会重新加载。`src/features/library/hooks/usePhotoCollection.ts`
 
 ### 设置
 
