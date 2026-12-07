@@ -29,7 +29,7 @@ function hintFromCount(count: number | null | undefined): ViewContentHint {
 }
 
 function tagNameFromSearch(query: string): string {
-  return query.trim().replace(/^#/, '').trim().toLowerCase()
+  return query.slice(1).trim().toLowerCase()
 }
 
 export function useViewContentHint(): ViewContentHint {
@@ -42,9 +42,10 @@ export function useViewContentHint(): ViewContentHint {
 
   const folderPath = currentView.type === 'folder' ? currentView.folderPath : ''
 
+  // 与 useTagPhotoQuery 的判定保持一致：只有查询串本身以 # 开头才是标签视图。
   const isTagView =
     currentView.type === 'search' &&
-    currentView.query.trim().startsWith('#')
+    currentView.query.startsWith('#')
   const tagName = isTagView && currentView.type === 'search'
     ? tagNameFromSearch(currentView.query)
     : ''
