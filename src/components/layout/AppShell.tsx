@@ -273,6 +273,8 @@ export function AppShell() {
       }
       const onPointerUp = () => {
         setIsSidebarResizing(false)
+        // 拖拽结束后持久化宽度，下次启动由 useTheme 恢复。
+        void api.settings.update({ sidebarWidth: useUiStore.getState().sidebarWidth }).catch(() => {})
         window.removeEventListener('pointermove', onPointerMove)
         window.removeEventListener('pointerup',   onPointerUp)
       }

@@ -18,6 +18,7 @@ import { usePhotoEntity } from '../hooks/usePhotoEntity'
 import { useScrollVelocity } from '@/hooks/useScrollVelocity'
 import { usePreloadThumbnails, useThumbnailPriority } from '@/hooks/useThumbnail'
 import { useLayoutStore, selectGridConfig } from '@/stores/layoutStore'
+import { useUiStore, selectPreloadThumbnails } from '@/stores/uiStore'
 import type { PhotoCollection } from '@/stores/collectionStore'
 import type { VisibleGridRow } from '../layout/types'
 import { DateGroup } from '@/components/grid/DateGroup'
@@ -125,6 +126,7 @@ export const VirtualPhotoGrid = memo(function VirtualPhotoGrid({
   contentHint = 'unknown',
 }: VirtualPhotoGridProps) {
   const config = useLayoutStore(selectGridConfig)
+  const preloadThumbnails = useUiStore(selectPreloadThumbnails)
   const { isFast, onScroll: onScrollVelocity } = useScrollVelocity()
 
   const {
@@ -144,7 +146,7 @@ export const VirtualPhotoGrid = memo(function VirtualPhotoGrid({
     resetKey: viewKey,
   })
 
-  usePreloadThumbnails(visiblePhotoIds, 's', isFast)
+  usePreloadThumbnails(visiblePhotoIds, 's', isFast, preloadThumbnails)
   useThumbnailPriority(centerPhotoId, 's', !isFast)
 
   // ── 滚动触底加载更多 ──

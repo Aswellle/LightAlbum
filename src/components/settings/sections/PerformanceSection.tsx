@@ -2,18 +2,24 @@
  * @file src/components/settings/sections/PerformanceSection.tsx
  * @description 性能设置分区
  *
- * 包含：
- *   - 缩略图并发生成数量（1~4，对应 pipeline 工作线程）
- *   - 缩略图内存缓存上限信息展示
- *   - 稳定性说明
+ * 只保留用户真正可以调整的选项，不再展示线程优先级、连接池参数等
+ * 普通用户无需了解的内部实现细节：
+ *   - 缩略图工作线程数（下次启动生效）
+ *   - 滚动预加载（立即生效）
+ *   - 启动时补全缺失缩略图（下次启动生效）
+ *
+ * 磁盘缓存上限与回收站保留期属于存储管理，放在「存储」分区。
  */
 
-import { memo } from 'react'
+import { memo, useCallback } from 'react'
 import {
   SettingSection,
   SettingRow,
+  SettingSelect,
+  ToggleSwitch,
   SettingNote,
 } from '../SettingsUI'
+import { useUiStore } from '@/stores/uiStore'
 import type { AppSettings } from '@/types/ipc'
 
 interface PerformanceSectionProps {
@@ -21,91 +27,66 @@ interface PerformanceSectionProps {
   onChange: (partial: Partial<AppSettings>) => void
 }
 
+const THREAD_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: '0', label: '自动（推荐）' },
+  { value: '1', label: '1 个线程' },
+  { value: '2', label: '2 个线程' },
+  { value: '3', label: '3 个线程' },
+  { value: '4', label: '4 个线程' },
+  { value: '6', label: '6 个线程' },
+  { value: '8', label: '8 个线程' },
+]
+
 export const PerformanceSection = memo(function PerformanceSection({
-  settings: _settings,
-  onChange: _onChange,
+  settings,
+  onChange,
 }: PerformanceSectionProps) {
+  const setPreloadThumbnails = useUiStore((s) => s.setPreloadThumbnails)
+
+  const handlePreloadChange = useCallback((v: boolean) => {
+    setPreloadThumbnails(v)
+    onChange({ preloadThumbnails: v })
+  }, [setPreloadThumbnails, onChange])
+
   return (
     <div>
-      <SettingSection title="缩略图生成" icon="cpu">
-        <SettingNote>
-          缩略图由后台工作线程自动生成，线程数取决于 CPU 核心数（最多 4 个）。
-          当前配置在应用启动时自动确定，无需手动调整。
-        </SettingNote>
-
+      <SettingSection title="缩略图" icon="cpu">
         <SettingRow
-          label="工作线程数量"
-          description="当前运行中的缩略图生成工作线程数（= min(CPU核心数 / 2, 4)）"
+          label="工作线程数"
+          description="同时生成缩略图的线程数量。自动模式按 CPU 核心数决定；修改后下次启动应用生效。"
         >
-          <span style={{
-            fontSize:        'var(--la-text-sm)',
-            color:           'var(--la-text-secondary)',
-            backgroundColor: 'var(--la-bg-overlay)',
-            border:          '1px solid var(--la-border)',
-            borderRadius:    'var(--la-radius-sm)',
-            padding:         '3px 10px',
-          }}>
-            自动（系统决定）
-          </span>
+          <SettingSelect
+            options={THREAD_OPTIONS}
+            value={String(settings.thumbnailThreads ?? 0)}
+            onChange={(v) => onChange({ thumbnailThreads: Number(v) })}
+            width={140}
+          />
         </SettingRow>
 
         <SettingRow
-          label="缩略图优先级"
-          description="进入视口的照片获得高优先级；提前加载（overscan）区域使用普通优先级"
+          label="滚动时预加载"
+          description="提前加载即将进入视野的照片缩略图，滚动更顺畅；关闭后可减少后台读取与内存占用。"
         >
-          <span style={{
-            fontSize:        'var(--la-text-sm)',
-            color:           'var(--la-accent-text)',
-            backgroundColor: 'var(--la-accent-subtle)',
-            border:          '1px solid var(--la-accent)',
-            borderRadius:    'var(--la-radius-sm)',
-            padding:         '3px 10px',
-          }}>
-            三优先级队列
-          </span>
+          <ToggleSwitch
+            checked={settings.preloadThumbnails ?? true}
+            onChange={handlePreloadChange}
+            label="滚动时预加载"
+          />
         </SettingRow>
-      </SettingSection>
 
-      <SettingSection title="内存缓存" icon="database">
         <SettingRow
-          label="缩略图磁盘缓存"
-          description="缩略图文件存储在应用数据目录下，按需生成，永久保留直到手动清理"
+          label="启动时补全缩略图"
+          description="启动后在后台为缺失的缩略图排队；关闭后只在浏览时按需生成。下次启动应用生效。"
         >
-          <span style={{
-            fontSize:  'var(--la-text-sm)',
-            color:     'var(--la-text-secondary)',
-          }}>
-            按需生成
-          </span>
+          <ToggleSwitch
+            checked={settings.thumbnailBackfillOnStartup ?? true}
+            onChange={(v) => onChange({ thumbnailBackfillOnStartup: v })}
+            label="启动时补全缩略图"
+          />
         </SettingRow>
 
         <SettingNote>
-          缩略图生成采用三档尺寸策略：S（200px）用于网格预览、M（600px）用于大图预览、
-          L（1600px）仅在全屏查看时按需生成，有效控制磁盘空间占用。
-        </SettingNote>
-      </SettingSection>
-
-      <SettingSection title="稳定性" icon="shield">
-        <SettingRow
-          label="SQLite 连接池"
-          description="数据库连接池最大 5 个连接，等待超时 10 秒，使用 WAL 日志模式"
-        >
-          <span style={{
-            fontSize:  'var(--la-text-xs)',
-            color:     'var(--la-text-secondary)',
-            fontFamily: 'var(--la-font-mono)',
-            backgroundColor: 'var(--la-bg-overlay)',
-            padding:   '2px 8px',
-            borderRadius: 'var(--la-radius-sm)',
-            border:    '1px solid var(--la-border)',
-          }}>
-            pool=5 · WAL · 5s
-          </span>
-        </SettingRow>
-
-        <SettingNote>
-          数据库操作失败时会自动重试。如频繁遇到「数据库操作失败」提示，
-          请尝试重启应用，或在「存储」页面清理缩略图缓存。
+          磁盘缓存上限与清理操作在「存储」分区。若界面出现异常，可清理缩略图缓存后重试。
         </SettingNote>
       </SettingSection>
     </div>

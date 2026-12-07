@@ -52,6 +52,9 @@ export function useTheme(): void {
   const setResolved  = useUiStore((s) => s.setResolvedTheme)
   const setPreviewOnDoubleClick = useUiStore((s) => s.setPreviewOnDoubleClick)
   const setAutoHidePreviewUi    = useUiStore((s) => s.setAutoHidePreviewUi)
+  const setSidebarWidth         = useUiStore((s) => s.setSidebarWidth)
+  const setConfirmBeforeDelete  = useUiStore((s) => s.setConfirmBeforeDelete)
+  const setPreloadThumbnails    = useUiStore((s) => s.setPreloadThumbnails)
   const initLayout   = useLayoutStore((s) => s.init)
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -63,14 +66,17 @@ export function useTheme(): void {
         setTheme(settings.theme)
         // 布局偏好（T-04 新增：排序参数）
         initLayout({
-          mode:    'grid',                     // 布局模式不持久化，每次启动默认网格
+          mode:    settings.layoutMode === 'waterfall' ? 'waterfall' : 'grid',
           density: settings.gridDensity,
           sortBy:  settings.sortBy,
           sortAsc: settings.sortAsc,
         })
-        // 预览行为偏好（此前只在设置页存在，网格与预览从未读取）
+        // 预览与交互偏好
         setPreviewOnDoubleClick(settings.previewOnDoubleClick)
         setAutoHidePreviewUi(settings.autoHidePreviewUI)
+        setSidebarWidth(settings.sidebarWidth ?? 220)
+        setConfirmBeforeDelete(settings.confirmBeforeDelete ?? true)
+        setPreloadThumbnails(settings.preloadThumbnails ?? true)
       })
       .catch(() => {
         // 读取失败：使用默认值，不中断启动流程

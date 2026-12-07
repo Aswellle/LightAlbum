@@ -14,8 +14,10 @@ import type { QueryClient } from '@tanstack/react-query'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
   SettingSection,
+  SettingRow,
   ActionButton,
   SettingNote,
+  ToggleSwitch,
 } from '../SettingsUI'
 import { Icon } from '@/components/common/Icon'
 import { api } from '@/services/tauriIpc'
@@ -279,8 +281,8 @@ const FolderRow = memo(function FolderRow({
 // ─────────────────────────────────────────────────────────
 
 export const ImportSection = memo(function ImportSection({
-  settings: _settings,
-  onChange: _onChange,
+  settings,
+  onChange,
   queryClient,
 }: ImportSectionProps) {
   const [removingFolder, setRemovingFolder] = useState<WatchedFolder | null>(null)
@@ -447,14 +449,22 @@ export const ImportSection = memo(function ImportSection({
             </>
           )}
         </button>
-      </SettingSection>
 
-      {/* ── 扫描行为 ── */}
-      <SettingSection title="扫描行为" icon="scan">
         <SettingNote>
-          文件系统监听器在应用运行时实时检测照片变化（新增/删除/修改），
-          无需手动触发重新扫描。
+          应用运行时会自动检测监听文件夹中的新增、删除与修改，一般无需手动重新扫描。
+          关闭实时监听后，仍可使用文件夹右侧的「重新扫描」手动同步。
         </SettingNote>
+
+        <SettingRow
+          label="实时监听文件变化"
+          description="自动跟踪外部程序对照片的增删改；关闭后可降低后台占用，重新开启立即生效。"
+        >
+          <ToggleSwitch
+            checked={settings.fileWatcherEnabled ?? true}
+            onChange={(v) => onChange({ fileWatcherEnabled: v })}
+            label="实时监听文件变化"
+          />
+        </SettingRow>
       </SettingSection>
 
       {/* 移除确认弹窗 */}

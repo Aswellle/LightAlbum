@@ -135,6 +135,12 @@ interface UiStore {
   previewOnDoubleClick: boolean
   autoHidePreviewUi:    boolean
 
+  /** 移入回收站前是否弹出确认框（来自 AppSettings） */
+  confirmBeforeDelete: boolean
+
+  /** 是否在滚动时预加载视口附近的缩略图（来自 AppSettings） */
+  preloadThumbnails: boolean
+
   /** 当前搜索关键词（实时输入值） */
   searchQuery: string
 
@@ -189,6 +195,8 @@ interface UiStore {
 
   setPreviewOnDoubleClick: (v: boolean) => void
   setAutoHidePreviewUi:    (v: boolean) => void
+  setConfirmBeforeDelete:  (v: boolean) => void
+  setPreloadThumbnails:    (v: boolean) => void
 
   // ── 写操作：搜索 ──
 
@@ -249,6 +257,8 @@ export const useUiStore = create<UiStore>()(
     // 默认值与 Rust 侧 AppSettings 一致（auto_hide=true / double_click=false）
     previewOnDoubleClick: false,
     autoHidePreviewUi:    true,
+    confirmBeforeDelete:  true,
+    preloadThumbnails:    true,
 
     // ── 侧边栏 ──
     setSidebarWidth: (width) => {
@@ -328,6 +338,8 @@ export const useUiStore = create<UiStore>()(
 
     setPreviewOnDoubleClick: (previewOnDoubleClick) => set({ previewOnDoubleClick }),
     setAutoHidePreviewUi:    (autoHidePreviewUi)    => set({ autoHidePreviewUi }),
+    setConfirmBeforeDelete:  (confirmBeforeDelete)  => set({ confirmBeforeDelete }),
+    setPreloadThumbnails:    (preloadThumbnails)    => set({ preloadThumbnails }),
   })),
 )
 
@@ -350,6 +362,8 @@ export const selectIsSearchOpen     = (s: UiStore) => s.isSearchOpen
 export const selectSearchQuery      = (s: UiStore) => s.searchQuery
 export const selectPreviewOnDoubleClick = (s: UiStore) => s.previewOnDoubleClick
 export const selectAutoHidePreviewUi    = (s: UiStore) => s.autoHidePreviewUi
+export const selectConfirmBeforeDelete  = (s: UiStore) => s.confirmBeforeDelete
+export const selectPreloadThumbnails    = (s: UiStore) => s.preloadThumbnails
 
 // ─────────────────────────────────────────────────────────
 //  便捷 Toast 工厂（供业务代码直接调用）

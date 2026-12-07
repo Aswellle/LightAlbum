@@ -233,6 +233,7 @@ export function useThumbnailWithFallback(
  * @param photoIds    要预加载的照片 ID 列表（应为稳定引用，建议 useMemo）
  * @param size        缩略图尺寸
  * @param skip        true 时跳过预取（快速滚动时传入）
+ * @param enabled     false 时完全关闭预取（性能设置中的「滚动预加载」）
  *
  * @example
  * // 在 VirtualGrid 中：
@@ -246,11 +247,12 @@ export function usePreloadThumbnails(
   photoIds: string[],
   size:     ThumbSize = 's',
   skip = false,
+  enabled = true,
 ): void {
   const lastIdsRef = useRef<string>('')
 
   useEffect(() => {
-    if (skip || photoIds.length === 0) return
+    if (!enabled || skip || photoIds.length === 0) return
 
     // 用逗号拼接字符串作为简单的"列表是否变化"检查
     const key = photoIds.join(',')
@@ -260,7 +262,7 @@ export function usePreloadThumbnails(
     getThumbnailScheduler().preload(
       photoIds.map((id) => ({ photoId: id, size, priority: 'low' as const })),
     )
-  }, [photoIds, size, skip])
+  }, [photoIds, size, skip, enabled])
 }
 
 // ─────────────────────────────────────────────────────────

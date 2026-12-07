@@ -28,7 +28,7 @@ import { removePhotosFromStores } from '@/data/photos/photoMutations'
 import { useSelectionStore } from '@/stores/selectionStore'
 import { useConfirmDialog } from '@/components/common/ConfirmDialog'
 import { api } from '@/services/tauriIpc'
-import { toast } from '@/stores/uiStore'
+import { toast, useUiStore, selectConfirmBeforeDelete } from '@/stores/uiStore'
 import { VirtualPhotoGrid } from '@/features/library/grid/VirtualPhotoGrid'
 import { WaterfallGridV2 } from '@/features/library/grid/WaterfallGridV2'
 import { useViewContentHint } from '@/features/library/hooks/useViewContentHint'
@@ -46,6 +46,7 @@ export function PhotoGrid() {
   const endDragSelect  = useSelectionStore((s) => s.endDragSelect)   // v2 新增
   const disarmPointerGesture = useSelectionStore((s) => s.disarmPointerGesture)
   const confirm        = useConfirmDialog()
+  const confirmBeforeDelete = useUiStore(selectConfirmBeforeDelete)
   const queryClient    = useQueryClient()
 
   // ── 数据查询（写入规范化集合 store）──
@@ -90,14 +91,16 @@ export function PhotoGrid() {
     const ids = (e as CustomEvent<{ ids: string[] }>).detail.ids
     if (ids.length === 0) return
 
-    const ok = await confirm({
-      title:        `删除 ${ids.length} 张照片`,
-      message:      '照片将移入回收站，可在回收站中恢复',
-      confirmLabel: '删除',
-      variant:      'danger',
-      detail:       ids.length > 1 ? `已选中 ${ids.length} 张` : undefined,
-    })
-    if (!ok) return
+    if (confirmBeforeDelete) {
+      const ok = await confirm({
+        title:        `删除 ${ids.length} 张照片`,
+        message:      '照片将移入回收站，可在回收站中恢复',
+        confirmLabel: '删除',
+        variant:      'danger',
+        detail:       ids.length > 1 ? `已选中 ${ids.length} 张` : undefined,
+      })
+      if (!ok) return
+    }
 
     try {
       await api.photos.delete(ids)
@@ -115,7 +118,7 @@ export function PhotoGrid() {
     } catch {
       toast.error('删除失败')
     }
-  }, [confirm, clearSelection, queryClient])
+  }, [confirm, confirmBeforeDelete, clearSelection, queryClient])
 
   useEffect(() => {
     document.addEventListener('grid:delete-selected', handleDeleteSelected)
