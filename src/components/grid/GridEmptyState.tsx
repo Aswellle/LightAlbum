@@ -1,14 +1,17 @@
 /**
  * @file src/components/grid/GridEmptyState.tsx
- * @description 照片网格空态（可见度改造）
+ * @description 照片网格空态
  *
  * 设计：
- *   - 保留原有「双相框 + 山峰」插画图案，仅提升描边与颜色可见度
- *   - 插画置于柔和底板圆形容器中，形成视觉焦点
+ *   - 圆形底板作为视觉焦点，内部是一枚几何居中的简约「照片」图案
+ *   - 图案外框在 48×48 viewBox 中严格居中（x/y 中心均为 24），
+ *     避免旧的「双相框 + 山峰」插画在圆形容器里整体偏上造成的失衡感
+ *   - 描边使用 --la-text-secondary，太阳点缀使用 --la-accent-text，
+ *     与网格、预览等界面的设计令牌保持一致
  *   - 主文案 --la-text-base / semibold / --la-text-primary
- *   - 辅助文案 --la-text-sm / --la-text-secondary（不再使用弱化的 tertiary）
+ *   - 辅助文案 --la-text-sm / --la-text-secondary
  *
- * 使用方：VirtualGrid（固定网格）、WaterfallGrid（瀑布流）
+ * 使用方：VirtualPhotoGrid（固定网格）、WaterfallGridV2（瀑布流）
  */
 
 import { memo } from 'react'
@@ -35,24 +38,53 @@ export const GridEmptyState = memo(function GridEmptyState({
       userSelect:     'none',
       padding:        '32px',
     }}>
-      {/* 空态插画（图案不变，描边加粗 + 颜色提升为 secondary） */}
+      {/* 空态插画：几何居中的简约照片图案 */}
       <div style={{
         width:           '96px',
         height:          '96px',
         borderRadius:    '50%',
         backgroundColor: 'var(--la-bg-overlay)',
+        border:          '1px solid var(--la-border)',
         display:         'flex',
         alignItems:      'center',
         justifyContent:  'center',
         flexShrink:      0,
       }}>
-        <svg width="48" height="48" viewBox="0 0 48 48" fill="none"
-          stroke="var(--la-text-secondary)" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round"
-          aria-hidden="true" focusable="false">
-          <rect x="4"  y="10" width="28" height="24" rx="3" />
-          <rect x="12" y="4"  width="32" height="28" rx="3" />
-          <circle cx="22" cy="19" r="4" />
-          <path d="M12 32l6-6 4 4 6-8 4 10" />
+        <svg
+          width="44"
+          height="44"
+          viewBox="0 0 48 48"
+          fill="none"
+          aria-hidden="true"
+          focusable="false"
+          style={{ display: 'block' }}
+        >
+          {/* 外框：x 9..39、y 10..38，中心正好是 (24, 24) */}
+          <rect
+            x="9"
+            y="10"
+            width="30"
+            height="28"
+            rx="6"
+            stroke="var(--la-text-secondary)"
+            strokeWidth="1.75"
+          />
+          {/* 太阳 */}
+          <circle
+            cx="19"
+            cy="19"
+            r="3.25"
+            stroke="var(--la-accent-text)"
+            strokeWidth="1.75"
+          />
+          {/* 山峦：完全落在外框内，视觉重心与外框一致 */}
+          <path
+            d="M13 32.5l6.5-7 4.5 4.5 5-6 6 8.5"
+            stroke="var(--la-text-secondary)"
+            strokeWidth="1.75"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
         </svg>
       </div>
 
