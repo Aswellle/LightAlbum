@@ -5,6 +5,29 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### 界面与交互
+
+#### Fixed
+
+- **空态插画没有居中** —— 空态圆形底板中的图案整体偏上，视觉重心失衡；改为几何居中的简约照片图案，并补充几何回归测试。`src/components/grid/GridEmptyState.tsx`
+- **空视图闪骨架屏** —— 首次进入没有照片的视图时会先播放一小段骨架屏动画；现在用视图计数提前判断空/非空，空视图直接显示空态，只有已知有照片的视图才播放骨架屏。`src/features/library/grid/gridState.ts`、`src/features/library/hooks/useViewContentHint.ts`
+- **空视图仍可进入批量选择** —— 当前视图没有照片时禁用「选择」按钮、忽略 Ctrl+A，并在视图变空时自动退出选择模式。`src/components/layout/Toolbar.tsx`、`src/hooks/useKeyboard.ts`、`src/components/grid/BatchActionBar.tsx`
+- **点击遮罩误关设置与对话框** —— 设置、标签编辑、封面选择、新建相册、导出、确认框等模态框不再因为点击遮罩而关闭，减少误触导致的操作丢失。`src/components/settings/SettingsPage.tsx`、`src/components/common/`、`src/components/album/`
+
+### 设置
+
+#### Added
+
+- **性能设置可配置** —— 缩略图工作线程数（下次启动生效）、滚动预加载、启动时补全缩略图。`src/components/settings/sections/PerformanceSection.tsx`、`src-tauri/src/state.rs`、`src-tauri/src/lib.rs`
+- **存储清理策略可配置** —— 回收站保留期（7–90 天）与缩略图缓存上限（1–20 GB）；缓存上限调低后立即按 LRU 清理。`src/components/settings/sections/StorageSection.tsx`、`src-tauri/src/db/photo.rs`、`src-tauri/src/thumbnail/cache.rs`
+- **删除前确认开关** —— 可将照片移入回收站前是否弹出确认框；永久删除始终确认。`src/components/settings/sections/GeneralSection.tsx`、`src/components/grid/PhotoGrid.tsx`
+- **文件监听开关** —— 可在导入设置中关闭实时监听，关闭后仍可手动重新扫描；无需重启即可切换。`src/components/settings/sections/ImportSection.tsx`、`src-tauri/src/commands/settings.rs`
+
+#### Changed
+
+- **设置面板重组** —— 主题移入外观分区，与布局、密度、侧边栏宽度聚合；删除性能面板中的线程优先级、连接池、缓存实现等纯展示技术项；导入面板的扫描说明合并为监听文件夹下的提示；存储面板保留照片库统计。`src/components/settings/`
+- **侧边栏宽度与默认布局真正持久化** —— 启动时恢复侧边栏宽度；网格/瀑布流切换会保存为默认布局，重新启动后保持。`src/hooks/useTheme.ts`、`src/stores/layoutStore.ts`、`src/components/layout/AppShell.tsx`
+
 ## [0.7.1] — 2026-12-05
 
 > 注：**0.7.0 未发布** —— Linux AppImage 在 linuxdeploy 依赖扫描阶段失败（找不到 Sharp 内置的 `libvips-cpp.so`），未产出任何资产；本版本内容与 0.7.0 相同，仅修复 Linux AppImage 打包。
