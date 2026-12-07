@@ -19,6 +19,8 @@ use tauri::{AppHandle, State};
 /// Return the current application settings loaded from disk (or defaults if no settings file exists).
 #[tauri::command]
 pub async fn settings_get(state: State<'_, AppState>) -> Result<AppSettings, AppError> {
+    // 避免读到正在被 settings_update 截断写入的文件。
+    let _guard = state.settings_lock.lock().unwrap();
     Ok(state.load_settings())
 }
 
