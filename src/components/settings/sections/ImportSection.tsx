@@ -61,7 +61,6 @@ function RemoveFolderDialog({
         alignItems:      'center',
         justifyContent:  'center',
       }}
-      onClick={onCancel}
     >
       <motion.div
         initial={{ scale: 0.94, y: 8 }}

@@ -258,7 +258,6 @@ export function SettingsPage({ onClose }: SettingsPageProps) {
         alignItems:      'center',
         justifyContent:  'center',
       }}
-      onClick={(e) => { if (e.target === e.currentTarget) onClose() }}
     >
       <motion.div
         initial={{ opacity: 0, scale: 0.96, y: 12 }}
