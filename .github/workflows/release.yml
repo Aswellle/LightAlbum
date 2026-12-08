@@ -131,12 +131,21 @@ jobs:
 
     uses: ./.github/workflows/ci.yml
 
+  # 依赖审计平时按锁文件变化与每日定时跑（见 audit.yml）。发行时额外显式
+  # 跑一次：发布是对外承诺，不能带着已知高危依赖出门。
+  audit:
+    name: Dependency audit gate
+    needs: preflight
+
+    uses: ./.github/workflows/audit.yml
+
 
   prepare-release:
     name: Prepare draft release
     needs:
       - preflight
       - ci
+      - audit
 
     runs-on: ubuntu-24.04
 
@@ -312,7 +321,12 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          echo "LD_LIBRARY_PATH=$GITHUB_WORKSPACE/src-tauri/binaries/sharp/vendor/lib" >> "$GITHUB_ENV"
+          VIPS_LIB_DIR=$(find "$GITHUB_WORKSPACE/src-tauri/binaries/sharp/vendor" -mindepth 3 -maxdepth 3 -type d -name lib | head -n 1)
+          if [ -z "$VIPS_LIB_DIR" ]; then
+            echo "sharp vendor lib directory not found under binaries/sharp/vendor" >&2
+            exit 1
+          fi
+          echo "LD_LIBRARY_PATH=$VIPS_LIB_DIR" >> "$GITHUB_ENV"
 
       - name: Build and upload Tauri artifacts
         uses: tauri-apps/tauri-action@v1.0.0

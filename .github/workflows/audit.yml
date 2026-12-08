@@ -1,0 +1,97 @@
+name: Dependency audit
+
+# 为什么单独一个 workflow：
+#
+# `cargo audit` / `pnpm audit` 的结论取决于**外部实时状态**（RustSec 与 npm
+# 的公告库），而不取决于这次推送改了什么。把它们挂在每次 push 上，就会出现
+# 「改了一行文档，CI 却因为上游昨天发布的一条公告变红」——这正是本仓库此前
+# 反复出现、且与改动内容无关的失败。
+#
+# 现在按「什么时候真的需要审计」来触发：
+#   - 依赖清单或锁文件变化时（真正可能引入漏洞的改动，合并前就拦住）；
+#   - 每天定时扫一次（上游新公告在没有代码改动时也能被发现）；
+#   - 手动触发。
+#
+# 失败能力没有被削弱：真的引入高危依赖时，这个 workflow 会红。它只是不再
+# 拿外部状态去否决与依赖无关的推送。
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'pnpm-lock.yaml'
+      - 'package.json'
+      - 'src-tauri/Cargo.lock'
+      - 'src-tauri/Cargo.toml'
+      - 'sidecar/package-lock.json'
+      - 'sidecar/package.json'
+      - '.github/workflows/audit.yml'
+  pull_request:
+    paths:
+      - 'pnpm-lock.yaml'
+      - 'package.json'
+      - 'src-tauri/Cargo.lock'
+      - 'src-tauri/Cargo.toml'
+      - 'sidecar/package-lock.json'
+      - 'sidecar/package.json'
+      - '.github/workflows/audit.yml'
+  schedule:
+    # 每天 03:17 UTC（避开整点，减少与其它定时任务争抢）。
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+  # 发行流程会显式调用它：发布是对外承诺，依赖必须干净。
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    name: Frontend dependency audit
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6.1.1
+
+      - name: Setup Node
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 20
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # High/Critical 直接失败——不加 `|| true`，也不降级为 warning。
+      # 已知无法立即修复的上游漏洞记录在 .github/audit-allowlist.md，
+      # 每一条都必须写明影响范围与处理期限。
+      - name: Dependency security audit
+        run: pnpm audit --audit-level=high
+
+  rust:
+    name: Rust dependency audit
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+
+      - name: Security audit
+        run: cargo audit
+        working-directory: src-tauri

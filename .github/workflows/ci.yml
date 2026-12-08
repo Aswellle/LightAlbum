@@ -39,14 +39,6 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      # E-03：依赖安全审计。High/Critical 直接让 CI 失败——不加 `|| true`，
-      # 也不降级为 warning，否则这个检查就没有失败能力。
-      #
-      # 已知无法立即修复的上游漏洞记录在 .github/audit-allowlist.md，
-      # 每一条都必须写明影响范围与处理期限。
-      - name: Dependency security audit
-        run: pnpm audit --audit-level=high
-
       - name: Lint
         run: pnpm lint
 
@@ -88,6 +80,9 @@ jobs:
 
 
   rust:
+    # 这个名字是 main 分支保护的必需检查项（branch protection 的 contexts
+    # 按字符串精确匹配）。依赖审计已经移到 audit.yml，但**不要**改名：
+    # 改名会让这个必需检查永远停留在 expected，main 反而无法合并。
     name: Rust (fmt + clippy + audit + test)
     runs-on: ubuntu-24.04
 
@@ -130,13 +125,6 @@ jobs:
 
       - name: Clippy
         run: cargo clippy -- -D warnings
-        working-directory: src-tauri
-
-      - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
-
-      - name: Security audit
-        run: cargo audit
         working-directory: src-tauri
 
       - name: Tests
