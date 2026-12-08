@@ -36,7 +36,6 @@ import { CreateAlbumDialog } from '@/components/album/CreateAlbumDialog'
 import { useConfirmDialog } from '@/components/common/ConfirmDialog'
 import { toast } from '@/stores/uiStore'
 import type { AlbumSummary } from '@/types/album'
-import { toAssetUrl } from '@/services/assetUrl'  // Fix: raw path → asset URL
 
 // ─────────────────────────────────────────────────────────
 //  封面占位符（无 coverThumbnail 时）
@@ -129,7 +128,7 @@ const AlbumCard = memo(function AlbumCard({
       <div style={{ position: 'relative', aspectRatio: '1', overflow: 'hidden' }}>
         {album.coverThumbnail ? (
           <img
-            src={toAssetUrl(album.coverThumbnail)}
+            src={album.coverThumbnail}
             alt={album.name}
             draggable={false}
             style={{

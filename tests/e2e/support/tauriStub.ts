@@ -311,6 +311,9 @@ export async function installTauriStub(page: Page, options: StubOptions = {}): P
             case 'search_photos':
               return page1(tagged)
             case 'thumbnail_get_path':
+            // S-01：缩略图与原图都改为后端签发的资源能力 URL；测试里直接
+            // 复用 data URL，让 <img> 能立即加载完成。
+            case 'photo_asset_url':
               return thumb
             case 'thumbnail_request':
               return null

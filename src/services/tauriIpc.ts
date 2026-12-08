@@ -164,6 +164,12 @@ export const api = {
     /** Phase-D：批量切换收藏，原子 undo_log，支持 Ctrl+Z 一次性回滚整批 */
     setFavoriteBatch: (ids: string[], value: boolean) =>
       ipc('photos_favorite_batch', { ids, value, sessionToken: getPrivateSessionToken() }),
+    /**
+     * S-01：原图（1:1 放大）的资源能力 URL。
+     * 私密相册照片自动携带当前会话令牌。
+     */
+    assetUrl:    (photoId: string) =>
+      ipc('photo_asset_url', { photoId, sessionToken: getPrivateSessionToken() }),
     /** 在系统文件管理器中定位该照片的原始文件 */
     reveal:      (photoId: string) =>
       ipc('photos_reveal', { photoId, sessionToken: getPrivateSessionToken() }),
@@ -184,6 +190,10 @@ export const api = {
   },
 
   thumbnails: {
+    /**
+     * 返回可直接用于 `<img src>` 的 `la-photo://` 资源能力 URL。
+     * S-01：不再是磁盘路径，调用方不要再传给 convertFileSrc。
+     */
     getPath: (photoId: string, size: ThumbSize) =>
       ipc('thumbnail_get_path', { photoId, size, sessionToken: getPrivateSessionToken() }, { silent: true }),
     request: (photoIds: string[], size: ThumbSize, priority: 'high' | 'normal' = 'normal') =>

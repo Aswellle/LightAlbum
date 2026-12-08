@@ -1,59 +1,55 @@
 /**
  * @file src/services/assetUrl.ts
- * @description 本地文件路径 → Tauri asset URL 转换工具
+ * @description 图片地址规范化（S-01 之后只做幂等透传）
  *
- * 问题根因：
- *   DB 中存储的 thumbnail_m / thumbnail_s 等字段是原始磁盘绝对路径，
- *   如 "C:\\Users\\...\\thumbnails\\b8\\file.webp"。
- *   前端直接用作 <img src> 时，浏览器将其解析为 file:///C:/... 协议，
- *   WebView2 默认禁止加载 file:// 资源（安全策略），控制台报错：
- *   "Not allowed to load local resource: file:///..."
+ * 历史背景：
+ *   DB 里曾存着 thumbnail_m 等字段的磁盘绝对路径，前端需要
+ *   convertFileSrc() 把它们变成 asset:// URL 才能放进 <img src>。
+ *   为了让 asset 协议能读到这些文件，后端不得不把整个图库根目录递归
+ *   授权给 asset 协议——于是私密相册的照片文件也能被渲染进程直接读取，
+ *   绕过了命令层的 HMAC 令牌校验。
  *
- * 修复：
- *   使用 Tauri 官方 convertFileSrc() API 将路径转换为 asset 协议 URL：
- *   - Windows (WebView2): http://asset.localhost/C%3A%2F.../file.webp
- *   - macOS/Linux (WKWebView): asset://localhost/.../file.webp
- *   该协议由 tauri.conf.json assetProtocol.enable=true 开启。scope 默认为空，
- *   应用启动时按图库内容（缩略图目录、监听文件夹、照片所在文件夹）动态授权，
- *   图库之外的路径会被 asset 协议以 403 拒绝。
+ * 现在：
+ *   照片与缩略图改由后端签发 `la-photo://` 资源能力 URL（见
+ *   src-tauri/src/photo_asset.rs），URL 里不含任何文件路径，且每次请求
+ *   都重新校验会话。因此这里**只做透传**，不再把磁盘路径转成 asset URL。
  *
  * 使用方式：
  *   import { toAssetUrl } from '@/services/assetUrl'
- *
- *   // 在组件中：
  *   <img src={toAssetUrl(album.coverThumbnail)} />
  *
  * 安全性：
- *   - null/undefined/空字符串直接返回 undefined（不产生无效 URL）
- *   - 已经是 http:// 或 asset:// 协议的 URL 直接透传（幂等）
- *   - convertFileSrc 内部处理平台差异，无需手动判断
+ *   - null/undefined/空字符串 → undefined（不产生无效 URL）
+ *   - 完整 URL（la-photo / http / blob / data）→ 原样返回
+ *   - 遗留的磁盘路径 → undefined（asset 协议已不再授权图库目录）
  */
-
-import { convertFileSrc } from '@tauri-apps/api/core'
 
 /**
- * 将原始本地文件路径转换为 Tauri asset 协议 URL
+ * 将后端返回的图片地址规范化为可直接用于 `<img src>` 的 URL。
  *
- * @param filePath  原始磁盘路径（如 "C:\\Users\\...\\file.webp"）
- *                  或 null/undefined（返回 undefined）
- * @returns         可直接用于 <img src> 的 URL，或 undefined（路径无效时）
+ * S-01 之后，照片与缩略图**不再**通过 `asset:` 协议按文件路径访问：
+ * 后端返回的已经是绑定 photo_id 的 `la-photo://` 能力 URL。这里只做
+ * 幂等透传，**不能**再对任意磁盘路径调用 `convertFileSrc`——那等于把
+ * 「渲染进程可以读任意授权路径」的旧模型重新引回来。
+ *
+ * @param url  后端签发的资源 URL，或 null/undefined
+ * @returns    可直接用于 `<img src>` 的 URL，或 undefined（无可用地址时）
  */
-export function toAssetUrl(filePath: string | null | undefined): string | undefined {
-  if (!filePath) return undefined
+export function toAssetUrl(url: string | null | undefined): string | undefined {
+  if (!url) return undefined
 
-  // 已经是网络协议 URL（http/https/asset）→ 直接返回，避免重复转换
+  // 已经是完整 URL（自定义协议 / http / blob / data）→ 直接透传
   if (
-    filePath.startsWith('http://') ||
-    filePath.startsWith('https://') ||
-    filePath.startsWith('asset://')
+    url.startsWith('http://') ||
+    url.startsWith('https://') ||
+    url.startsWith('la-photo://') ||
+    url.startsWith('blob:') ||
+    url.startsWith('data:')
   ) {
-    return filePath
+    return url
   }
 
-  try {
-    return convertFileSrc(filePath)
-  } catch {
-    // convertFileSrc 在极少数情况下可能抛出，降级返回 undefined（显示占位符）
-    return undefined
-  }
+  // 旧数据（数据库里残留的磁盘路径）不再转换为 asset URL：asset 协议
+  // 已不再授权图库目录，转换后必然 403。返回 undefined 让调用方显示占位图。
+  return undefined
 }

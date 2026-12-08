@@ -42,7 +42,6 @@ import { useConfirmDialog } from '@/components/common/ConfirmDialog'
 import { CreateAlbumDialog } from '@/components/album/CreateAlbumDialog'
 import { ExportDialog } from '@/components/grid/ExportDialog'
 import { useAlbumContext } from '@/components/album/AlbumView'
-import { toAssetUrl } from '@/services/assetUrl'  // Fix: raw path → asset URL
 import {
   useSelectionStore,
   selectSelectedIds,
@@ -274,7 +273,7 @@ const AlbumPickerPopover = memo(function AlbumPickerPopover({
             >
               <div style={{ width: 32, height: 32, borderRadius: 'var(--la-radius-sm)', overflow: 'hidden', flexShrink: 0, backgroundColor: 'var(--la-bg-overlay)' }}>
                 {album.coverThumbnail ? (
-                  <img src={toAssetUrl(album.coverThumbnail)} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                  <img src={album.coverThumbnail} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
                 ) : (
                   <div style={{ width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                     <Icon name={album.isPrivate ? 'lock' : 'book'} size={15} color="var(--la-text-secondary)" />
