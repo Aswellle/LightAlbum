@@ -481,16 +481,50 @@ pub fn restore(conn: &Connection, ids: &[String]) -> Result<()> {
     Ok(())
 }
 
-pub fn purge(conn: &Connection, ids: &[String]) -> Result<()> {
+/// 永久删除回收站中的照片记录。
+///
+/// D-03 / D-04：删除资格写在最终 DELETE 的 WHERE 里，而不是调用方的 if
+/// 判断——前端只在回收站触发永久删除，但前端限制不是安全边界。
+///
+/// 守卫条件：
+///   - `is_deleted = 1`：未删除的照片不能被永久删除；
+///   - `deleted_at IS NOT NULL`：watcher 标记缺失（文件暂时离线）的行
+///     虽然 `is_deleted = 1`，但不是用户主动删除的回收站内容，不能在这里
+///     被抹掉——外置盘重新接上后它们还要恢复成正常照片。
+///
+/// 返回实际删除的 (id, file_path, file_hash)，供调用方只清理确实删除了的行
+/// 对应的磁盘文件，避免「数据库没删、原图却删了」的不一致。
+pub fn purge(conn: &Connection, ids: &[String]) -> Result<Vec<(String, String, String)>> {
     if ids.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let tx = conn.unchecked_transaction()?;
+    let mut removed = Vec::with_capacity(ids.len());
     for id in ids {
-        tx.execute("DELETE FROM photos WHERE id = ?1", params![id])?;
+        // RETURNING 让「校验 + 删除 + 取回文件信息」成为单条原子语句。
+        let row = tx.query_row(
+            "DELETE FROM photos \
+             WHERE id = ?1 AND is_deleted = 1 AND deleted_at IS NOT NULL \
+             RETURNING id, file_path, file_hash",
+            params![id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        );
+        match row {
+            Ok(tuple) => removed.push(tuple),
+            // 不存在或未进入回收站 → 跳过，不视为错误（批量请求里混入
+            // 非法 ID 时，合法部分照常处理）。
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     tx.commit()?;
-    Ok(())
+    Ok(removed)
 }
 
 pub fn update_thumbnails(
@@ -652,7 +686,11 @@ pub fn query_paged(
     let mut bind: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
 
     if filter.is_deleted {
-        conds.push("p.is_deleted = 1".into());
+        // D-04：回收站只显示**用户主动删除**的照片（deleted_at 非空）。
+        // watcher 因文件暂时离线而 mark_missing 的行同样是 is_deleted = 1，
+        // 但它们不是回收站内容：列出来会让用户「清空回收站」时永久删掉
+        // 外置盘上暂时不可达的原图，以及它们的相册/标签元数据。
+        conds.push("p.is_deleted = 1 AND p.deleted_at IS NOT NULL".into());
     } else {
         conds.push("p.is_deleted = 0".into());
     }

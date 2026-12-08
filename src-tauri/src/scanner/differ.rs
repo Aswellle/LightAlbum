@@ -116,32 +116,151 @@ pub fn diff_batch(conn: &Connection, entries: &[FileEntry]) -> Result<DiffResult
     Ok(result)
 }
 
-/// 检测某文件夹下 DB 中记录的文件，哪些已不存在于磁盘（缺失检测）
+/// 判断 `candidate` 是否位于 `root` 目录之下（含 root 自身）。
 ///
-/// 返回缺失文件的 photo ID 列表（供 soft_delete 使用）。
-/// 注意：此函数需要遍历 DB 记录并逐一检查磁盘，
-/// 对于大型库（10万+）需要批次处理，避免一次锁定 DB 过长。
-pub fn find_missing(conn: &Connection, folder_path: &str) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, file_path FROM photos \
-         WHERE folder_path = ?1 AND is_deleted = 0",
-    )?;
+/// 用路径组件比较，而不是字符串前缀：
+///   - `/Photos/A` 不能匹配 `/Photos/AB`（字符串前缀会误判）；
+///   - Windows 上反斜杠与正斜杠混用、大小写差异都由 `Path` 组件比较消化；
+///   - 末尾分隔符（`/Photos/`）不会产生空组件。
+fn path_is_within(candidate: &std::path::Path, root: &std::path::Path) -> bool {
+    let mut cand = candidate.components();
+    for part in root.components() {
+        match cand.next() {
+            Some(c) if path_component_eq(c, part) => {}
+            _ => return false,
+        }
+    }
+    true
+}
 
+/// Windows 的路径比较大小写不敏感；其它平台按字节比较。
+fn path_component_eq(a: std::path::Component<'_>, b: std::path::Component<'_>) -> bool {
+    let a = a.as_os_str().to_string_lossy();
+    let b = b.as_os_str().to_string_lossy();
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(&b)
+    } else {
+        a == b
+    }
+}
+
+/// 检测某文件夹（含全部后代目录）下 DB 中记录的文件，哪些已不存在于磁盘。
+///
+/// D-01：`folder_path` 存的是**扫描根目录**，嵌套子目录里的照片行也是这个值
+/// （见 scan.rs 的 `folder_path: path.clone()`）。因此不能只按 `folder_path = ?`
+/// 精确匹配——那样父目录重扫时永远看不到子目录的照片，这些记录会一直挂在
+/// 图库里，磁盘上已经不存在的文件也永远不会被标记。
+///
+/// 这里改为先按 `folder_path` 粗筛（走索引），再用路径组件比较确认该行确实
+/// 在本次扫描根之下，避免把兄弟目录的照片算进来。
+///
+/// 只返回 `is_deleted = 0` 的行：已经进入回收站的记录不参与缺失判定。
+pub fn find_missing(conn: &Connection, folder_path: &str) -> Result<Vec<String>> {
+    let root = std::path::Path::new(folder_path);
     let mut missing = Vec::new();
 
-    let rows = stmt.query_map(rusqlite::params![folder_path], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })?;
+    // 候选行的 folder_path 一定是本次扫描根 path 的「祖先、自身或后代」：
+    //   - 自身：照片由本次扫描根索引；
+    //   - 祖先：先导入 /Photos，之后又把 /Photos/2025 单独加为图库并扫描，
+    //           这些行的 folder_path 仍是 /Photos（file_path 唯一，不会重复插入）；
+    //   - 后代：反过来先导入 /Photos/2025，再导入父目录 /Photos 扫描。
+    // 三种情况都必须被识别，否则父目录重扫会漏掉子目录照片（D-01）。
+    let ancestors = ancestor_paths(root);
+    let mut candidates: Vec<(String, String)> = Vec::new();
 
-    for row in rows {
-        let (id, file_path) = row?;
-        if !std::path::Path::new(&file_path).exists() {
+    // 1) 祖先 + 自身：数量等于路径深度，走 idx_photos_folder。
+    if !ancestors.is_empty() {
+        let placeholders = (1..=ancestors.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT id, file_path FROM photos \
+             WHERE is_deleted = 0 AND folder_path IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(ancestors.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            candidates.push(row?);
+        }
+    }
+
+    // 2) 后代扫描根：`folder_path` 以 `{root}{sep}` 开头。用 TEXT 范围比较
+    //    （BINARY collation，可走索引）而不是 LIKE，避免 NOCASE 让索引失效。
+    let prefix = descendant_prefix(root);
+    if let Some(prefix) = prefix {
+        if let Some(upper) = prefix_upper_bound(&prefix) {
+            let mut stmt = conn.prepare(
+                "SELECT id, file_path FROM photos \
+                 WHERE is_deleted = 0 AND folder_path >= ?1 AND folder_path < ?2",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![prefix, upper], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                candidates.push(row?);
+            }
+        }
+    }
+
+    // 组件级校验：`/Photos/A` 不能匹配 `/Photos/AB`，兄弟目录不能被算进来。
+    let mut seen = std::collections::HashSet::new();
+    for (id, file_path) in candidates {
+        let path = std::path::Path::new(&file_path);
+        if !path_is_within(path, root) {
+            continue;
+        }
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        if !path.exists() {
             tracing::debug!("File missing from disk: {file_path}");
             missing.push(id);
         }
     }
 
     Ok(missing)
+}
+
+/// `root` 自身及其所有祖先目录的字符串形式（用于 `folder_path IN (...)`）。
+fn ancestor_paths(root: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for ancestor in root.ancestors() {
+        // 空路径（相对路径耗尽组件后）没有意义。
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        out.push(ancestor.to_string_lossy().to_string());
+    }
+    out
+}
+
+/// 后代目录的字符串前缀：`/Photos` → `/Photos/`。
+fn descendant_prefix(root: &std::path::Path) -> Option<String> {
+    let text = root.to_string_lossy();
+    if text.is_empty() {
+        return None;
+    }
+    let sep = std::path::MAIN_SEPARATOR;
+    if text.ends_with(sep) || text.ends_with('/') || text.ends_with('\\') {
+        Some(text.to_string())
+    } else {
+        Some(format!("{text}{sep}"))
+    }
+}
+
+/// 前缀的上界：把最后一个字节 +1，得到 `folder_path < upper` 的范围终点。
+/// 字节为 0xFF 时无法递增，返回 None（此时跳过该范围查询）。
+fn prefix_upper_bound(prefix: &str) -> Option<String> {
+    let mut bytes = prefix.as_bytes().to_vec();
+    let last = bytes.pop()?;
+    if last == 0xFF {
+        return None;
+    }
+    bytes.push(last + 1);
+    String::from_utf8(bytes).ok()
 }
 
 /// 从 DB 中获取某文件夹的（路径 → mtime + size）索引，
