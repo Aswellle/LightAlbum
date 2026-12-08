@@ -36,7 +36,7 @@ use crate::db::photo::NewPhoto;
 use crate::error::AppError;
 use crate::metadata::{exif as exif_meta, hasher};
 use crate::scanner::{differ, walker::FileWalker};
-use crate::state::{AppState, DbPool, ScanStatus};
+use crate::state::{AppState, DbPool, ScanGuard, ScanStatus};
 use crate::thumbnail::pipeline;
 use rayon::prelude::*;
 use serde::Serialize;
@@ -85,6 +85,41 @@ pub struct WatchedFolder {
 //  import_scan
 // ─────────────────────────────────────────────────────────
 
+/// 弹出原生目录选择框，返回用户选中的目录（取消时返回 null）。
+///
+/// S-02：选择动作在 Rust 侧完成，前端拿不到「随便传个路径」的能力。
+/// 选中后立即规范化并签发一次性授权凭证，`import_scan` 必须携带它。
+#[tauri::command]
+pub async fn import_pick_folder(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<PickFolderResult>, AppError> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let picked = app.dialog().file().blocking_pick_folder();
+    let Some(picked) = picked else {
+        // 用户取消：不建记录、不签发凭证。
+        return Ok(None);
+    };
+    let path = picked
+        .into_path()
+        .map_err(|e| AppError::InvalidArgument(format!("Invalid folder selection: {e}")))?;
+    let canonical = crate::folder_grant::canonicalize_folder(&path)?;
+    let grant = state.folder_grants.issue(&canonical);
+    Ok(Some(PickFolderResult {
+        path: canonical.to_string_lossy().to_string(),
+        grant,
+    }))
+}
+
+/// `import_pick_folder` 的返回值：规范化路径 + 一次性授权凭证。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PickFolderResult {
+    pub path: String,
+    pub grant: String,
+}
+
 /// Scan a folder recursively, indexing new and updated photos into the library.
 ///
 /// Registers `path` in `watched_folders` if not already present, then spawns a
@@ -92,11 +127,15 @@ pub struct WatchedFolder {
 /// actual scan emits `scan:started`, `scan:progress`, `scan:completed`, and
 /// `library:changed` events asynchronously.
 ///
+/// S-02：**新**路径必须携带 `import_pick_folder` 签发的一次性 `grant`；
+/// 已经在 `watched_folders` 里的路径允许免凭证重扫（增量扫描）。
+///
 /// Errors: `SCAN_IN_PROGRESS` if another scan is active; `INVALID_PARAMS` if
-/// `path` does not exist or is not a directory.
+/// `path` does not exist, is not a directory, or lacks a valid grant.
 #[tauri::command]
 pub async fn import_scan(
     path: String,
+    grant: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ScanProgress, AppError> {
@@ -112,12 +151,35 @@ pub async fn import_scan(
         )));
     }
 
-    {
-        let status = state.scan_status.lock().unwrap();
-        if status.is_scanning {
-            return Err(AppError::ScanInProgress);
+    // S-02：先判断该路径是否已经在图库里（已授权过的路径允许增量重扫），
+    // 否则必须消费一张与本次路径匹配的一次性凭证。
+    let already_watched: bool = {
+        let conn = state.conn()?;
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM watched_folders WHERE path = ?1)",
+            rusqlite::params![path],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|v| v != 0)
+        .unwrap_or(false)
+    };
+
+    if !already_watched {
+        let authorized = grant
+            .as_deref()
+            .map(|token| state.folder_grants.consume(token, &folder))
+            .unwrap_or(false);
+        if !authorized {
+            return Err(AppError::InvalidArgument(
+                "Folder was not selected through the native picker".into(),
+            ));
         }
     }
+
+    // D-02：检查与置位必须在同一临界区完成。原实现先检查、放锁、写库、
+    // 再重新加锁置位，两个并发请求都能通过检查并各自启动一个后台扫描。
+    // ScanGuard 持有占用权，析构时自动复位，异常退出也不会卡住扫描状态。
+    let scan_guard = ScanGuard::try_acquire(&state.scan_status).ok_or(AppError::ScanInProgress)?;
 
     {
         let conn = state.conn()?;
@@ -171,6 +233,9 @@ pub async fn import_scan(
     // Bugfix-C：run_scan 是纯同步函数（BatchIterator 非 Send，不能跨 .await）
     // 通过 spawn_blocking 在独立线程池执行，不阻塞 tokio 工作线程
     tokio::task::spawn_blocking(move || {
+        // 占用权随任务一起移动：扫描线程存活期间 is_scanning 恒为 true，
+        // 任务结束（正常 / 出错 / panic）时由 Drop 复位。
+        let _scan_guard = scan_guard;
         run_scan(
             db.clone(),
             scan_status,
@@ -591,8 +656,9 @@ fn run_scan(
     }
 
     {
+        // is_scanning 由 ScanGuard 在任务结束时统一复位，这里只写统计值，
+        // 避免提前放开槽位让下一次扫描与本任务重叠。
         let mut status = scan_status.lock().unwrap();
-        status.is_scanning = false;
         status.done = total_indexed;
         status.new_photos = total_new;
     }

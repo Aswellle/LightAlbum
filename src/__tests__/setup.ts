@@ -7,6 +7,10 @@ vi.mock('@/services/tauriIpc', () => ({
     photos: {
       list: vi.fn().mockResolvedValue({ items: [], nextCursor: null, total: 0 }),
     },
+    folders: {
+      pick: vi.fn().mockResolvedValue(null),
+      add: vi.fn().mockResolvedValue(undefined),
+    },
   },
   ipc: vi.fn(),
 }))

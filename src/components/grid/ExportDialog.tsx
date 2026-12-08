@@ -67,7 +67,7 @@ export function ExportDialog({ photoIds, onClose }: ExportDialogProps) {
   }, [])
 
   const pickDir = async () => {
-    const dir = await api.folders.pick()
+    const dir = await api.folders.pickDestination()
     if (dir) setDestDir(dir)
   }
 

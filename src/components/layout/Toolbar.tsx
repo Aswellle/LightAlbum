@@ -170,9 +170,9 @@ const ImportButton = memo(function ImportButton() {
     if (loading) return
     setLoading(true)
     try {
-      const path = await api.folders.pick()
-      if (!path) return
-      await api.folders.add(path)
+      const picked = await api.folders.pick()
+      if (!picked) return
+      await api.folders.add(picked.path, picked.grant)
       queryClient.invalidateQueries({ queryKey: ['folders'] })
       toast.success('已开始扫描文件夹')
     } catch {
