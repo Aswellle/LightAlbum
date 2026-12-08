@@ -94,6 +94,9 @@ export const useLayoutStore = create<LayoutStore>()(
           ? calcGridConfig(containerWidth, density)
           : null,
       })
+      // Ctrl+滚轮与设置页都会改密度；与排序/布局一样防抖写回，
+      // 否则快捷调整只在本次会话生效，重启后回到旧值。
+      scheduleDensityPersist(density)
     },
 
     stepDensity: (delta) => {
@@ -148,6 +151,7 @@ export const useLayoutStore = create<LayoutStore>()(
 
 let sortPersistTimer: ReturnType<typeof setTimeout> | null = null
 let modePersistTimer: ReturnType<typeof setTimeout> | null = null
+let densityPersistTimer: ReturnType<typeof setTimeout> | null = null
 
 function scheduleLayoutModePersist(mode: LayoutMode) {
   if (modePersistTimer) clearTimeout(modePersistTimer)
@@ -155,6 +159,18 @@ function scheduleLayoutModePersist(mode: LayoutMode) {
     try {
       const { api } = await import('@/services/tauriIpc')
       await api.settings.update({ layoutMode: mode })
+    } catch {
+      // 持久化失败不影响当前会话体验，静默忽略
+    }
+  }, 500)
+}
+
+function scheduleDensityPersist(density: DensityLevel) {
+  if (densityPersistTimer) clearTimeout(densityPersistTimer)
+  densityPersistTimer = setTimeout(async () => {
+    try {
+      const { api } = await import('@/services/tauriIpc')
+      await api.settings.update({ gridDensity: density })
     } catch {
       // 持久化失败不影响当前会话体验，静默忽略
     }

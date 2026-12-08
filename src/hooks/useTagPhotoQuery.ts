@@ -48,6 +48,10 @@ export interface UseTagPhotoQueryResult {
   hasMore:     boolean
   /** 加载下一页 */
   loadMore:    () => void
+  /** 查询错误（错误态显示与重试） */
+  error:       Error | null
+  /** 重新请求标签与照片（错误态重试） */
+  refresh:     () => void
 }
 
 const TAG_PAGE_SIZE = 100
@@ -80,7 +84,12 @@ export function useTagPhotoQuery(): UseTagPhotoQueryResult {
   const viewKey = `tag:${tagName.toLowerCase()}`
 
   // 获取所有标签列表，从中找到匹配的标签 id
-  const { data: allTags = [], isLoading: tagsLoading } = useQuery<Tag[]>({
+  const {
+    data: allTags = [],
+    isLoading: tagsLoading,
+    error: tagsError,
+    refetch: refetchTags,
+  } = useQuery<Tag[]>({
     queryKey: ['tags'],
     queryFn:  () => api.tags.list(),
     staleTime: 60_000,
@@ -96,6 +105,8 @@ export function useTagPhotoQuery(): UseTagPhotoQueryResult {
   const {
     data: searchData,
     isLoading: searchLoading,
+    error: searchError,
+    refetch: refetchSearch,
     hasNextPage,
     fetchNextPage,
     isFetchingNextPage,
@@ -209,6 +220,12 @@ export function useTagPhotoQuery(): UseTagPhotoQueryResult {
     resetSelection,
   ])
 
+  const refresh = useCallback(() => {
+    if (!isTagSearch) return
+    void refetchTags()
+    void refetchSearch()
+  }, [isTagSearch, refetchTags, refetchSearch])
+
   return {
     isTagSearch,
     tagName,
@@ -218,5 +235,7 @@ export function useTagPhotoQuery(): UseTagPhotoQueryResult {
     totalCount: searchData?.pages[0]?.total ?? 0,
     hasMore,
     loadMore,
+    error: (isTagSearch ? (tagsError ?? searchError) : null) as Error | null,
+    refresh,
   }
 }

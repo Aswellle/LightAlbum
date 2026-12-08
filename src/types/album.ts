@@ -78,8 +78,11 @@ export interface PhotoTag {
 
 export interface LibraryStats {
   totalPhotos: number; totalFavorites: number; totalAlbums: number
-  totalSizeBytes: number; formatDistribution: Record<string, number>
-  cameraDistribution: Record<string, number>
+  totalSizeBytes: number
+  /** 与 Rust `Vec<FormatCount>` 对齐（数组，不是映射） */
+  formatDistribution: Array<{ format: string; count: number }>
+  /** 与 Rust `Vec<CameraCount>` 对齐（数组，不是映射） */
+  cameraDistribution: Array<{ camera: string; count: number }>
   dateRange: { earliest: string | null; latest: string | null }
   monthlyCounts: Array<{ month: string; count: number }>
 }

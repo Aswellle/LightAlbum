@@ -3,7 +3,7 @@
  * @description Tauri IPC command signatures, AlbumUpdateParams, and error types.
  */
 
-import type { Photo, PhotoThumb, PhotoPage, ScanProgress } from './photo'
+import type { Photo, PhotoPage, ScanProgress } from './photo'
 import type { Album, AlbumSummary, WatchedFolder, LibraryStats } from './album'
 import type {
   PhotoFilter,
@@ -55,7 +55,7 @@ export interface IpcCommands {
   // ── 照片查询 ──
   photos_list:        (args: { filter: PhotoFilter; cursor?: string; limit?: number }) => PhotoPage
   photos_get:         (args: { id: string; sessionToken?: string }) => Photo
-  photos_get_batch:   (args: { ids: string[]; sessionToken?: string }) => PhotoThumb[]
+  photos_get_batch:   (args: { ids: string[]; sessionToken?: string }) => Photo[]
 
   // ── 照片修改 ──
   photos_update:      (args: { id: string; params: PhotoUpdateParams; sessionToken?: string }) => Photo

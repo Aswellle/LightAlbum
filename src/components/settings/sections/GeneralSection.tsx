@@ -68,7 +68,7 @@ export const GeneralSection = memo(function GeneralSection({
 
   const handleAutoHidePreviewUiChange = useCallback((v: boolean) => {
     setAutoHidePreviewUi(v)
-    onChange({ autoHidePreviewUI: v })
+    onChange({ autoHidePreviewUi: v })
   }, [setAutoHidePreviewUi, onChange])
 
   const handleConfirmBeforeDeleteChange = useCallback((v: boolean) => {
@@ -128,7 +128,7 @@ export const GeneralSection = memo(function GeneralSection({
           description="大图预览模式下，2 秒无操作后自动隐藏工具栏和胶片条"
         >
           <ToggleSwitch
-            checked={settings.autoHidePreviewUI}
+            checked={settings.autoHidePreviewUi}
             onChange={handleAutoHidePreviewUiChange}
             label="自动隐藏预览界面"
           />

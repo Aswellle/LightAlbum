@@ -2,7 +2,7 @@
  * @file tests/e2e/settings-behavior.spec.ts
  * @description 设置项「真的生效」回归测试
  *
- * 背景：`previewOnDoubleClick` 与 `autoHidePreviewUI` 此前只存在于设置页与类型定义，
+ * 背景：`previewOnDoubleClick` 与 `autoHidePreviewUi` 此前只存在于设置页与类型定义，
  * 网格与预览从未读取 —— 开关是「死」的（点它没任何效果）。本文件断言它们的行为差异，
  * 而不是断言 UI 上有个开关。
  */
@@ -49,7 +49,7 @@ test.describe('设置项生效性', () => {
   })
 
   test('「自动隐藏预览界面」关闭：工具栏在闲置后仍然常显', async ({ page }) => {
-    await installTauriStub(page, { settings: { autoHidePreviewUI: false } })
+    await installTauriStub(page, { settings: { autoHidePreviewUi: false } })
     await page.goto('/')
     await page.waitForSelector('nav', { timeout: 15_000 })
     await waitForGridItems(page, 1)

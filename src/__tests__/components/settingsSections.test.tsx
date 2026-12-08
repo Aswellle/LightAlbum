@@ -29,7 +29,7 @@ const baseSettings: AppSettings = {
   sortBy:         'created_at',
   sortAsc:        false,
   sidebarWidth:   220,
-  autoHidePreviewUI: true,
+  autoHidePreviewUi: true,
   previewOnDoubleClick: false,
   layoutMode:     'grid',
   confirmBeforeDelete: true,

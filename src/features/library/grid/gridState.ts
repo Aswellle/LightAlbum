@@ -17,7 +17,7 @@
 
 export type ViewContentHint = 'empty' | 'nonEmpty' | 'unknown'
 
-export type GridViewState = 'content' | 'skeleton' | 'empty' | 'pending'
+export type GridViewState = 'content' | 'skeleton' | 'empty' | 'pending' | 'error'
 
 export interface GridStateInput {
   /** 集合内容是否已对应当前视图 */
@@ -28,6 +28,8 @@ export interface GridStateInput {
   itemCount: number
   /** 视图元数据提供的空/非空提示 */
   contentHint?: ViewContentHint
+  /** 查询是否失败（失败时不能伪装成空态或无限骨架屏） */
+  error?: boolean
 }
 
 export function resolveGridState({
@@ -35,9 +37,15 @@ export function resolveGridState({
   loading,
   itemCount,
   contentHint = 'unknown',
+  error = false,
 }: GridStateInput): GridViewState {
   // 已同步且确实有内容 —— 唯一会渲染照片的状态。
+  // 已有内容时即使后台刷新失败也保留画面，不清空用户正在看的照片。
   if (synced && itemCount > 0) return 'content'
+
+  // 查询失败且没有可显示的内容：显示错误态（可重试），
+  // 不能落到空态（会误导为“没有照片”），也不能继续播放骨架屏。
+  if (error) return 'error'
 
   // 元数据已确认该视图为空：直接显示空态，绝不播放骨架屏。
   if (contentHint === 'empty') return 'empty'

@@ -25,6 +25,7 @@ import { DateGroup } from '@/components/grid/DateGroup'
 import { GridItem } from '@/components/grid/GridItem'
 import { GridSkeleton } from '@/components/grid/GridSkeleton'
 import { GridEmptyState } from '@/components/grid/GridEmptyState'
+import { GridErrorState } from '@/components/grid/GridErrorState'
 import { resolveGridState, type ViewContentHint } from './gridState'
 
 // ─────────────────────────────────────────────────────────
@@ -114,6 +115,10 @@ interface VirtualPhotoGridProps {
   hasMore?: boolean
   /** 视图元数据提供的空/非空提示（避免空视图闪骨架屏） */
   contentHint?: ViewContentHint
+  /** 查询错误；有错误且无内容时显示错误态而不是空态/骨架屏 */
+  error?: Error | null
+  /** 错误态的重试回调 */
+  onRetry?: () => void
 }
 
 export const VirtualPhotoGrid = memo(function VirtualPhotoGrid({
@@ -124,6 +129,8 @@ export const VirtualPhotoGrid = memo(function VirtualPhotoGrid({
   onLoadMore,
   hasMore = false,
   contentHint = 'unknown',
+  error = null,
+  onRetry,
 }: VirtualPhotoGridProps) {
   const config = useLayoutStore(selectGridConfig)
   const preloadThumbnails = useUiStore(selectPreloadThumbnails)
@@ -171,10 +178,12 @@ export const VirtualPhotoGrid = memo(function VirtualPhotoGrid({
     loading:     isLoading,
     itemCount:   orderedIds.length,
     contentHint,
+    error:       error != null,
   })
   const hasContent   = state === 'content'
   const showSkeleton = state === 'skeleton'
   const showEmpty    = state === 'empty'
+  const showError    = state === 'error'
 
   return (
     <div
@@ -196,6 +205,9 @@ export const VirtualPhotoGrid = memo(function VirtualPhotoGrid({
 
       {/* 空态 */}
       {showEmpty && <GridEmptyState />}
+
+      {/* 错误态（可重试） */}
+      {showError && <GridErrorState detail={error?.message} onRetry={onRetry} />}
 
       {/* 虚拟化内容区 */}
       {hasContent && (

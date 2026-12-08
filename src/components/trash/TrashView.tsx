@@ -130,10 +130,37 @@ function TrashBtn({ onClick, label, icon, danger, disabled, active, compact }: T
 /** 后端单条批量命令上限 1000，超过时分块执行。 */
 const TRASH_BATCH_SIZE = 1000
 
-async function forEachChunk<T>(items: T[], fn: (chunk: T[]) => Promise<unknown>): Promise<void> {
-  for (let i = 0; i < items.length; i += TRASH_BATCH_SIZE) {
-    await fn(items.slice(i, i + TRASH_BATCH_SIZE))
+interface ChunkResult<T> {
+  /** 已成功执行的分块内条目 */
+  completed: T[]
+  /** 失败分块内的条目数（无法细分到单张） */
+  failed: number
+}
+
+/**
+ * 分块执行批量命令。
+ *
+ * 某一分块失败时继续执行后续分块，并返回成功/失败的条目：
+ * 之前已经成功写入数据库的照片必须从界面移除，不能因为后面的分块
+ * 失败就把整批都当成失败、留下“已删除但仍在回收站里”的幽灵条目。
+ */
+export async function forEachChunk<T>(
+  items: T[],
+  fn: (chunk: T[]) => Promise<unknown>,
+  chunkSize: number = TRASH_BATCH_SIZE,
+): Promise<ChunkResult<T>> {
+  const completed: T[] = []
+  let failed = 0
+  for (let i = 0; i < items.length; i += chunkSize) {
+    const chunk = items.slice(i, i + chunkSize)
+    try {
+      await fn(chunk)
+      completed.push(...chunk)
+    } catch {
+      failed += chunk.length
+    }
   }
+  return { completed, failed }
 }
 
 const TrashActionBar = memo(function TrashActionBar() {
@@ -191,13 +218,15 @@ const TrashActionBar = memo(function TrashActionBar() {
       variant:      'default',
     })
     if (!ok) return
-    try {
-      await forEachChunk(ids, (chunk) => api.photos.restore(chunk))
-      removePhotosFromStores(ids)
-      exitSelection()
-      queryClient.resetQueries({ queryKey: ['photos'] })
-      toast.success(`已恢复 ${ids.length} 张照片`)
-    } catch { toast.error('恢复失败，请重试') }
+    const { completed, failed } = await forEachChunk(ids, (chunk) => api.photos.restore(chunk))
+    if (completed.length > 0) removePhotosFromStores(completed)
+    exitSelection()
+    queryClient.resetQueries({ queryKey: ['photos'] })
+    queryClient.invalidateQueries({ queryKey: ['stats'] })
+    queryClient.invalidateQueries({ queryKey: ['folders'] })
+    queryClient.invalidateQueries({ queryKey: ['library', 'sync-state'] })
+    if (completed.length > 0) toast.success(`已恢复 ${completed.length} 张照片`)
+    if (failed > 0) toast.error(`有 ${failed} 张照片恢复失败，请重试`)
   }, [getTargetIds, hasSelection, confirm, exitSelection, queryClient])
 
   // ── 清除记录（不删磁盘文件）──
@@ -212,13 +241,17 @@ const TrashActionBar = memo(function TrashActionBar() {
       detail:       '此操作不可撤销，但磁盘原文件不受影响',
     })
     if (!ok) return
-    try {
-      await forEachChunk(ids, (chunk) => api.photos.purgeData(chunk))
-      removePhotosFromStores(ids)
-      exitSelection()
-      queryClient.resetQueries({ queryKey: ['photos'] })
-      toast.success(`已从程序中清除 ${ids.length} 张照片（磁盘文件保留）`)
-    } catch { toast.error('清除失败，请重试') }
+    const { completed, failed } = await forEachChunk(ids, (chunk) => api.photos.purgeData(chunk))
+    if (completed.length > 0) removePhotosFromStores(completed)
+    exitSelection()
+    queryClient.resetQueries({ queryKey: ['photos'] })
+    queryClient.invalidateQueries({ queryKey: ['stats'] })
+    queryClient.invalidateQueries({ queryKey: ['folders'] })
+    queryClient.invalidateQueries({ queryKey: ['library', 'sync-state'] })
+    if (completed.length > 0) {
+      toast.success(`已从程序中清除 ${completed.length} 张照片（磁盘文件保留）`)
+    }
+    if (failed > 0) toast.error(`有 ${failed} 张照片清除失败，请重试`)
   }, [getTargetIds, confirm, exitSelection, queryClient])
 
   // ── 彻底删除（同时删除磁盘文件）──
@@ -233,13 +266,15 @@ const TrashActionBar = memo(function TrashActionBar() {
       detail:       '⚠️ 原始文件将被永久删除，无法通过任何方式恢复',
     })
     if (!ok) return
-    try {
-      await forEachChunk(ids, (chunk) => api.photos.purge(chunk))
-      removePhotosFromStores(ids)
-      exitSelection()
-      queryClient.resetQueries({ queryKey: ['photos'] })
-      toast.success(`已永久删除 ${ids.length} 张照片`)
-    } catch { toast.error('删除失败，请重试') }
+    const { completed, failed } = await forEachChunk(ids, (chunk) => api.photos.purge(chunk))
+    if (completed.length > 0) removePhotosFromStores(completed)
+    exitSelection()
+    queryClient.resetQueries({ queryKey: ['photos'] })
+    queryClient.invalidateQueries({ queryKey: ['stats'] })
+    queryClient.invalidateQueries({ queryKey: ['folders'] })
+    queryClient.invalidateQueries({ queryKey: ['library', 'sync-state'] })
+    if (completed.length > 0) toast.success(`已永久删除 ${completed.length} 张照片`)
+    if (failed > 0) toast.error(`有 ${failed} 张照片删除失败，请重试`)
   }, [getTargetIds, confirm, exitSelection, queryClient])
 
   return (
