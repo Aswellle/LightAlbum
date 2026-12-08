@@ -447,17 +447,20 @@ impl AppState {
     }
 
     /// 统计仍引用给定 file_hash 的照片行数（含回收站中的行——恢复后仍需缩略图）。
+    ///
+    /// 查询失败时返回 1（而不是 0）：调用方据此决定是否删除共享缩略图文件，
+    /// 失败必须「不删」，否则一次数据库抖动就会删掉其他照片仍在用的缩略图。
     fn count_photos_with_hash(&self, file_hash: &str) -> i64 {
         let conn = match self.conn() {
             Ok(c) => c,
-            Err(_) => return 0,
+            Err(_) => return 1,
         };
         conn.query_row(
             "SELECT COUNT(*) FROM photos WHERE file_hash = ?1",
             [file_hash],
             |row| row.get(0),
         )
-        .unwrap_or(0)
+        .unwrap_or(1)
     }
 
     /// 回收站 30 天自动清理：删除已过期的软删除记录，同时清理原文件和缩略图文件。

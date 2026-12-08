@@ -60,6 +60,30 @@ pub enum Priority {
     Low,    // 后台补全
 }
 
+/// 原子写入缩略图：先写同目录临时文件，再 rename 到最终路径。
+///
+/// 直接 `fs::write` 到最终路径时，崩溃/退出/磁盘写满会留下一个被截断的
+/// `.webp`；而读取侧只检查 `path.exists()`，于是这个坏文件会被永远当成
+/// 有效缩略图。同目录 rename 在同一文件系统内是原子的，读者要么看到旧
+/// 文件，要么看到完整的新文件。
+fn write_thumbnail_atomic(path: &std::path::Path, bytes: Vec<u8>) -> Result<()> {
+    let Some(parent) = path.parent() else {
+        return Err(AppError::Other("thumbnail path has no parent".into()));
+    };
+    std::fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "thumb.webp".into());
+    let tmp = parent.join(format!(".{file_name}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 impl Priority {
     fn rank(self) -> u8 {
         match self {
@@ -395,6 +419,16 @@ pub fn start_workers(
         let sidecar_c = Arc::clone(&sidecar);
         let app_c = app.clone();
 
+        // 在途任务配额：rayon 的队列是无界的，若 dispatcher 把所有排队任务
+        // 一次性 spawn 进去，后到的 High 任务只能排在整批 Low 任务之后，
+        // 优先级提升与取消都会失效。这里只允许 worker_count 个任务同时在途，
+        // 队列里剩下的任务仍可被提升优先级。
+        let (slots_tx, slots_rx) = crossbeam_channel::bounded::<()>(worker_count);
+        for _ in 0..worker_count {
+            let _ = slots_tx.send(());
+        }
+        let slots_tx_worker = slots_tx.clone();
+
         std::thread::Builder::new()
             .name("thumb-dispatcher".into())
             .spawn(move || {
@@ -405,6 +439,11 @@ pub fn start_workers(
                         continue;
                     };
 
+                    // 等一个空闲槽位；worker 完成后归还。
+                    if slots_rx.recv().is_err() {
+                        break;
+                    }
+
                     let photo_id = task.photo_id.clone();
                     let db_t = db_c.clone();
                     let thumb_t = thumb_c.clone();
@@ -412,6 +451,7 @@ pub fn start_workers(
                     let sidecar_t = Arc::clone(&sidecar_c);
                     let app_t = app_c.clone();
                     let pipeline_t = Arc::clone(&pipeline_c);
+                    let slots_tx_t = slots_tx_worker.clone();
 
                     pool.spawn(move || {
                         if let Err(e) =
@@ -421,6 +461,7 @@ pub fn start_workers(
                             emit_task_failed(&app_t, &task, &e);
                         }
                         pipeline_t.fast.done(&photo_id);
+                        let _ = slots_tx_t.send(());
                     });
                 }
             })
@@ -605,8 +646,8 @@ fn process_task(
             let grid_image = raw_preview::extract_grid_preview(source)?;
             let (bytes_s, bytes_m) =
                 encoder::generate_thumbnails_pair_from_image(&grid_image, WEBP_QUALITY)?;
-            std::fs::write(&path_s, bytes_s)?;
-            std::fs::write(&path_m, bytes_m)?;
+            write_thumbnail_atomic(&path_s, bytes_s)?;
+            write_thumbnail_atomic(&path_m, bytes_m)?;
         }
 
         if (needs_large && !path_l.exists()) || (needs_xl && !path_xl.exists()) {
@@ -617,7 +658,7 @@ fn process_task(
                     ThumbSize::L,
                     WEBP_QUALITY,
                 ) {
-                    Ok(bytes_l) => std::fs::write(&path_l, bytes_l)?,
+                    Ok(bytes_l) => write_thumbnail_atomic(&path_l, bytes_l)?,
                     Err(e) => {
                         tracing::warn!("RAW L thumbnail failed for {}: {e}", task.photo_id);
                         large_error = Some(e.to_string());
@@ -630,7 +671,7 @@ fn process_task(
                     ThumbSize::Xl,
                     WEBP_QUALITY,
                 ) {
-                    Ok(bytes_xl) => std::fs::write(&path_xl, bytes_xl)?,
+                    Ok(bytes_xl) => write_thumbnail_atomic(&path_xl, bytes_xl)?,
                     Err(e) => {
                         tracing::warn!("RAW XL thumbnail failed for {}: {e}", task.photo_id);
                         xl_error = Some(e.to_string());
@@ -664,13 +705,13 @@ fn process_task(
         // 常规格式 → image crate（一次解码，两次 resize）
         if !s_exists || !m_exists {
             let (bytes_s, bytes_m) = encoder::generate_thumbnails_pair(source, WEBP_QUALITY)?;
-            std::fs::write(&path_s, bytes_s)?;
-            std::fs::write(&path_m, bytes_m)?;
+            write_thumbnail_atomic(&path_s, bytes_s)?;
+            write_thumbnail_atomic(&path_m, bytes_m)?;
         }
 
         if needs_large && !path_l.exists() {
             match encoder::generate_thumbnail(source, ThumbSize::L, WEBP_QUALITY) {
-                Ok(bytes_l) => std::fs::write(&path_l, bytes_l)?,
+                Ok(bytes_l) => write_thumbnail_atomic(&path_l, bytes_l)?,
                 Err(e) => {
                     tracing::warn!("L thumbnail failed for {}: {e}", task.photo_id);
                     large_error = Some(e.to_string());
@@ -680,7 +721,7 @@ fn process_task(
 
         if needs_xl && !path_xl.exists() {
             match encoder::generate_thumbnail(source, ThumbSize::Xl, WEBP_QUALITY) {
-                Ok(bytes_xl) => std::fs::write(&path_xl, bytes_xl)?,
+                Ok(bytes_xl) => write_thumbnail_atomic(&path_xl, bytes_xl)?,
                 Err(e) => {
                     tracing::warn!("XL thumbnail failed for {}: {e}", task.photo_id);
                     xl_error = Some(e.to_string());
@@ -880,6 +921,38 @@ mod tests {
         let promoted = lane.next(Duration::ZERO).expect("promoted task");
         assert_eq!(promoted.priority, Priority::High);
         assert_eq!(lane.len(), 0);
+    }
+
+    #[test]
+    fn atomic_write_leaves_no_partial_file_on_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aa").join("aa11.s.webp");
+
+        write_thumbnail_atomic(&path, b"webp-bytes".to_vec()).unwrap();
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"webp-bytes");
+        // 临时文件必须被 rename 掉，不能留在 bucket 目录里。
+        let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn atomic_write_replaces_existing_thumbnail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thumb.webp");
+        std::fs::write(&path, b"old").unwrap();
+
+        write_thumbnail_atomic(&path, b"new".to_vec()).unwrap();
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
     }
 
     #[test]
