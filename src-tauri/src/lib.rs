@@ -67,6 +67,7 @@ pub fn run() {
             commands::photo::photos_list,
             commands::photo::photos_get,
             commands::photo::photos_get_batch,
+            commands::photo::photos_resolve_paths,
             // ── 照片修改 ──────────────────────────────────
             commands::photo::photos_update,
             commands::photo::photos_favorite,
