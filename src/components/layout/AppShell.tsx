@@ -91,7 +91,7 @@ function TitleBarButton({ onClick, label, danger, children }: TitleBarButtonProp
   return (
     <button onClick={onClick} aria-label={label} title={label}
       className="group flex items-center justify-center transition-colors"
-      style={{ width: '46px', height: 'var(--la-titlebar-h)', color: 'var(--la-text-secondary)', backgroundColor: 'transparent', border: 'none', outline: 'none', cursor: 'default' }}
+      style={{ width: '46px', height: 'var(--la-titlebar-h)', color: 'var(--la-text-secondary)', backgroundColor: 'transparent', border: 'none', cursor: 'default' }}
       onMouseEnter={(e) => { e.currentTarget.style.backgroundColor = danger ? 'var(--la-danger-fill)' : 'var(--la-bg-hover)'; e.currentTarget.style.color = danger ? 'var(--la-text-on-accent)' : 'var(--la-text-primary)' }}
       onMouseLeave={(e) => { e.currentTarget.style.backgroundColor = 'transparent'; e.currentTarget.style.color = 'var(--la-text-secondary)' }}
     >

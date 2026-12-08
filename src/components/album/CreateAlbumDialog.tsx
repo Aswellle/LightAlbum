@@ -93,7 +93,7 @@ export function CreateAlbumDialog({ onClose, onCreated }: CreateAlbumDialogProps
             width: '100%', backgroundColor: 'var(--la-bg-overlay)',
             border: '1px solid var(--la-border)', borderRadius: 'var(--la-radius-md)',
             padding: '8px 12px', fontSize: 'var(--la-text-sm)', color: 'var(--la-text-primary)',
-            outline: 'none', transition: 'border-color 150ms ease', userSelect: 'text',
+            transition: 'border-color 150ms ease', userSelect: 'text',
           }}
           onFocus={(e) => { e.currentTarget.style.borderColor = 'var(--la-accent)' }}
           onBlur={(e)  => { e.currentTarget.style.borderColor = 'var(--la-border)' }}

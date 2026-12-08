@@ -85,7 +85,6 @@ function PasswordField({
         border: `1.5px solid ${hasError ? 'var(--la-danger)' : 'var(--la-border)'}`,
         color: 'var(--la-text-primary)',
         fontSize: 'var(--la-text-sm)',
-        outline: 'none',
         boxSizing: 'border-box',
         textAlign: 'center',
         letterSpacing: '0.08em',
@@ -676,7 +675,7 @@ export const CreatePrivateAlbumDialog = memo(function CreatePrivateAlbumDialog({
                         backgroundColor: 'var(--la-bg-overlay)',
                         border: `1.5px solid ${nameError ? 'var(--la-danger)' : 'var(--la-border)'}`,
                         color: 'var(--la-text-primary)', fontSize: 'var(--la-text-sm)',
-                        outline: 'none', userSelect: 'text',
+                        userSelect: 'text',
                         transition: 'border-color 150ms ease', boxSizing: 'border-box',
                       }}
                       onFocus={(e) => { if (!nameError) e.currentTarget.style.borderColor = 'var(--la-accent)' }}
