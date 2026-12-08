@@ -139,19 +139,6 @@ LightAlbum 分三层：React 负责界面与交互，Rust 负责索引、缩略�
 - HEIC/HEIF/AVIF 交给 sidecar：首次请求时懒启动，空闲 30 秒退出，崩溃后下次请求自动重启；内部信号量限制并发（缩略图 3 / 原图解码 1 / 元数据 8）。
 - RAW 在 Rust 侧用 rawler 提取内嵌预览；rawler 失败时扫描容器内的 JPEG 预览作为兜底。预览不使用 WebView 无法解码的 RAW 原图，而是使用 L 缩略图。
 
-#### 值得一读的设计决策
-
-| ADR | 主题 |
-|---|---|
-| [ADR-001](docs/decisions/ADR-001-stale-time-infinity.md) | `staleTime: Infinity` 下的失效与重置语义 |
-| [ADR-002](docs/decisions/ADR-002-dual-state-management.md) | Zustand 与 TanStack Query 的分工边界 |
-| [ADR-003](docs/decisions/ADR-003-sharp-sidecar.md) | 为什么 HEIC/RAW 交给独立 Node 进程 |
-| [ADR-004](docs/decisions/ADR-004-private-album-security.md) | 私密相册的哈希、令牌与退避模型 |
-| [ADR-006](docs/decisions/ADR-006-content-transition-flicker.md) | 绘制前替换：如何彻底消除切换闪烁 |
-| [ADR-007](docs/decisions/ADR-007-preview-shared-element-transition.md) | 预览飞入 / 飞出的共享元素契约 |
-
-其余决策见 [`docs/decisions/`](docs/decisions/)。
-
 ### 项目结构
 
 ```
@@ -174,7 +161,6 @@ src-tauri/
 
 sidecar/           Sharp worker（HEIC/RAW 解码）
 tests/e2e/         Playwright 规格
-docs/decisions/    架构决策记录
 ```
 
 ### 下载安装
@@ -372,19 +358,6 @@ LightAlbum is three layers: React owns the interface and interaction, Rust owns 
 - HEIC/HEIF/AVIF go to the sidecar: spawned lazily on first request, terminated after 30 idle seconds, restarted automatically after a crash. Internal semaphores cap concurrency (thumbnails 3 / full decode 1 / metadata 8).
 - RAW previews are extracted in Rust with rawler; when rawler rejects a container, an embedded-JPEG scan is used as a fallback. Preview avoids the RAW original (undecodable by WebView) and uses the L thumbnail.
 
-#### Design decisions worth reading
-
-| ADR | Topic |
-|---|---|
-| [ADR-001](docs/decisions/ADR-001-stale-time-infinity.md) | Invalidation and reset semantics under `staleTime: Infinity` |
-| [ADR-002](docs/decisions/ADR-002-dual-state-management.md) | Where Zustand ends and TanStack Query begins |
-| [ADR-003](docs/decisions/ADR-003-sharp-sidecar.md) | Why HEIC/RAW decode runs in a separate Node process |
-| [ADR-004](docs/decisions/ADR-004-private-album-security.md) | Hashing, tokens, and backoff for private albums |
-| [ADR-006](docs/decisions/ADR-006-content-transition-flicker.md) | Pre-paint replacement: eliminating transition flicker |
-| [ADR-007](docs/decisions/ADR-007-preview-shared-element-transition.md) | The shared-element contract behind preview fly-in |
-
-The rest live in [`docs/decisions/`](docs/decisions/).
-
 ### Project layout
 
 ```
@@ -407,7 +380,6 @@ src-tauri/
 
 sidecar/           Sharp worker (HEIC/RAW decoding)
 tests/e2e/         Playwright specs
-docs/decisions/    Architecture decision records
 ```
 
 ### Download
