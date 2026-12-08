@@ -134,7 +134,12 @@ export interface PhotoDetail extends Photo {
 export interface PhotoPage {
   items: PhotoThumb[]
   nextCursor: string | null
-  total: number               // 当前筛选条件下的总数
+  /**
+   * 当前筛选条件下的总数。
+   * 只有首页会计算；后续分页返回 0，表示沿用首页的 total
+   * （`usePhotoCollection` / `useTagPhotoQuery` 都只读取 pages[0]）。
+   */
+  total: number
 }
 
 /**

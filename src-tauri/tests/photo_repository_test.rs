@@ -87,6 +87,7 @@ fn test_cursor_pagination() {
 
     let page1 = repo.list(&PhotoFilter::default(), None, 3).unwrap();
     assert_eq!(page1.items.len(), 3);
+    assert_eq!(page1.total, 5, "first page reports the full count");
     let cursor = page1.next_cursor.unwrap();
 
     let page2 = repo
@@ -94,6 +95,8 @@ fn test_cursor_pagination() {
         .unwrap();
     assert_eq!(page2.items.len(), 2);
     assert!(page2.next_cursor.is_none());
+    // 翻页不再重算 COUNT(*)：返回 0 表示“沿用首页的 total”。
+    assert_eq!(page2.total, 0);
 }
 
 #[test]
