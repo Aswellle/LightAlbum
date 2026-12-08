@@ -551,7 +551,7 @@ export const PreviewImage = memo(function PreviewImage() {
     const { w: cw, h: ch, left, top } = containerSize
     if (!cw || !ch) return null
     const meta = getPhotoDisplaySize(
-      usePhotoEntityStore.getState().byId[currentPhotoId],
+      usePhotoEntityStore.getState().byId.get(currentPhotoId),
     )
     const fit  = meta ? calcFitDimensions(cw, ch, meta.w, meta.h) : null
     if (!fit) return null

@@ -373,7 +373,13 @@ export const BatchActionBar = memo(function BatchActionBar({ allIds, totalCount 
   const clearSelection    = useSelectionStore((s) => s.clearSelection)
   const exitSelectionMode = useSelectionStore((s) => s.exitSelectionMode)
 
-  const entities = usePhotoEntityStore((s) => s.byId)
+  // P-03：byId 现在是可变 Map，引用不再随 mutation 变化，直接订阅它
+  // 不会触发重渲染。这里订阅 version 作为变化信号，再取当前 Map。
+  // entityVersion 不在回调体内使用，但必须作为依赖——它正是「Map 内容变了」
+  // 的信号来源，去掉它这个组件就再也不会更新。
+  const entityVersion = usePhotoEntityStore((s) => s.version)
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const entities = useMemo(() => usePhotoEntityStore.getState().byId, [entityVersion])
 
   const queryClient    = useQueryClient()
   const confirm        = useConfirmDialog()
@@ -389,7 +395,7 @@ export const BatchActionBar = memo(function BatchActionBar({ allIds, totalCount 
 
   const selectedArr = useMemo(() => [...selectedIds], [selectedIds])
   const allFavorited = selectedArr.length > 0 &&
-    selectedArr.every((id: string) => entities[id]?.isFavorite === true)
+    selectedArr.every((id: string) => entities.get(id)?.isFavorite === true)
 
   const isAllSelected = selectedCount === allIds.length && allIds.length > 0
 
@@ -397,7 +403,7 @@ export const BatchActionBar = memo(function BatchActionBar({ allIds, totalCount 
   const handleFavorite = useCallback(async (value: boolean) => {
     if (selectedArr.length === 0) return
     // Phase-D：乐观更新 store（即时响应 UI）
-    const prev = selectedArr.map((id: string) => ({ id, isFavorite: entities[id]?.isFavorite ?? false }))
+    const prev = selectedArr.map((id: string) => ({ id, isFavorite: entities.get(id)?.isFavorite ?? false }))
     selectedArr.forEach((id: string) => patchPhotoInStores(id, { isFavorite: value }))
 
     try {

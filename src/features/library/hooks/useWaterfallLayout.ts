@@ -127,7 +127,7 @@ export function useWaterfallLayout({
       state = appendWaterfallLayout(
         state,
         newIds,
-        (id) => byId[id],
+        (id) => byId.get(id),
         pending.ids.length,
       )
     }
@@ -181,7 +181,7 @@ export function useWaterfallLayout({
     }
 
     const byId = entityStoreRef.current.byId
-    const lookup = (id: string) => byId[id]
+    const lookup = (id: string) => byId.get(id)
 
     let state = layoutStateRef.current
 
@@ -196,7 +196,7 @@ export function useWaterfallLayout({
       if (worker) {
         const entities: Record<string, LayoutEntity> = {}
         for (const id of orderedIds) {
-          const entity = byId[id]
+          const entity = byId.get(id)
           if (entity) {
             entities[id] = {
               width: entity.width,
