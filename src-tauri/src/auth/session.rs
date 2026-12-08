@@ -99,3 +99,62 @@ fn unix_now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECRET: &[u8] = b"unit-test-secret";
+
+    #[test]
+    fn valid_token_is_accepted_for_its_album() {
+        let token = generate_token(SECRET, "album-a");
+        assert!(verify_token(SECRET, &token, "album-a"));
+    }
+
+    #[test]
+    fn token_is_rejected_for_another_album() {
+        let token = generate_token(SECRET, "album-a");
+        assert!(!verify_token(SECRET, &token, "album-b"));
+    }
+
+    #[test]
+    fn tampered_payload_or_signature_is_rejected() {
+        let token = generate_token(SECRET, "album-a");
+        let (payload, sig) = token.split_once('.').expect("token has two parts");
+
+        // 篡改签名
+        let mut sig_bytes = URL_SAFE_NO_PAD.decode(sig).unwrap();
+        sig_bytes[0] ^= 0xff;
+        let forged = format!("{payload}.{}", URL_SAFE_NO_PAD.encode(&sig_bytes));
+        assert!(!verify_token(SECRET, &forged, "album-a"));
+
+        // 篡改 payload（把过期时间改到很远的未来）
+        let forged_payload = URL_SAFE_NO_PAD.encode("album-a\n99999999999");
+        assert!(!verify_token(
+            SECRET,
+            &format!("{forged_payload}.{sig}"),
+            "album-a"
+        ));
+    }
+
+    #[test]
+    fn expired_token_is_rejected() {
+        // 直接构造一个签名正确但已过期的 payload。
+        let payload = format!("album-a\n{}", unix_now().saturating_sub(1));
+        let sig = compute_hmac(SECRET, payload.as_bytes());
+        let token = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(payload.as_bytes()),
+            URL_SAFE_NO_PAD.encode(&sig),
+        );
+        assert!(!verify_token(SECRET, &token, "album-a"));
+    }
+
+    #[test]
+    fn malformed_tokens_are_rejected() {
+        assert!(!verify_token(SECRET, "", "album-a"));
+        assert!(!verify_token(SECRET, "not-a-token", "album-a"));
+        assert!(!verify_token(SECRET, "a.b.c", "album-a"));
+    }
+}
