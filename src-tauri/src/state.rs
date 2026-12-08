@@ -67,10 +67,17 @@ pub fn store_revision(db: &DbPool, revision: u64) {
 //  PIN 暴力破解保护状态（SEC-C1）
 // ─────────────────────────────────────────────────────────
 
-pub struct FailedAttempts {
-    pub count: u32,
-    pub locked_until: Option<std::time::Instant>,
-}
+/// 每个私密相册一把验证互斥锁。
+///
+/// 键是 album_id，值是被 `Arc` 共享的锁本体——同一相册的并发验证排队，
+/// 不同相册互不影响。锁只保护「读锁定状态 → bcrypt → 写锁定状态」这段
+/// 临界区，不保护数据库连接本身。
+///
+/// 用 `tokio::sync::Mutex` 而不是 `std::sync::Mutex`：验证流程里要 `await`
+/// bcrypt 的 `spawn_blocking`，而 `std::sync::MutexGuard` 不是 `Send`，
+/// 跨 await 持有会让整个 IPC future 失去 `Send`。tokio 的锁可以 `lock_owned()`
+/// 拿到拥有所有权的 guard，正好适配这个场景。
+pub type VerifyLocks = Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>;
 
 // ─────────────────────────────────────────────────────────
 //  per-connection PRAGMA 初始化器
@@ -137,8 +144,9 @@ pub struct AppState {
     /// 没有这把锁时后写入的响应会覆盖先写入的字段。
     pub settings_lock: Mutex<()>,
 
-    /// SEC-C1：私密相册 PIN 暴力破解保护 — album_id → 失败记录
-    pub(crate) failed_attempts: Arc<Mutex<std::collections::HashMap<String, FailedAttempts>>>,
+    /// SEC-C1：私密相册 PIN 验证的按相册串行化锁（失败计数本身持久化在
+    /// `private_album_lockout` 表中，这里只负责并发互斥）。
+    pub(crate) verify_locks: VerifyLocks,
 
     /// SEC-H3: HMAC-SHA256 secret — generated once at startup, tokens invalidated on restart
     pub(crate) hmac_secret: Arc<Vec<u8>>,
@@ -235,7 +243,7 @@ impl AppState {
             sidecar,
             watcher: Mutex::new(None),
             settings_lock: Mutex::new(()),
-            failed_attempts: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            verify_locks: Mutex::new(std::collections::HashMap::new()),
             hmac_secret,
             revision: Arc::new(AtomicU64::new(0)),
             photo_assets: crate::photo_asset::CapabilityStore::new(),
@@ -256,6 +264,22 @@ impl AppState {
         let next = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
         store_revision(&self.db, next);
         next
+    }
+
+    /// 取得某个私密相册的验证互斥锁（async，可跨 await 持有）。
+    ///
+    /// 返回的 guard 存活期间，同一相册的其它验证请求排队等待；相册之间互不影响。
+    /// 锁表只增不减，但一个图库里的私密相册数量是个位数，不需要淘汰。
+    pub async fn verify_lock(&self, album_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.verify_locks.lock().unwrap_or_else(|p| p.into_inner());
+            Arc::clone(
+                locks
+                    .entry(album_id.to_string())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        lock.lock_owned().await
     }
 
     pub fn conn(&self) -> Result<DbConn> {

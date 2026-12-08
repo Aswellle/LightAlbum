@@ -136,3 +136,118 @@ fn test_migration_backup_includes_uncheckpointed_wal_data() {
         .unwrap();
     assert_eq!(count, 1, "backup is missing data that was still in the WAL");
 }
+
+// ─────────────────────────────────────────────────────────
+//  P-04：v7 迁移
+// ─────────────────────────────────────────────────────────
+
+#[test]
+fn test_v7_creates_file_name_sort_index_and_lockout_table() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("test.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    schema::run_migrations(&conn, &db).unwrap();
+
+    let version: i32 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 7);
+
+    let index_sql: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_photos_deleted_file_name_id'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        index_sql.to_uppercase().contains("COLLATE NOCASE"),
+        "排序索引必须使用与 ORDER BY 一致的 collation：{index_sql}"
+    );
+    assert!(
+        index_sql.contains("id"),
+        "复合索引必须包含 id 作为稳定次级排序键：{index_sql}"
+    );
+
+    let table_exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='private_album_lockout'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(table_exists, 1);
+}
+
+#[test]
+fn test_v7_upgrades_a_v6_database_without_losing_data() {
+    use light_album_lib::db::photo::{self, NewPhoto};
+
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("test.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    schema::run_migrations(&conn, &db).unwrap();
+
+    photo::insert_batch(
+        &conn,
+        &[NewPhoto {
+            file_path: "/photos/keep.jpg".into(),
+            file_name: "keep.jpg".into(),
+            file_size: 1024,
+            file_hash: "hash-keep".into(),
+            width: 100,
+            height: 100,
+            orientation: 1,
+            format: "jpeg".into(),
+            created_at: "2024-01-01T00:00:00Z".into(),
+            modified_at: "2024-01-01T00:00:00Z".into(),
+            folder_path: "/photos".into(),
+            gps_lat: None,
+            gps_lng: None,
+            camera_make: None,
+            camera_model: None,
+            lens_model: None,
+            focal_length: None,
+            aperture: None,
+            shutter_speed: None,
+            iso: None,
+            exposure_comp: None,
+        }],
+    )
+    .unwrap();
+
+    // 模拟 v6 数据库：回退版本号后重新迁移，等同于旧库升级到 v7。
+    conn.execute_batch("PRAGMA user_version = 6;").unwrap();
+    schema::run_migrations(&conn, &db).unwrap();
+
+    let version: i32 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 7);
+
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM photos WHERE file_path = '/photos/keep.jpg'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1, "v7 迁移不能丢失已有照片");
+}
+
+#[test]
+fn test_v7_migration_is_idempotent() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("test.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    schema::run_migrations(&conn, &db).unwrap();
+
+    // 已是 v7 的库重复启动：不重建、不报错。
+    for _ in 0..3 {
+        schema::run_migrations(&conn, &db).unwrap();
+    }
+    let version: i32 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 7);
+}

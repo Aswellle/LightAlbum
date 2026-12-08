@@ -18,7 +18,7 @@ use crate::db::album::{
 };
 use crate::db::photo::PhotoPage;
 use crate::error::AppError;
-use crate::state::{AppState, FailedAttempts};
+use crate::state::AppState;
 use tauri::State;
 
 /// bcrypt work factor — 12 与 ADR-004 修订版一致（现代桌面 CPU 上约 300ms）。
@@ -246,56 +246,50 @@ pub async fn album_set_private(
 /// SEC-C1: 内置暴力破解保护 — 连续失败 3 次后开始指数退避锁定（最长 5 分钟）
 /// SEC-H3: 返回的 token 是 HMAC-SHA256 签名、相册绑定、有效期 1 小时的会话凭证。
 ///         前端必须将 token 附在后续 photos_list 调用的 session_token 字段中。
+///
+/// 锁定状态持久化在 `private_album_lockout` 表（v7），重启不清零；整个
+/// 「读状态 → bcrypt → 写状态」过程持有按相册的互斥锁，并发请求无法
+/// 同时通过前置检查。
 #[tauri::command]
 pub async fn album_verify_password(
     id: String,
     password: String,
     state: State<'_, AppState>,
 ) -> Result<Option<String>, AppError> {
-    // SEC-C1: 检查是否仍在锁定窗口内
+    // 按相册串行化：bcrypt 校验耗时约 300ms，期间必须独占该相册的验证状态。
+    let album_lock = state.verify_lock(&id).await;
+
+    // SEC-C1: 锁定窗口内直接拒绝，不进入 bcrypt。
     {
-        let attempts = state.failed_attempts.lock().unwrap();
-        if let Some(entry) = attempts.get(&id) {
-            if let Some(until) = entry.locked_until {
-                if std::time::Instant::now() < until {
-                    return Err(AppError::Other("TOO_MANY_ATTEMPTS".into())); // LOC: album.verify.too_many_attempts
-                }
-            }
+        let conn = state.conn()?;
+        let lockout = crate::auth::lockout::read(&conn, &id)?;
+        if crate::auth::lockout::is_locked(lockout, crate::auth::lockout::unix_now()) {
+            return Err(AppError::Other("TOO_MANY_ATTEMPTS".into())); // LOC: album.verify.too_many_attempts
         }
     }
 
-    match state.albums.get_password_hash(&id)? {
-        None => Ok(None), // 相册不存在或无密码
-        Some(hash) => {
-            // PERF-M3: bcrypt::verify 是 CPU 密集型操作，在独立线程运行
-            let ok = tokio::task::spawn_blocking(move || bcrypt::verify(&password, &hash))
-                .await
-                .map_err(|e| AppError::Other(format!("Task join error: {e}")))?
-                .map_err(|e| AppError::Other(format!("Verify failed: {e}")))?;
+    let hash = match state.albums.get_password_hash(&id)? {
+        None => return Ok(None), // 相册不存在或无密码
+        Some(hash) => hash,
+    };
 
-            let mut attempts = state.failed_attempts.lock().unwrap();
-            if ok {
-                attempts.remove(&id); // 成功后清除失败记录
-                                      // SEC-H3: issue a time-limited HMAC session token bound to this album
-                let token = crate::auth::session::generate_token(&state.hmac_secret, &id);
-                Ok(Some(token))
-            } else {
-                // 记录失败并按指数退避计算锁定时间
-                let entry = attempts.entry(id).or_insert(FailedAttempts {
-                    count: 0,
-                    locked_until: None,
-                });
-                entry.count += 1;
-                if entry.count >= BACKOFF_THRESHOLD {
-                    let delay_secs =
-                        (1u64 << (entry.count - BACKOFF_THRESHOLD)).min(MAX_LOCKOUT_SECS);
-                    entry.locked_until = Some(
-                        std::time::Instant::now() + std::time::Duration::from_secs(delay_secs),
-                    );
-                }
-                Ok(None)
-            }
-        }
+    // PERF-M3: bcrypt::verify 是 CPU 密集型操作，在独立线程运行
+    let ok = tokio::task::spawn_blocking(move || bcrypt::verify(&password, &hash))
+        .await
+        .map_err(|e| AppError::Other(format!("Task join error: {e}")))?
+        .map_err(|e| AppError::Other(format!("Verify failed: {e}")))?;
+
+    let conn = state.conn()?;
+    if ok {
+        // 成功后清除该相册的失败记录（其它相册不受影响）
+        crate::auth::lockout::clear(&conn, &id)?;
+        drop(album_lock);
+        // SEC-H3: issue a time-limited HMAC session token bound to this album
+        let token = crate::auth::session::generate_token(&state.hmac_secret, &id);
+        Ok(Some(token))
+    } else {
+        crate::auth::lockout::record_failure(&conn, &id, BACKOFF_THRESHOLD, MAX_LOCKOUT_SECS)?;
+        Ok(None)
     }
 }
 
