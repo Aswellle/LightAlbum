@@ -96,6 +96,67 @@ pub fn ensure_photos_access(
     Ok(())
 }
 
+/// 撤销操作同样可能触碰私密相册数据，必须按 action 校验受影响对象。
+///
+/// 撤销日志没有记录会话令牌，因此调用方必须显式传入当前会话的 token；
+/// 校验失败时调用方应保留日志条目（而不是先消费再报错）。
+pub fn ensure_undo_access(
+    conn: &Connection,
+    secret: &[u8],
+    action: &str,
+    payload: &str,
+    token: Option<&str>,
+) -> Result<()> {
+    let value: serde_json::Value = match serde_json::from_str(payload) {
+        Ok(v) => v,
+        // 解析失败交给 apply_undo 报错；这里不把畸形 payload 当成越权。
+        Err(_) => return Ok(()),
+    };
+
+    let ids_from = |key: &str| -> Vec<String> {
+        value[key]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    match action {
+        "photo_delete" | "favorite_batch" => {
+            ensure_photos_access(conn, secret, &ids_from("ids"), token)
+        }
+        "favorite_set" => {
+            let id = value["id"].as_str().unwrap_or_default();
+            ensure_photo_access(conn, secret, id, token)
+        }
+        "album_photos_add" => {
+            let album_id = value["album_id"].as_str().unwrap_or_default();
+            ensure_album_access(conn, secret, album_id, token)?;
+            ensure_photos_access(conn, secret, &ids_from("photo_ids"), token)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// 照片是否属于任意一个私密相册。
+pub fn photo_in_private_album(conn: &Connection, photo_id: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS (\
+            SELECT 1 FROM album_photos ap \
+            INNER JOIN albums a ON a.id = ap.album_id \
+            WHERE ap.photo_id = ?1 AND COALESCE(a.is_private, 0) = 1\
+         )",
+        [photo_id],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|value| value != 0)
+    .unwrap_or(false)
+}
+
 /// 相册是否为私密相册（不存在时按公开处理）。
 pub fn is_private_album(conn: &Connection, album_id: &str) -> bool {
     conn.query_row(

@@ -711,12 +711,9 @@ pub async fn folders_remove(
     )?;
 
     if delete_photos == Some(true) {
-        let affected = conn.execute(
-            "UPDATE photos SET is_deleted = 1, \
-                deleted_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') \
-             WHERE folder_path = ?1 AND is_deleted = 0",
-            rusqlite::params![path],
-        )?;
+        // 私密相册照片不随文件夹移除进入回收站：该操作没有相册令牌，
+        // 且回收站到期后会永久删除原文件。
+        let affected = crate::db::photo::soft_delete_folder(&conn, &path, false)?;
         tracing::info!("[Folders] Soft-deleted {affected} photos from {path}");
     }
 

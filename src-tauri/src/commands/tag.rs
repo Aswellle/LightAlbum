@@ -25,6 +25,14 @@ pub async fn tags_list(state: State<'_, AppState>) -> Result<Vec<Tag>, AppError>
     state.tags.list()
 }
 
+/// 校验 `#RRGGBB` 形式的十六进制颜色。
+fn is_valid_hex_color(value: &str) -> bool {
+    let Some(hex) = value.strip_prefix('#') else {
+        return false;
+    };
+    hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit())
+}
+
 /// 创建标签
 /// - name：标签名（大小写不敏感唯一）
 /// - color：HEX 色值，如 "#007AFF"
@@ -40,6 +48,13 @@ pub async fn tags_create(
     }
     if name.len() > 50 {
         return Err(AppError::InvalidArgument("标签名最长 50 个字符".into()));
+    }
+    // 色值直接进入 CSS（标签角标 / 侧边栏圆点）：只接受 #RRGGBB，
+    // 否则任意字符串都能被写进样式属性。
+    if !is_valid_hex_color(&color) {
+        return Err(AppError::InvalidArgument(
+            "标签颜色必须是 #RRGGBB 格式".into(),
+        ));
     }
     state.tags.create(name.trim(), &color)
 }
@@ -118,4 +133,24 @@ pub async fn photo_tags_remove(
         session_token.as_deref(),
     )?;
     crate::db::tag::remove_photo_tags(&conn, &photo_id, &tag_ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_valid_hex_color;
+
+    #[test]
+    fn accepts_six_digit_hex_colors() {
+        assert!(is_valid_hex_color("#007AFF"));
+        assert!(is_valid_hex_color("#ffffff"));
+    }
+
+    #[test]
+    fn rejects_malformed_colors() {
+        assert!(!is_valid_hex_color("007AFF"));
+        assert!(!is_valid_hex_color("#07AFF"));
+        assert!(!is_valid_hex_color("#GGGGGG"));
+        assert!(!is_valid_hex_color("#007AFFFF"));
+        assert!(!is_valid_hex_color("red"));
+    }
 }
