@@ -27,9 +27,33 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::time::Instant;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 const IDLE_TIMEOUT_SECS: u64 = 30;
+
+/// 单次请求等待 sidecar 响应的上限。
+///
+/// 卡死的 sidecar 不会自己退出，而调用方（缩略图管线、导出）在整个请求期间
+/// 持有 `SidecarHandle` 的互斥锁，没有超时就会把整条链路永久阻塞到应用重启。
+const RESPONSE_TIMEOUT_SECS: u64 = 120;
+
+/// 等待响应的三种结局（与 `recv_timeout` 一一对应，抽出来便于单测）。
+#[derive(Debug, PartialEq, Eq)]
+enum ResponseWait {
+    Line(String),
+    Timeout,
+    Disconnected,
+}
+
+/// 从读线程通道等待一行响应；超时或进程退出都不会无限阻塞。
+fn wait_for_response(rx: &Receiver<String>, timeout: Duration) -> ResponseWait {
+    match rx.recv_timeout(timeout) {
+        Ok(line) => ResponseWait::Line(line),
+        Err(RecvTimeoutError::Timeout) => ResponseWait::Timeout,
+        Err(RecvTimeoutError::Disconnected) => ResponseWait::Disconnected,
+    }
+}
 
 /// 递归复制目录（sharp/build/Release、sharp/vendor/lib 都是多层目录）。
 fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
@@ -147,7 +171,8 @@ pub struct ExportResponse {
 pub struct SidecarHandle {
     process: Option<Child>,
     stdin: Option<ChildStdin>,
-    stdout: Option<BufReader<ChildStdout>>,
+    /// stdout 由独立线程逐行读取，请求方带超时等待，避免 read_line 永久阻塞。
+    stdout_rx: Option<Receiver<String>>,
     last_used: Instant,
     /// 应用数据目录（用于 sidecar 运行时暂存）
     data_dir: PathBuf,
@@ -160,7 +185,7 @@ impl SidecarHandle {
         Self {
             process: None,
             stdin: None,
-            stdout: None,
+            stdout_rx: None,
             last_used: Instant::now(),
             data_dir,
             resource_dir: None,
@@ -187,7 +212,7 @@ impl SidecarHandle {
                     tracing::warn!("Sharp sidecar exited unexpectedly: {status}");
                     self.process = None;
                     self.stdin = None;
-                    self.stdout = None;
+                    self.stdout_rx = None;
                 }
                 Ok(None) => {} // 进程正常运行中
                 Err(e) => {
@@ -242,11 +267,33 @@ impl SidecarHandle {
         }
 
         self.stdin = child.stdin.take();
-        let raw_out = child
+        let raw_out: ChildStdout = child
             .stdout
             .take()
             .ok_or_else(|| AppError::Sidecar("No stdout from sidecar".into()))?;
-        self.stdout = Some(BufReader::new(raw_out));
+
+        // 读取线程只负责把每一行转发给通道；进程退出时 read_line 返回 0 字节，
+        // 线程随之结束、通道关闭，请求方的 recv 立即得到 Disconnected。
+        let (tx, rx) = mpsc::channel::<String>();
+        std::thread::Builder::new()
+            .name("sharp-worker-stdout".into())
+            .spawn(move || {
+                let mut reader = BufReader::new(raw_out);
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if tx.send(line).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+            .map_err(|e| AppError::Sidecar(format!("Failed to start sidecar reader: {e}")))?;
+
+        self.stdout_rx = Some(rx);
         self.process = Some(child);
 
         Ok(())
@@ -331,17 +378,28 @@ impl SidecarHandle {
             return Err(AppError::Sidecar("Sidecar stdin not available".into()));
         }
 
-        // 读取响应行
-        let mut line = String::new();
-        if let Some(ref mut stdout) = self.stdout {
-            stdout
-                .read_line(&mut line)
-                .map_err(|e| AppError::Sidecar(format!("Read from sidecar failed: {e}")))?;
-        } else {
+        // 带超时等待响应行：sidecar 卡死时杀掉进程，让下一次请求重新拉起。
+        let Some(ref rx) = self.stdout_rx else {
             return Err(AppError::Sidecar("Sidecar stdout not available".into()));
-        }
+        };
 
-        Ok(line)
+        match wait_for_response(rx, Duration::from_secs(RESPONSE_TIMEOUT_SECS)) {
+            ResponseWait::Line(line) => Ok(line),
+            ResponseWait::Timeout => {
+                tracing::error!(
+                    "Sharp sidecar did not answer within {RESPONSE_TIMEOUT_SECS}s — terminating"
+                );
+                self.kill();
+                Err(AppError::Sidecar(
+                    "图片处理服务无响应，已重启，请重试".into(),
+                ))
+            }
+            ResponseWait::Disconnected => {
+                // 进程已退出：清理句柄，让下一次请求重新启动。
+                self.kill();
+                Err(AppError::Sidecar("图片处理服务已退出，请重试".into()))
+            }
+        }
     }
 
     // ── 公开接口 ─────────────────────────────────────────
@@ -452,7 +510,7 @@ impl SidecarHandle {
         }
         self.process = None;
         self.stdin = None;
-        self.stdout = None;
+        self.stdout_rx = None;
         tracing::debug!("Sharp sidecar terminated");
     }
 }
@@ -466,6 +524,39 @@ impl Drop for SidecarHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wait_for_response_returns_line_when_sidecar_answers() {
+        let (tx, rx) = mpsc::channel::<String>();
+        tx.send("{\"ok\":true}".to_string()).unwrap();
+
+        assert_eq!(
+            wait_for_response(&rx, Duration::from_secs(1)),
+            ResponseWait::Line("{\"ok\":true}".to_string())
+        );
+    }
+
+    #[test]
+    fn wait_for_response_times_out_instead_of_blocking_forever() {
+        // 发送端保持存活但永不发送：模拟 sidecar 卡死。
+        let (_tx, rx) = mpsc::channel::<String>();
+
+        assert_eq!(
+            wait_for_response(&rx, Duration::from_millis(20)),
+            ResponseWait::Timeout
+        );
+    }
+
+    #[test]
+    fn wait_for_response_reports_disconnect_when_sidecar_exits() {
+        let (tx, rx) = mpsc::channel::<String>();
+        drop(tx);
+
+        assert_eq!(
+            wait_for_response(&rx, Duration::from_secs(1)),
+            ResponseWait::Disconnected
+        );
+    }
 
     #[test]
     fn stages_sharp_runtime_beside_binary() {
