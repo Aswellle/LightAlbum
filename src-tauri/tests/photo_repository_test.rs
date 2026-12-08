@@ -97,6 +97,48 @@ fn test_cursor_pagination() {
 }
 
 #[test]
+fn test_reactivate_missing_only_revives_watcher_rows() {
+    let (_dir, repo, pool) = make_repo();
+    repo.insert_batch(&[
+        sample_photo("/photos/reappear.jpg"),
+        sample_photo("/photos/user-deleted.jpg"),
+    ])
+    .unwrap();
+
+    let conn = pool.get().unwrap();
+    let user_deleted_id: String = conn
+        .query_row(
+            "SELECT id FROM photos WHERE file_path = '/photos/user-deleted.jpg'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+
+    photo::mark_missing(&conn, "/photos/reappear.jpg").unwrap();
+    repo.soft_delete(&[user_deleted_id]).unwrap();
+
+    assert!(photo::reactivate_missing(&conn, "/photos/reappear.jpg").unwrap());
+    assert!(!photo::reactivate_missing(&conn, "/photos/user-deleted.jpg").unwrap());
+
+    let reappear_deleted: i64 = conn
+        .query_row(
+            "SELECT is_deleted FROM photos WHERE file_path = '/photos/reappear.jpg'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let user_deleted: i64 = conn
+        .query_row(
+            "SELECT is_deleted FROM photos WHERE file_path = '/photos/user-deleted.jpg'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(reappear_deleted, 0);
+    assert_eq!(user_deleted, 1);
+}
+
+#[test]
 fn test_reappeared_missing_file_is_reactivated_but_user_delete_is_not() {
     let (_dir, repo, pool) = make_repo();
     repo.insert_batch(&[

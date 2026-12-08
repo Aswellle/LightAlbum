@@ -277,8 +277,10 @@ fn run_scan(
                 let file_path = entry.path.to_string_lossy().to_string();
                 let mut exif = exif_meta::extract(&entry.path).unwrap_or_default();
                 exif_meta::enrich_dimensions(&mut exif, &entry.path);
-                let hash =
-                    hasher::hash_file(&entry.path).unwrap_or_else(|_| Uuid::new_v4().to_string());
+                // 哈希失败时留空：pipeline 会跳过空 hash，后续扫描/监听
+                // 还能重新计算。绝不能伪造随机 UUID —— 那会生成永远无法
+                // 命中、也无法清理的缩略图键，并破坏内容去重。
+                let hash = hasher::hash_file(&entry.path).unwrap_or_default();
                 let ext = entry
                     .path
                     .extension()
@@ -375,16 +377,30 @@ fn run_scan(
             .filter_map(|entry| {
                 let path = entry.path.to_string_lossy().to_string();
                 let modified_at = entry.modified_at.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-                let hash = hasher::hash_file(&entry.path).ok();
+                let hash = hasher::hash_file(&entry.path)
+                    .ok()
+                    .filter(|value| !value.is_empty());
+                let stored_hash = existing_hashes.get(&path).cloned();
 
-                if let (Some(new_hash), Some(stored)) = (&hash, existing_hashes.get(&path)) {
-                    if !new_hash.is_empty() && new_hash == stored {
+                if let (Some(new_hash), Some(stored)) = (&hash, &stored_hash) {
+                    if new_hash == stored {
                         return Some(UpdatedFile::StatOnly {
                             path,
                             file_size: entry.file_size as i64,
                             modified_at,
                         });
                     }
+                }
+
+                // 读取失败时沿用旧 hash，避免把有效 hash 覆盖成空串后
+                // 清掉缩略图；连旧值都没有时只刷新 stat，等下次扫描。
+                let file_hash = hash.or(stored_hash).unwrap_or_default();
+                if file_hash.is_empty() {
+                    return Some(UpdatedFile::StatOnly {
+                        path,
+                        file_size: entry.file_size as i64,
+                        modified_at,
+                    });
                 }
 
                 let mut exif = exif_meta::extract(&entry.path).unwrap_or_default();
@@ -398,7 +414,7 @@ fn run_scan(
                     file_path: path.clone(),
                     file_name: entry.file_name.clone(),
                     file_size: entry.file_size as i64,
-                    file_hash: hash.unwrap_or_default(),
+                    file_hash,
                     width: exif.width.unwrap_or(0) as i32,
                     height: exif.height.unwrap_or(0) as i32,
                     orientation: exif.orientation,
