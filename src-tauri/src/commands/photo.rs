@@ -26,6 +26,18 @@ use crate::query::filter::PhotoFilter;
 use crate::state::AppState;
 use tauri::{AppHandle, Emitter, State};
 
+/// 单条批量命令允许的最大照片数。前端会按这个上限分块，后端仍需兜底。
+const MAX_BATCH_IDS: usize = 1000;
+
+fn ensure_batch_limit(len: usize) -> Result<(), AppError> {
+    if len > MAX_BATCH_IDS {
+        return Err(AppError::InvalidArgument(
+            "Exceeded limit of 1000 items".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// 照片数据发生写入后推进图库 revision，并通知前端。
 ///
 /// 事件不带具体变化（前端已做乐观更新/局部刷新）；它的作用是让
@@ -165,6 +177,10 @@ pub async fn photos_update(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Photo, AppError> {
+    // 先整体校验，再落库：否则 { is_favorite: true, rating: 99 } 会先写入
+    // 收藏再报错，调用方看到失败但状态已被部分修改。
+    validate_update_params(&params)?;
+
     // SEC-H3: 私密相册照片的元数据修改同样需要相册会话令牌。
     {
         let conn = state.conn()?;
@@ -184,9 +200,6 @@ pub async fn photos_update(
         patch.insert("isFavorite".into(), serde_json::Value::Bool(fav));
     }
     if let Some(rating) = params.rating {
-        if rating > 5 {
-            return Err(AppError::InvalidArgument("Rating must be 0-5".into()));
-        }
         state.photos.set_rating(&id, rating)?;
         fields.push("rating");
         patch.insert("rating".into(), serde_json::Value::from(rating));
@@ -197,9 +210,19 @@ pub async fn photos_update(
         .ok_or_else(|| AppError::NotFound(format!("Photo {id} not found")))?;
     if !fields.is_empty() {
         notify_photo_updated(&app, &id, &fields, serde_json::Value::Object(patch));
+        notify_library_changed(&app, &state);
     }
-    notify_library_changed(&app, &state);
     Ok(photo)
+}
+
+/// `photos_update` 的全量前置校验。
+fn validate_update_params(params: &PhotoUpdateParams) -> Result<(), AppError> {
+    if let Some(rating) = params.rating {
+        if !(0..=5).contains(&rating) {
+            return Err(AppError::InvalidArgument("Rating must be 0-5".into()));
+        }
+    }
+    Ok(())
 }
 
 /// 切换单张照片的收藏状态
@@ -276,11 +299,7 @@ pub async fn photos_favorite_batch(
     if ids.is_empty() {
         return Ok(());
     }
-    if ids.len() > 1000 {
-        return Err(AppError::InvalidArgument(
-            "Exceeded limit of 1000 items".into(),
-        ));
-    }
+    ensure_batch_limit(ids.len())?;
     // SEC-H3: 批量收藏中只要包含私密相册照片，就必须提供对应相册的令牌。
     {
         let conn = state.conn()?;
@@ -292,12 +311,12 @@ pub async fn photos_favorite_batch(
         )?;
     }
 
-    // 1. 查询所有照片当前收藏状态，构建旧值映射
+    // 1. 查询所有照片当前收藏状态，构建旧值映射。
+    //    用一次 get_batch（单条 IN 查询）而不是逐条 get()：1000 张的批量
+    //    收藏原本要串行占用连接池 1000 次，把并发的列表查询全部挤住。
     let mut old_values = serde_json::Map::new();
-    for id in &ids {
-        if let Ok(Some(p)) = state.photos.get(id) {
-            old_values.insert(id.clone(), serde_json::Value::Bool(p.is_favorite));
-        }
+    for p in state.photos.get_batch(&ids)? {
+        old_values.insert(p.id.clone(), serde_json::Value::Bool(p.is_favorite));
     }
 
     // 2. 写入一条 favorite_batch undo_log（原子覆盖整批操作）
@@ -332,11 +351,7 @@ pub async fn photos_delete(
     if ids.is_empty() {
         return Ok(());
     }
-    if ids.len() > 1000 {
-        return Err(AppError::InvalidArgument(
-            "Exceeded limit of 1000 items".into(),
-        ));
-    }
+    ensure_batch_limit(ids.len())?;
     // SEC-H3: 私密相册照片的软删除需要相册会话令牌。
     {
         let conn = state.conn()?;
@@ -370,6 +385,7 @@ pub async fn photos_restore(
     if ids.is_empty() {
         return Ok(());
     }
+    ensure_batch_limit(ids.len())?;
     // SEC-H3: 私密相册照片的恢复需要相册会话令牌。
     {
         let conn = state.conn()?;
@@ -401,11 +417,7 @@ pub async fn photos_purge(
     if ids.is_empty() {
         return Ok(());
     }
-    if ids.len() > 1000 {
-        return Err(AppError::InvalidArgument(
-            "Exceeded limit of 1000 items".into(),
-        ));
-    }
+    ensure_batch_limit(ids.len())?;
     // SEC-H3: 永久删除会同时删除原文件，必须先通过私密相册授权。
     {
         let conn = state.conn()?;
@@ -456,11 +468,7 @@ pub async fn photos_purge_data(
     if ids.is_empty() {
         return Ok(());
     }
-    if ids.len() > 1000 {
-        return Err(AppError::InvalidArgument(
-            "Exceeded limit of 1000 items".into(),
-        ));
-    }
+    ensure_batch_limit(ids.len())?;
     // SEC-H3: 清除私密相册照片记录同样需要相册会话令牌。
     {
         let conn = state.conn()?;
@@ -517,4 +525,36 @@ pub async fn search_suggestions(
 #[tauri::command]
 pub async fn search_stats(state: State<'_, AppState>) -> Result<LibraryStats, AppError> {
     state.photos.search_stats()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ensure_batch_limit, validate_update_params, MAX_BATCH_IDS};
+    use crate::db::photo::PhotoUpdateParams;
+
+    #[test]
+    fn batch_limit_accepts_up_to_the_cap_and_rejects_beyond() {
+        assert!(ensure_batch_limit(MAX_BATCH_IDS).is_ok());
+        assert!(ensure_batch_limit(MAX_BATCH_IDS + 1).is_err());
+    }
+
+    fn params(is_favorite: Option<bool>, rating: Option<i32>) -> PhotoUpdateParams {
+        PhotoUpdateParams {
+            is_favorite,
+            rating,
+        }
+    }
+
+    #[test]
+    fn rejects_out_of_range_rating_before_any_write() {
+        assert!(validate_update_params(&params(Some(true), Some(99))).is_err());
+        assert!(validate_update_params(&params(Some(true), Some(-1))).is_err());
+    }
+
+    #[test]
+    fn accepts_valid_rating_and_favorite_combinations() {
+        assert!(validate_update_params(&params(Some(true), Some(0))).is_ok());
+        assert!(validate_update_params(&params(Some(false), Some(5))).is_ok());
+        assert!(validate_update_params(&params(None, None)).is_ok());
+    }
 }
