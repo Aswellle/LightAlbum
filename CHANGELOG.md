@@ -5,6 +5,27 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### 安全
+
+#### Fixed
+
+- **撤销绕过私密相册授权** —— `undo_last` 原先不校验会话令牌，任何人在解锁者操作后按 Ctrl+Z 即可把照片移出私密相册，并在提示中看到私密照片/相册 ID；现在按撤销动作校验受影响照片与相册，无令牌时拒绝执行并保留撤销记录。`src-tauri/src/auth/access.rs`、`src-tauri/src/commands/undo.rs`
+- **公开相册可用私密照片作封面** —— 封面 ID 可以是任意照片，从而绕过密码读到私密缩略图；现在封面必须是本相册成员，公开相册不能选用私密照片，自动封面也只从公开照片中挑选。`src-tauri/src/commands/album.rs`、`src-tauri/src/db/album.rs`
+- **私密相册照片数量泄漏** —— 全量相册列表把私密相册的精确照片数返回给未解锁调用方；现在与 `albums_get` 一致地脱敏为 0。`src-tauri/src/commands/album.rs`
+- **移除文件夹会误删私密照片** —— 移除被监听文件夹（连同照片）没有令牌校验，会把私密照片移入回收站并在保留期后被永久删除；现在跳过属于私密相册的照片。`src-tauri/src/db/photo.rs`、`src-tauri/src/commands/scan.rs`
+- **开发日志泄漏会话令牌** —— IPC 调试日志会打印 `sessionToken`、`album_check_token` 参数与 `album_verify_password` 返回的令牌；现在统一打码。`src/services/tauriIpc.ts`
+
+### 数据完整性
+
+#### Fixed
+
+- **哈希失败写入伪造 ID** —— 扫描新文件时哈希失败会写入随机 UUID，永远无法命中或清理；现在留空（缩略图管线跳过），后续扫描可重新计算。更新路径同样回退到旧哈希，避免把有效哈希覆盖成空串并清掉缩略图。`src-tauri/src/commands/scan.rs`
+- **文件改名后索引不更新** —— 监听器丢弃 rename 事件，旧路径记录残留、新路径不入库；现在处理 Both/From/To 三种重命名模式。`src-tauri/src/scanner/watcher.rs`
+- **文件重新出现不复活** —— 磁盘暂时离线被标记缺失的照片，在文件回来后仍不可见；现在监听器检测到并重新激活。`src-tauri/src/state.rs`、`src-tauri/src/db/photo.rs`
+- **撤销失败即丢失** —— 撤销应用失败时记录已被弹出，一次数据库抖动就永久失去撤销机会；现在失败后写回日志，且弹出改为单条 `DELETE ... RETURNING` 保证原子。`src-tauri/src/commands/undo.rs`、`src-tauri/src/db/repositories/undo.rs`
+- **迁移备份缺 WAL 数据** —— WAL 模式下已提交但未 checkpoint 的数据不在备份文件里；迁移前先 `wal_checkpoint(FULL)`。`src-tauri/src/db/schema.rs`
+- **部分更新先写后报错** —— `photos_update` 先写收藏再校验评分，失败时状态已被部分修改；现在先整体校验。`src-tauri/src/commands/photo.rs`
+
 ### 界面与交互
 
 #### Fixed
