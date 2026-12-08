@@ -29,6 +29,7 @@ export const zhCN = {
     EXIF_ERROR:             'EXIF 元数据解析失败',
     SERDE_ERROR:            '数据序列化失败',
     TOKEN_REQUIRED:         '请先验证私密相册密码',
+    TOO_MANY_ATTEMPTS:      '尝试次数过多，请稍后再试',
     UNKNOWN:                '操作失败，请重试',
   },
 

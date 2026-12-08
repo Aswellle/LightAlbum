@@ -127,7 +127,7 @@ export interface IpcCommands {
   photo_tags_remove:  (args: { photoId: string; tagIds: string[]; sessionToken?: string }) => void
 
   // ── 撤销 ──
-  undo_last: () => { undoId: number; action: string; reversed: boolean; detail: string }
+  undo_last: (args: { sessionToken?: string }) => { undoId: number; action: string; reversed: boolean; detail: string }
 }
 
 export interface IpcError { code: string; detail?: string; message: string }

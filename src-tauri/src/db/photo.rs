@@ -407,6 +407,36 @@ pub fn set_favorite_batch(conn: &Connection, ids: &[String], fav: bool) -> Resul
     Ok(())
 }
 
+/// 按文件夹软删除（移除被监听文件夹时使用）。
+///
+/// `include_private = false` 时跳过属于私密相册的照片：移除文件夹是常规视图
+/// 的操作，没有相册令牌，不能借此把私密照片移进回收站并在保留期后被永久删除。
+pub fn soft_delete_folder(
+    conn: &Connection,
+    folder_path: &str,
+    include_private: bool,
+) -> Result<usize> {
+    let privacy_clause = if include_private {
+        ""
+    } else {
+        "AND NOT EXISTS (\
+            SELECT 1 FROM album_photos ap_priv \
+            INNER JOIN albums a_priv ON a_priv.id = ap_priv.album_id \
+            WHERE ap_priv.photo_id = photos.id \
+            AND COALESCE(a_priv.is_private, 0) = 1\
+         )"
+    };
+    let affected = conn.execute(
+        &format!(
+            "UPDATE photos SET is_deleted = 1, \
+                deleted_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') \
+             WHERE folder_path = ?1 AND is_deleted = 0 {privacy_clause}"
+        ),
+        rusqlite::params![folder_path],
+    )?;
+    Ok(affected)
+}
+
 pub fn soft_delete(conn: &Connection, ids: &[String]) -> Result<()> {
     if ids.is_empty() {
         return Ok(());

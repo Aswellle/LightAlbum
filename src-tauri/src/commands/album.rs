@@ -45,10 +45,12 @@ pub async fn albums_list(state: State<'_, AppState>) -> Result<Vec<AlbumSummary>
 #[tauri::command]
 pub async fn albums_list_all(state: State<'_, AppState>) -> Result<Vec<AlbumSummary>, AppError> {
     let mut summaries = state.albums.list_all_summaries()?;
-    // SEC-C2: 私密相册的封面缩略图在验证前不应暴露，避免通过封面推断内容
+    // SEC-C2: 私密相册的封面缩略图与照片数量在验证前不应暴露，
+    // 与 albums_get 的脱敏行为保持一致。
     for s in summaries.iter_mut() {
         if s.is_private {
             s.cover_thumbnail = None;
+            s.photo_count = 0;
         }
     }
     Ok(summaries)
@@ -120,6 +122,12 @@ pub async fn album_create_private(
     password: String,
     state: State<'_, AppState>,
 ) -> Result<Album, AppError> {
+    // 与 albums_create 一致：私密相册同样受名称长度约束。
+    if name.trim().is_empty() || name.len() > 100 {
+        return Err(AppError::InvalidArgument(
+            "Album name must be 1–100 characters".into(),
+        ));
+    }
     // SEC-H2: 弃用仅6位数字PIN，改为至少8位字母数字混合
     if password.len() < 8 || !password.chars().all(|c| c.is_ascii_alphanumeric()) {
         return Err(AppError::InvalidArgument(
@@ -272,6 +280,22 @@ pub async fn albums_update(
     session_token: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Album, AppError> {
+    // 与 albums_create 保持同样的输入约束，避免更新绕过创建时的校验。
+    if let Some(ref value) = name {
+        if value.trim().is_empty() || value.len() > 100 {
+            return Err(AppError::InvalidArgument(
+                "Album name must be 1–100 characters".into(),
+            ));
+        }
+    }
+    if let Some(ref value) = description {
+        if value.len() > 500 {
+            return Err(AppError::InvalidArgument(
+                "Description must be at most 500 characters".into(),
+            ));
+        }
+    }
+
     // SEC-H3: 私密相册的元数据修改需要先解锁。
     {
         let conn = state.conn()?;
@@ -281,6 +305,28 @@ pub async fn albums_update(
             &id,
             session_token.as_deref(),
         )?;
+
+        // 封面只能取自本相册；公开相册还不能用私密照片作封面，
+        // 否则封面缩略图会绕过相册密码被直接读取。
+        if let Some(Some(ref cover_id)) = cover_photo_id {
+            let is_member: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM album_photos WHERE album_id = ?1 AND photo_id = ?2)",
+                    rusqlite::params![id, cover_id],
+                    |row| row.get(0),
+                )
+                .unwrap_or(false);
+            if !is_member {
+                return Err(AppError::InvalidArgument("封面照片必须属于该相册".into()));
+            }
+            if !crate::auth::access::is_private_album(&conn, &id)
+                && crate::auth::access::photo_in_private_album(&conn, cover_id)
+            {
+                return Err(AppError::InvalidArgument(
+                    "公开相册不能使用私密相册中的照片作为封面".into(),
+                ));
+            }
+        }
     }
     let params_in = UpdateAlbumParams {
         name,
@@ -358,6 +404,14 @@ pub async fn album_photos_add(
             &album_id,
             session_token.as_deref(),
         )?;
+        // 同时校验照片本身：不能把另一个未解锁私密相册里的照片
+        // 借道当前相册（公开或已解锁）带出来。
+        crate::auth::access::ensure_photos_access(
+            &conn,
+            state.hmac_secret.as_slice(),
+            &photo_ids,
+            session_token.as_deref(),
+        )?;
     }
     state.albums.add_photos(&album_id, &photo_ids)?;
 
@@ -366,7 +420,8 @@ pub async fn album_photos_add(
     //   需要 a connection for the utility functions
     let conn = state.conn()?;
     if get_cover_photo_id(&conn, &album_id)?.is_none() {
-        if let Some(cover_id) = find_best_portrait(&conn, &photo_ids)? {
+        let album_is_private = crate::auth::access::is_private_album(&conn, &album_id);
+        if let Some(cover_id) = find_best_portrait(&conn, &photo_ids, album_is_private)? {
             let params = UpdateAlbumParams {
                 name: None,
                 description: None,

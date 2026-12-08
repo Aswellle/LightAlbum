@@ -36,6 +36,18 @@ const SENSITIVE_IPC_COMMANDS = new Set<string>([
   'album_verify_password',
 ])
 
+// 会话令牌同样是凭证：DEV 日志里一律打码，避免截图/日志分享时泄漏。
+const SENSITIVE_ARG_KEYS = ['password', 'token', 'sessionToken'] as const
+
+function redactForLog(value: unknown): unknown {
+  if (value == null || typeof value !== 'object') return value
+  const out: Record<string, unknown> = { ...(value as Record<string, unknown>) }
+  for (const key of SENSITIVE_ARG_KEYS) {
+    if (key in out) out[key] = '[REDACTED]'
+  }
+  return out
+}
+
 export async function ipc<K extends keyof IpcCommands>(
   command: K,
   args?: Parameters<IpcCommands[K]>[0],
@@ -47,10 +59,9 @@ export async function ipc<K extends keyof IpcCommands>(
   // 开发态下每帧几十条 console.debug 会在 DevTools/自动化环境里序列化参数，
   // 足以让滚动帧耗时翻倍，掩盖真正的渲染开销。
   if (DEV && !silent) {
-    const loggableArgs =
-      args != null && SENSITIVE_IPC_COMMANDS.has(command)
-        ? { ...(args as Record<string, unknown>), password: '[REDACTED]' }
-        : args
+    const loggableArgs = SENSITIVE_IPC_COMMANDS.has(command)
+      ? { ...(args as Record<string, unknown> | undefined), password: '[REDACTED]' }
+      : redactForLog(args)
     console.debug(`[IPC →] ${command}`, loggableArgs ?? '(no args)')
   }
 
@@ -59,7 +70,15 @@ export async function ipc<K extends keyof IpcCommands>(
       command,
       args as Record<string, unknown>,
     )
-    if (DEV && !silent) console.debug(`[IPC ←] ${command}`, result)
+    // album_verify_password 的返回值就是会话令牌本身，不能落进日志。
+    if (DEV && !silent) {
+      console.debug(
+        `[IPC ←] ${command}`,
+        SENSITIVE_IPC_COMMANDS.has(command) && typeof result === 'string'
+          ? '[REDACTED]'
+          : result,
+      )
+    }
     return result
   } catch (raw) {
     const err = parseIpcError(raw, command)
@@ -228,6 +247,6 @@ export const api = {
   },
 
   undo: {
-    last: () => ipc('undo_last', undefined, { errorMessage: '没有可撤销的操作' }),
+    last: () => ipc('undo_last', { sessionToken: getPrivateSessionToken() }, { errorMessage: '没有可撤销的操作' }),
   },
 }

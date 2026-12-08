@@ -258,7 +258,11 @@ pub fn get_cover_photo_id(conn: &Connection, album_id: &str) -> Result<Option<St
 ///   优先：人像方向（height > width）且分辨率较高
 ///   次之：该批次中第一张照片
 /// 返回最佳候选的 photo_id，若无有效照片则返回 None
-pub fn find_best_portrait(conn: &Connection, photo_ids: &[String]) -> Result<Option<String>> {
+pub fn find_best_portrait(
+    conn: &Connection,
+    photo_ids: &[String],
+    include_private: bool,
+) -> Result<Option<String>> {
     if photo_ids.is_empty() {
         return Ok(None);
     }
@@ -269,9 +273,20 @@ pub fn find_best_portrait(conn: &Connection, photo_ids: &[String]) -> Result<Opt
         .enumerate()
         .map(|(i, _)| format!("?{}", i + 1))
         .collect();
+    // 公开相册的自动封面绝不能选中私密相册里的照片，否则封面会绕过密码。
+    let privacy_clause = if include_private {
+        ""
+    } else {
+        "AND NOT EXISTS (\
+            SELECT 1 FROM album_photos ap_priv \
+            INNER JOIN albums a_priv ON a_priv.id = ap_priv.album_id \
+            WHERE ap_priv.photo_id = photos.id \
+            AND COALESCE(a_priv.is_private, 0) = 1\
+         )"
+    };
     let sql = format!(
         "SELECT id, width, height FROM photos \
-         WHERE id IN ({}) AND is_deleted = 0",
+         WHERE id IN ({}) AND is_deleted = 0 {privacy_clause}",
         placeholders.join(", ")
     );
     let mut stmt = conn.prepare(&sql)?;

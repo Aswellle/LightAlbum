@@ -10,10 +10,29 @@ use tauri::{AppHandle, Emitter, State};
 /// Returns `UNDO_EMPTY` if the undo log is empty.
 #[tauri::command]
 pub async fn undo_last(
+    session_token: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, AppError> {
     let entry = state.undo.pop_last()?.ok_or_else(|| AppError::UndoEmpty)?;
+
+    // SEC-H3: 撤销可能把照片移出私密相册或恢复其状态；没有有效令牌时
+    // 拒绝执行并保留日志，避免一次 Ctrl+Z 绕过相册密码。
+    {
+        let conn = state.conn()?;
+        if let Err(e) = crate::auth::access::ensure_undo_access(
+            &conn,
+            state.hmac_secret.as_slice(),
+            &entry.action,
+            &entry.payload,
+            session_token.as_deref(),
+        ) {
+            if let Err(restore_err) = state.undo.record(&entry.action, &entry.payload) {
+                tracing::warn!("Failed to restore undo entry after auth error: {restore_err}");
+            }
+            return Err(e);
+        }
+    }
 
     // 撤销失败时把记录放回日志，否则一次数据库/IO 抖动就会永久丢掉
     // 用户的撤销机会。放回后仍是最新一条，可以直接重试。

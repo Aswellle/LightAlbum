@@ -1,6 +1,6 @@
 //! SEC-H3：私密相册照片的按 ID 读取校验。
 use light_album_lib::auth::access::{
-    ensure_album_access, ensure_photo_access, ensure_photos_access,
+    ensure_album_access, ensure_photo_access, ensure_photos_access, ensure_undo_access,
 };
 use light_album_lib::auth::session::generate_token;
 use light_album_lib::db::album;
@@ -97,6 +97,83 @@ fn assert_token_required(result: light_album_lib::error::Result<()>) {
         err.to_string().contains("TOKEN_REQUIRED"),
         "unexpected error: {err}"
     );
+}
+
+#[test]
+fn test_undo_of_private_album_operations_requires_token() {
+    let (_dir, conn, private_id, public_id) = setup();
+    let secret = b"test-secret";
+    let token = generate_token(secret, "album-private");
+
+    let add_payload = serde_json::json!({
+        "album_id": "album-private",
+        "photo_ids": [private_id],
+    })
+    .to_string();
+    assert_token_required(ensure_undo_access(
+        &conn,
+        secret,
+        "album_photos_add",
+        &add_payload,
+        None,
+    ));
+    assert!(ensure_undo_access(
+        &conn,
+        secret,
+        "album_photos_add",
+        &add_payload,
+        Some(&token)
+    )
+    .is_ok());
+
+    let delete_payload = serde_json::json!({ "ids": [private_id] }).to_string();
+    assert_token_required(ensure_undo_access(
+        &conn,
+        secret,
+        "photo_delete",
+        &delete_payload,
+        None,
+    ));
+    assert!(
+        ensure_undo_access(&conn, secret, "photo_delete", &delete_payload, Some(&token)).is_ok()
+    );
+
+    // 公开照片的撤销不需要令牌。
+    let public_payload = serde_json::json!({ "ids": [public_id] }).to_string();
+    assert!(ensure_undo_access(&conn, secret, "photo_delete", &public_payload, None).is_ok());
+}
+
+#[test]
+fn test_folder_removal_skips_private_album_photos() {
+    let (_dir, conn, _private_id, _public_id) = setup();
+
+    // 常规的文件夹移除没有令牌：只软删除公开照片。
+    let affected = photo::soft_delete_folder(&conn, "/photos", false).unwrap();
+    assert_eq!(affected, 1);
+
+    let deleted: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM photos WHERE folder_path = '/photos' AND is_deleted = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(deleted, 1);
+}
+
+#[test]
+fn test_public_album_auto_cover_skips_private_photos() {
+    let (_dir, conn, private_id, public_id) = setup();
+    let ids = vec![private_id.clone(), public_id.clone()];
+
+    let best = album::find_best_portrait(&conn, &ids, false)
+        .unwrap()
+        .expect("public photo should be eligible");
+    assert_eq!(best, public_id);
+
+    assert!(album::find_best_portrait(&conn, &ids, true)
+        .unwrap()
+        .is_some());
 }
 
 #[test]
