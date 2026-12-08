@@ -190,6 +190,27 @@ const MenuItemRow = memo(function MenuItemRow({ item, onClose, flipX }: MenuItem
       <button
         onClick={handleClick}
         disabled={isDisabled}
+        // A-03：菜单项语义 + 可聚焦（roving tabindex 由父级方向键管理）
+        role="menuitem"
+        tabIndex={-1}
+        aria-disabled={isDisabled || undefined}
+        aria-haspopup={hasChildren ? 'menu' : undefined}
+        aria-expanded={hasChildren ? subOpen : undefined}
+        onKeyDown={(e) => {
+          if (!hasChildren) return
+          // 键盘进入子菜单：右方向键 / Enter / Space
+          if (e.key === 'ArrowRight' || e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault()
+            e.stopPropagation()
+            setSubOpen(true)
+            // 焦点移到子菜单第一项
+            requestAnimationFrame(() => {
+              rowRef.current
+                ?.querySelector<HTMLElement>('[role="menuitem"]')
+                ?.focus()
+            })
+          }
+        }}
         style={{
           ...ITEM_BASE_STYLE,
           color:   textColor,
@@ -202,6 +223,17 @@ const MenuItemRow = memo(function MenuItemRow({ item, onClose, flipX }: MenuItem
           }
         }}
         onMouseLeave={(e) => {
+          e.currentTarget.style.backgroundColor = 'transparent'
+        }}
+        // 键盘焦点与鼠标 hover 用同一套高亮，避免键盘用户看不到当前位置
+        onFocus={(e) => {
+          if (!isDisabled) {
+            e.currentTarget.style.backgroundColor = item.danger
+              ? 'var(--la-danger-subtle)'
+              : 'var(--la-bg-hover)'
+          }
+        }}
+        onBlur={(e) => {
           e.currentTarget.style.backgroundColor = 'transparent'
         }}
       >
@@ -301,6 +333,75 @@ export function ContextMenu() {
     window.addEventListener('scroll', handler, { capture: true, passive: true })
     return () => window.removeEventListener('scroll', handler, true)
   }, [ctx.isOpen, onClose])
+
+  // A-03：打开时聚焦第一项，关闭后把焦点还给打开前的元素。
+  // 键盘用户（Shift+F10 / Menu 键）打开菜单后必须能立即用方向键操作，
+  // 而不是继续留在网格格子上。
+  const previouslyFocused = useRef<HTMLElement | null>(null)
+  useEffect(() => {
+    if (!ctx.isOpen) return
+    previouslyFocused.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null
+
+    const raf = requestAnimationFrame(() => {
+      menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus()
+    })
+
+    return () => {
+      cancelAnimationFrame(raf)
+      const prev = previouslyFocused.current
+      if (prev && document.contains(prev)) prev.focus({ preventScroll: true })
+      previouslyFocused.current = null
+    }
+  }, [ctx.isOpen])
+
+  // A-03：方向键 / Home / End 在菜单项之间移动焦点。
+  // 子菜单的左右方向键由 MenuItemRow 处理（进入）与这里处理（返回）。
+  useEffect(() => {
+    if (!ctx.isOpen) return
+    const menu = menuRef.current
+    if (!menu) return
+
+    const handler = (e: KeyboardEvent) => {
+      const items = Array.from(
+        menu.querySelectorAll<HTMLElement>('[role="menuitem"]:not([aria-disabled="true"])'),
+      )
+      if (items.length === 0) return
+      const active = document.activeElement as HTMLElement | null
+      const idx = active ? items.indexOf(active) : -1
+
+      switch (e.key) {
+        case 'ArrowDown':
+          e.preventDefault()
+          items[(idx + 1) % items.length].focus()
+          break
+        case 'ArrowUp':
+          e.preventDefault()
+          items[(idx - 1 + items.length) % items.length].focus()
+          break
+        case 'Home':
+          e.preventDefault()
+          items[0].focus()
+          break
+        case 'End':
+          e.preventDefault()
+          items[items.length - 1].focus()
+          break
+        case 'ArrowLeft':
+          // 从子菜单返回父级：焦点回到触发它的那一项
+          e.preventDefault()
+          active?.closest('[role="menu"]')?.parentElement
+            ?.querySelector<HTMLElement>('[role="menuitem"]')
+            ?.focus()
+          break
+        default:
+          break
+      }
+    }
+
+    menu.addEventListener('keydown', handler)
+    return () => menu.removeEventListener('keydown', handler)
+  }, [ctx.isOpen])
 
   if (typeof document === 'undefined') return null
 

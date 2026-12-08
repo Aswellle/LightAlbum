@@ -7,9 +7,10 @@
  * 或按需要的尺寸/质量另存一份），而不是「把原件复制出来」。
  */
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
+import { useFocusTrap } from '@/hooks/useFocusTrap'
 import { motion } from 'framer-motion'
 import { api } from '@/services/tauriIpc'
 import { listenTyped } from '@/services/eventBus'
@@ -48,6 +49,10 @@ export function ExportDialog({ photoIds, onClose }: ExportDialogProps) {
   const [maxDim, setMaxDim]     = useState('')
   const [running, setRunning]   = useState(false)
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null)
+  const dialogRef               = useRef<HTMLDivElement>(null)
+
+  // A-01：焦点陷阱；关闭后焦点回到「导出」按钮
+  useFocusTrap(true, dialogRef)
 
   // 导出期间不响应 Esc / 遮罩关闭：后台仍在写文件，关掉只会让用户以为已取消
   useEffect(() => {
@@ -109,6 +114,7 @@ export function ExportDialog({ photoIds, onClose }: ExportDialogProps) {
       style={{ zIndex: 'var(--la-z-modal)', backgroundColor: 'rgba(0,0,0,0.55)' }}
     >
       <motion.div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="export-dialog-title"
