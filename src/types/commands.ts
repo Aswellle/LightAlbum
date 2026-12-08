@@ -59,6 +59,8 @@ export interface IpcCommands {
   photos_list:        (args: { filter: PhotoFilter; cursor?: string; limit?: number }) => PhotoPage
   photos_get:         (args: { id: string; sessionToken?: string }) => Photo
   photos_get_batch:   (args: { ids: string[]; sessionToken?: string }) => Photo[]
+  /** P-02：library:changed 的文件路径 → photo_id 映射 */
+  photos_resolve_paths: (args: { paths: string[] }) => Array<{ id: string; filePath: string; isDeleted: boolean }>
 
   // ── 照片修改 ──
   photos_update:      (args: { id: string; params: PhotoUpdateParams; sessionToken?: string }) => Photo

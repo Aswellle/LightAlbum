@@ -14,6 +14,7 @@ import { useCollectionStore } from '@/stores/collectionStore'
 import { photoQueryKeys } from '@/data/photos/photoQueries'
 import type { PhotoEntity } from '@/domain/photo/photoTypes'
 import { useLibrarySyncStore } from './librarySync'
+import { api } from '@/services/tauriIpc'
 import type { V2EventEnvelope, V2EventType } from './eventTypes'
 
 let globalSeq = 0
@@ -162,40 +163,132 @@ export class EventRouter {
     return true
   }
 
-  private onLibraryChanged(payload: { added: string[]; modified: string[]; removed: string[] }): boolean {
-    // 注意：Rust 侧 library:changed 的 added/modified/removed 是**文件路径**，
-    // 不是 photo ID。旧实现把它们直接交给 removeMany/removeIds，导致外部
-    // 删除/修改文件后实体与集合完全不动（staleTime: Infinity 下不会自愈），
-    // 还会把集合 total 错误地减去路径数量。
+  private onLibraryChanged(payload: {
+    added: string[]
+    modified: string[]
+    removed: string[]
+  }): boolean {
+    // Rust 侧 library:changed 的 added/modified/removed 是**文件路径**，
+    // 不是 photo ID。
     //
-    // 路径→ID 的映射需要额外查询，这里直接让当前挂载视图整体重取：
-    // usePhotoCollection 会在绘制前用新数据替换集合，不会闪空帧。
-    if (
-      payload.added.length === 0 &&
-      payload.modified.length === 0 &&
-      payload.removed.length === 0
-    ) {
+    // P-02：以前这里把所有已加载分页整体失效——深度滚动后一次 watcher
+    // 事件就会触发几十个分页请求。现在分两步：
+    //   1. 先把路径解析成 photo_id（一次批量 IPC）；
+    //   2. 对已知实体做局部更新，只让当前挂载视图按需重取首页。
+    // 事件在 200ms 窗口内合并，连续的文件变化只触发一次解析。
+    const { added, modified, removed } = payload
+    if (added.length === 0 && modified.length === 0 && removed.length === 0) {
       return true
     }
 
+    this.queueLibraryChange({ added, modified, removed })
+    return true
+  }
+
+  // ── P-02：library:changed 合并与局部应用 ────────────────
+  private pendingChange: {
+    added: Set<string>
+    modified: Set<string>
+    removed: Set<string>
+  } | null = null
+  private changeTimer: ReturnType<typeof setTimeout> | null = null
+
+  /** 把一次变化并入待处理批次，并安排一次合并后的应用。 */
+  private queueLibraryChange(payload: {
+    added: string[]
+    modified: string[]
+    removed: string[]
+  }): void {
+    if (!this.pendingChange) {
+      this.pendingChange = { added: new Set(), modified: new Set(), removed: new Set() }
+    }
+    for (const p of payload.added) this.pendingChange.added.add(p)
+    for (const p of payload.modified) this.pendingChange.modified.add(p)
+    for (const p of payload.removed) this.pendingChange.removed.add(p)
+
+    if (this.changeTimer) return
+    this.changeTimer = setTimeout(() => {
+      this.changeTimer = null
+      const batch = this.pendingChange
+      this.pendingChange = null
+      if (batch) void this.applyLibraryChange(batch)
+    }, 200)
+  }
+
+  /** 解析路径 → 局部更新实体与集合；无法局部处理时退化为整表刷新。 */
+  private async applyLibraryChange(batch: {
+    added: Set<string>
+    modified: Set<string>
+    removed: Set<string>
+  }): Promise<void> {
+    const allPaths = [...new Set([...batch.added, ...batch.modified, ...batch.removed])]
+
+    // 事件量过大时逐个解析不再划算，直接走整表刷新（保留原有兜底）。
+    if (allPaths.length > 2000) {
+      this.invalidateAllPhotoViews('active')
+      return
+    }
+
+    let refs: Awaited<ReturnType<typeof api.photos.resolvePaths>>
+    try {
+      refs = await api.photos.resolvePaths(allPaths)
+    } catch {
+      // 解析失败（例如后端重启）：宁可整表刷新，也不能让界面停在旧数据上。
+      this.invalidateAllPhotoViews('active')
+      return
+    }
+
+    const byPath = new Map(refs.map((r) => [r.filePath, r]))
+
+    // 被删除（或标记缺失）的照片：从实体与集合中移除。
+    const removedIds: string[] = []
+    for (const path of batch.removed) {
+      const ref = byPath.get(path)
+      if (ref) removedIds.push(ref.id)
+    }
+    if (removedIds.length > 0) {
+      this.onPhotoRemoved({ photoIds: removedIds })
+    }
+
+    // 新增与修改：新照片还没有实体，必须让首页重取；已存在的实体只需刷新
+    // 详情缓存，由视图按需重取。
+    const hasAdditions = batch.added.size > 0
+    const modifiedIds: string[] = []
+    for (const path of batch.modified) {
+      const ref = byPath.get(path)
+      if (ref && !ref.isDeleted) modifiedIds.push(ref.id)
+    }
+
+    for (const id of modifiedIds) {
+      this.queryClient.invalidateQueries({
+        queryKey: photoQueryKeys.detail(id),
+        refetchType: 'active',
+      })
+    }
+
+    // 首页优先刷新：集合本身（顺序/总数/分组）只能由后端重新计算。
     this.queryClient.invalidateQueries({
       queryKey: photoQueryKeys.all,
-      refetchType: 'active',
+      refetchType: hasAdditions ? 'active' : 'none',
     })
-    // 标签视图使用独立 query key，不在 ['photos'] 前缀下。
-    this.queryClient.invalidateQueries({
-      queryKey: ['tag-photos'],
-      refetchType: 'active',
-    })
-    this.queryClient.invalidateQueries({
-      queryKey: ['stats'],
-      refetchType: 'active',
-    })
-    this.queryClient.invalidateQueries({
-      queryKey: ['folders'],
-      refetchType: 'active',
-    })
-    return true
+
+    if (hasAdditions) {
+      this.queryClient.invalidateQueries({
+        queryKey: ['tag-photos'],
+        refetchType: 'active',
+      })
+    }
+
+    this.queryClient.invalidateQueries({ queryKey: ['stats'], refetchType: 'active' })
+    this.queryClient.invalidateQueries({ queryKey: ['folders'], refetchType: 'active' })
+  }
+
+  /** 整表刷新（事件量过大 / 解析失败 / revision 缺口时的兜底）。 */
+  private invalidateAllPhotoViews(refetchType: 'active' | 'all'): void {
+    this.queryClient.invalidateQueries({ queryKey: photoQueryKeys.all, refetchType })
+    this.queryClient.invalidateQueries({ queryKey: ['tag-photos'], refetchType })
+    this.queryClient.invalidateQueries({ queryKey: ['stats'], refetchType: 'active' })
+    this.queryClient.invalidateQueries({ queryKey: ['folders'], refetchType: 'active' })
   }
 
   private isIdempotent(type: V2EventType): boolean {
@@ -204,14 +297,8 @@ export class EventRouter {
 
   private handleRevisionGap(expected: number, actual: number): void {
     console.warn(`[EventRouter] Revision gap: expected ${expected}, got ${actual}`)
-    this.queryClient.invalidateQueries({
-      queryKey: photoQueryKeys.all,
-      refetchType: 'all',
-    })
-    this.queryClient.invalidateQueries({
-      queryKey: ['tag-photos'],
-      refetchType: 'all',
-    })
+    // 事件丢失时无法推断变化内容，只能整表同步——这是 P-02 保留的兜底路径。
+    this.invalidateAllPhotoViews('all')
   }
 }
 

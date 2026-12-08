@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { QueryClient } from '@tanstack/react-query'
 import { EventRouter } from '@/data/events/eventRouter'
 import { photoQueryKeys } from '@/data/photos/photoQueries'
@@ -6,6 +6,7 @@ import { useLibrarySyncStore } from '@/data/events/librarySync'
 import { usePhotoEntityStore } from '@/stores/photoEntityStore'
 import type { PhotoEntity } from '@/domain/photo/photoTypes'
 import type { V2EventEnvelope } from '@/data/events/eventTypes'
+import { api } from '@/services/tauriIpc'
 
 const PHOTO: PhotoEntity = {
   id: 'p-1',
@@ -48,11 +49,27 @@ function libraryChanged(seq: number, payload: { added: string[]; modified: strin
 }
 
 describe('EventRouter library:changed', () => {
-  it('把 added/modified/removed 当作文件路径整体失效，而不是 photo ID', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    // api.photos.resolvePaths 是 setup.ts 里的持久 vi.fn()，调用历史会跨
+    // 用例累积；每个用例前清空历史并恢复默认实现。
+    vi.clearAllMocks()
+    vi.mocked(api.photos.resolvePaths).mockResolvedValue([])
     localStorage.clear()
     useLibrarySyncStore.getState().reset()
     usePhotoEntityStore.getState().clear()
     usePhotoEntityStore.getState().upsertMany([PHOTO])
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('把 added/modified/removed 当作文件路径解析，只刷新受影响的实体', async () => {
+    vi.spyOn(api.photos, 'resolvePaths').mockResolvedValue([
+      { id: PHOTO.id, filePath: 'C:/photos/p-1.jpg', isDeleted: false },
+    ])
+
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     })
@@ -63,9 +80,85 @@ describe('EventRouter library:changed', () => {
       libraryChanged(1, {
         added: [],
         modified: ['C:/photos/p-1.jpg'],
-        removed: ['C:/photos/p-2.jpg'],
+        removed: [],
       }),
     )
+
+    // 事件先进入 200ms 合并窗口，窗口结束时才解析并应用。
+    expect(invalidate).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(250)
+
+    // 只失效该照片的详情，不做整表重取。
+    expect(invalidate).toHaveBeenCalledWith(
+      expect.objectContaining({ queryKey: photoQueryKeys.detail(PHOTO.id) }),
+    )
+    expect(usePhotoEntityStore.getState().byId.get(PHOTO.id)).toBeDefined()
+  })
+
+  it('多个连续事件合并成一次路径解析', async () => {
+    const resolve = vi
+      .spyOn(api.photos, 'resolvePaths')
+      .mockResolvedValue([{ id: PHOTO.id, filePath: 'C:/photos/p-1.jpg', isDeleted: false }])
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const router = new EventRouter(queryClient)
+
+    for (let i = 0; i < 5; i++) {
+      router.handleEvent(
+        libraryChanged(i + 1, {
+          added: [],
+          modified: [`C:/photos/p-${i}.jpg`],
+          removed: [],
+        }),
+      )
+    }
+    await vi.advanceTimersByTimeAsync(250)
+
+    expect(resolve).toHaveBeenCalledTimes(1)
+    expect(resolve.mock.calls[0][0]).toHaveLength(5)
+  })
+
+  it('removed 路径对应的实体从 store 与集合中移除', async () => {
+    vi.spyOn(api.photos, 'resolvePaths').mockResolvedValue([
+      { id: PHOTO.id, filePath: 'C:/photos/p-1.jpg', isDeleted: true },
+    ])
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const router = new EventRouter(queryClient)
+
+    router.handleEvent(
+      libraryChanged(1, {
+        added: [],
+        modified: [],
+        removed: ['C:/photos/p-1.jpg'],
+      }),
+    )
+    await vi.advanceTimersByTimeAsync(250)
+
+    expect(usePhotoEntityStore.getState().byId.get(PHOTO.id)).toBeUndefined()
+  })
+
+  it('路径解析失败时退化为整表刷新', async () => {
+    vi.spyOn(api.photos, 'resolvePaths').mockRejectedValue(new Error('backend down'))
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const router = new EventRouter(queryClient)
+    const invalidate = vi.spyOn(queryClient, 'invalidateQueries')
+
+    router.handleEvent(
+      libraryChanged(1, {
+        added: [],
+        modified: ['C:/photos/p-1.jpg'],
+        removed: [],
+      }),
+    )
+    await vi.advanceTimersByTimeAsync(250)
 
     expect(invalidate).toHaveBeenCalledWith(
       expect.objectContaining({

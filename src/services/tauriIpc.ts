@@ -156,6 +156,9 @@ export const api = {
       ipc('photos_get', { id, sessionToken: getPrivateSessionToken() }),
     getBatch:    (ids: string[]) =>
       ipc('photos_get_batch', { ids, sessionToken: getPrivateSessionToken() }),
+    /** P-02：把 library:changed 携带的文件路径批量解析成 photo_id */
+    resolvePaths: (paths: string[]) =>
+      ipc('photos_resolve_paths', { paths }, { silent: true }),
     update:      (id: string, params: PhotoUpdateParams) =>
       ipc('photos_update', { id, params, sessionToken: getPrivateSessionToken() }),
     setFavorite: (id: string, value: boolean) =>
