@@ -192,18 +192,9 @@ pub async fn storage_get_info(state: State<'_, AppState>) -> Result<StorageInfo,
 
     let (thumbnail_size_bytes, thumbnail_count, db_size_bytes) =
         tokio::task::spawn_blocking(move || -> (u64, u64, u64) {
-            let mut thumb_bytes: u64 = 0;
-            let mut file_count: u64 = 0;
-            if let Ok(entries) = std::fs::read_dir(&thumb_dir_for_stat) {
-                for entry in entries.flatten() {
-                    if let Ok(meta) = entry.metadata() {
-                        if meta.is_file() {
-                            thumb_bytes += meta.len();
-                            file_count += 1;
-                        }
-                    }
-                }
-            }
+            // 缩略图按 {hash 前两位}/{hash}.{size}.webp 分桶存放，
+            // 只统计顶层会把所有 bucket 当成目录跳过（永远是 0）。
+            let (thumb_bytes, file_count) = dir_stats(&thumb_dir_for_stat);
             let db_bytes = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
             (thumb_bytes, file_count, db_bytes)
         })
@@ -245,6 +236,29 @@ pub async fn storage_clear_thumbnails(state: State<'_, AppState>) -> Result<u64,
     .unwrap_or(0);
 
     Ok(deleted_count)
+}
+
+/// 递归统计目录下的文件总字节数与文件数（缩略图 bucket 是两层目录）。
+fn dir_stats(dir: &std::path::Path) -> (u64, u64) {
+    let mut bytes = 0u64;
+    let mut count = 0u64;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return (bytes, count);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let (child_bytes, child_count) = dir_stats(&path);
+            bytes += child_bytes;
+            count += child_count;
+        } else if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                bytes += meta.len();
+                count += 1;
+            }
+        }
+    }
+    (bytes, count)
 }
 
 /// 递归删除缩略图 bucket 下的所有文件，返回删除数量。
@@ -289,7 +303,7 @@ pub async fn storage_open_data_dir(
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_settings_patch, remove_thumbnail_files};
+    use super::{apply_settings_patch, dir_stats, remove_thumbnail_files};
     use crate::state::AppSettings;
 
     #[test]
@@ -379,6 +393,19 @@ mod tests {
         );
 
         assert_eq!(effects, super::SettingsEffects::default());
+    }
+
+    #[test]
+    fn dir_stats_recurses_into_hash_buckets() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = dir.path().join("a3");
+        std::fs::create_dir_all(&bucket).unwrap();
+        std::fs::write(bucket.join("a3f1.s.webp"), b"xx").unwrap();
+        std::fs::write(dir.path().join("a3f1.l.webp"), b"zzz").unwrap();
+
+        let (bytes, count) = dir_stats(dir.path());
+        assert_eq!(count, 2);
+        assert_eq!(bytes, 5);
     }
 
     #[test]
