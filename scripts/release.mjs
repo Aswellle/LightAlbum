@@ -177,9 +177,62 @@ function createTag(tag) {
   console.log(`Pushed tag ${tag}`);
 }
 
+/**
+ * E-01：CI 演练用的候选 Tag 校验。
+ *
+ * `preflight` 面向**本地**打 tag：它要求干净工作区、在 main 上、main 已推送、
+ * tag 尚不存在。这些前提在 GitHub Actions 的 detached HEAD 里都不成立
+ * （工作区有构建产物、没有本地分支、tag 可能已存在），所以不能直接复用。
+ *
+ * `verify-candidate` 只做真正与「这个 tag 指向的提交能不能发版」相关的检查：
+ *   1. tag 格式合法；
+ *   2. tag 版本号 == package.json / tauri.conf.json / Cargo.toml / Cargo.lock
+ *      四者一致的版本（由 version.mjs check 保证四者一致）；
+ *   3. release_notes.md 中的版本号与之一致；
+ *   4. release.yml 的平台矩阵仍然是 Windows x64 / macOS ARM64 / Linux x64。
+ *
+ * 这样错误 Tag 会在三平台构建**之前**失败，而不是等三个平台都编译完
+ * 才发现版本不匹配。
+ */
+function verifyCandidate(tag) {
+  if (!TAG_RE.test(tag)) {
+    fail(`Invalid tag "${tag}". Expected vX.Y.Z.`);
+  }
+
+  const expectedVersion = tag.slice(1);
+
+  // version.mjs check 会同时校验四个文件的版本一致性，并检查发行说明
+  run("node", ["scripts/version.mjs", "check"]);
+
+  const packageJson = run("node", [
+    "-e",
+    "console.log(JSON.parse(require('fs').readFileSync('package.json','utf8')).version)",
+  ]);
+
+  if (packageJson !== expectedVersion) {
+    fail(
+      `Candidate tag ${tag} does not match the application version ${packageJson}.`,
+    );
+  }
+
+  ensureReleasePlatforms();
+
+  console.log(
+    `Candidate ${tag} matches the application version and release platform matrix.`,
+  );
+}
+
 const [command, argument] = process.argv.slice(2);
 
 switch (command) {
+  case "verify-candidate":
+    if (!argument) {
+      fail("Usage: node scripts/release.mjs verify-candidate vX.Y.Z");
+    }
+
+    verifyCandidate(argument);
+    break;
+
   case "preflight":
     if (!argument) {
       fail(
@@ -206,6 +259,7 @@ switch (command) {
 LightAlbum release manager
 
 Usage:
+  node scripts/release.mjs verify-candidate vX.Y.Z   (CI 演练用)
   node scripts/release.mjs preflight vX.Y.Z
   node scripts/release.mjs tag vX.Y.Z
 `);

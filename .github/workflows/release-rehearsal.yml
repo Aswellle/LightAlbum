@@ -6,6 +6,11 @@ name: Release rehearsal
 
 on:
   workflow_dispatch:
+    inputs:
+      candidate_tag:
+        description: 'Candidate tag to verify, e.g. v0.7.2 (defaults to v<package.json version>)'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -32,6 +37,21 @@ jobs:
 
       - name: Validate application version
         run: pnpm version:check
+
+      # E-01：在进入三平台矩阵之前先校验候选 Tag 与应用版本一致。
+      # 没有输入时用 package.json 的版本推导（v<version>），保证演练默认
+      # 校验的就是「如果现在发版会用的那个 tag」。
+      - name: Verify candidate tag matches the application version
+        shell: bash
+        env:
+          CANDIDATE_TAG: ${{ inputs.candidate_tag }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${CANDIDATE_TAG:-}" ]]; then
+            CANDIDATE_TAG="v$(node -p "require('./package.json').version")"
+            echo "No candidate_tag input; using ${CANDIDATE_TAG}"
+          fi
+          node scripts/release.mjs verify-candidate "${CANDIDATE_TAG}"
 
       - name: Verify updater signing key
         shell: bash
