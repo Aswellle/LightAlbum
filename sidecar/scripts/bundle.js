@@ -16,9 +16,13 @@
 //            （sharp 0.33 改为 @img/sharp-* 预编译布局，pkg 无法内嵌其 .node）
 //   v2.0.3  修复 BIN_DIR 路径多跳一级（../../ → ../）
 //            修复 sharp 原生库 Warning：pkg 无法内嵌 .node/.dll，
-//            编译完成后自动将以下两个目录复制到 BIN_DIR 同级：
-//              node_modules/sharp/build/Release  → binaries/sharp/build/Release
-//              node_modules/sharp/vendor/lib     → binaries/sharp/vendor/lib
+//            编译完成后把原生库复制到 BIN_DIR 同级。
+//   v2.0.5  修复 vendor 目录被拍平导致 Linux/macOS 运行必崩：
+//            sharp.node 的 RPATH 是 `$ORIGIN/../../vendor/<vips>/<plat>/lib`，
+//            旧脚本拷到 `vendor/lib` 抹掉了层级，原生模块 dlopen 失败，
+//            进程在 require 阶段退出、stdout 无任何输出（表现为「ping 超时」）。
+//            现在整棵 vendor/<vips>/<plat>/ 原样保留，并在打包后校验
+//            RPATH 目标存在。
 //
 // 用法：
 //   node scripts/bundle.js                   # 打包当前平台（自动检测）
@@ -30,7 +34,7 @@
 //
 // 输出：../src-tauri/binaries/sharp-worker-{triple}[.exe]
 //       ../src-tauri/binaries/sharp/build/Release/
-//       ../src-tauri/binaries/sharp/vendor/lib/
+//       ../src-tauri/binaries/sharp/vendor/<vips>/<platform>-<arch>/
 
 const { execSync } = require('child_process');
 const path = require('path');
@@ -48,21 +52,26 @@ const TARGETS = {
     pkgTarget:   'node20-win-x64',
     tauriTriple: 'x86_64-pc-windows-msvc',
     ext:         '.exe',
+    // sharp 的 vendor 目录名（见 sharp/lib/platform.js）
+    sharpPlatform: 'win32-x64',
   },
   mac_x64: {
     pkgTarget:   'node20-macos-x64',
     tauriTriple: 'x86_64-apple-darwin',
     ext:         '',
+    sharpPlatform: 'darwin-x64',
   },
   mac_arm64: {
     pkgTarget:   'node20-macos-arm64',
     tauriTriple: 'aarch64-apple-darwin',
     ext:         '',
+    sharpPlatform: 'darwin-arm64v8',
   },
   linux: {
     pkgTarget:   'node20-linux-x64',
     tauriTriple: 'x86_64-unknown-linux-gnu',
     ext:         '',
+    sharpPlatform: 'linux-x64',
   },
 };
 
@@ -133,23 +142,34 @@ function checkPrereqs() {
 
 // ── 查找 sharp vendor 库目录 ───────────────────────────────
 //
-// sharp 0.32 把 libvips 放在 vendor/<libvips 版本>/<platform>-<arch>/lib，
-// 旧脚本硬编码 vendor/lib，导致 Linux/macOS 构建漏拷 libvips 动态库。
-// 这里同时兼容两种布局，并返回实际存在的目录。
+// sharp 0.32 把 libvips 放在 vendor/<libvips 版本>/<platform>-<arch>/lib。
+//
+// ⚠ 这个层级结构**不能拍平**：sharp 的原生模块在编译时写死了 RPATH
+//   （见 sharp/binding.gyp）：
+//     Linux:  $ORIGIN/../../vendor/<vips>/<platform>-<arch>/lib
+//     macOS:  @loader_path/../../vendor/<vips>/<platform>-<arch>/lib
+//   $ORIGIN 是 sharp-<platform>.node 所在目录（build/Release），因此运行时
+//   它会按 `../../vendor/<vips>/<platform>-<arch>/lib` 去找 libvips。
+//   早先的脚本把库拷到 `vendor/lib`，层级被抹掉，RPATH 解析失败 → 原生模块
+//   dlopen 失败 → 进程在 require 阶段就退出，stdout 一行都不写。
+//   Windows 不受影响，因为它的 .dll 直接躺在 build/Release 旁边（Windows 的
+//   加载器先查模块同目录），所以这个 bug 只在 Linux/macOS 上暴露。
+//
+// 返回实际存在的 vendor 布局信息；同时按目标平台校验，避免在 Windows 上
+// 为 linux 目标打包时误把 win32 的库拷进去。
 
-function findVendorLib() {
+function resolveVendor(platformId) {
   const vendorRoot = path.join(ROOT_DIR, 'node_modules', 'sharp', 'vendor');
-  const legacy     = path.join(vendorRoot, 'lib');
-  if (fs.existsSync(legacy)) return legacy;
   if (!fs.existsSync(vendorRoot)) return null;
 
+  // 只有一层版本目录，取第一个可用的。
   for (const version of fs.readdirSync(vendorRoot, { withFileTypes: true })) {
     if (!version.isDirectory()) continue;
     const versionDir = path.join(vendorRoot, version.name);
-    for (const platform of fs.readdirSync(versionDir, { withFileTypes: true })) {
-      if (!platform.isDirectory()) continue;
-      const candidate = path.join(versionDir, platform.name, 'lib');
-      if (fs.existsSync(candidate)) return candidate;
+    const platformDir = path.join(versionDir, platformId);
+    const libDir      = path.join(platformDir, 'lib');
+    if (fs.existsSync(libDir)) {
+      return { version: version.name, platform: platformId, dir: platformDir, libDir };
     }
   }
   return null;
@@ -225,42 +245,78 @@ function buildTarget(platformKey, pkgBin) {
   const sizeMB = (fs.statSync(outPath).size / 1048576).toFixed(1);
   console.log(`\n✅  ${binName} (${sizeMB} MB)`);
 
-  // ── v2.0.3：复制 sharp 原生库 ────────────────────────────
+  // ── 复制 sharp 原生库 ─────────────────────────────────────
   //
-  // pkg 无法将以下两个目录内嵌进 .exe，运行时必须从外部加载：
-  //   node_modules/sharp/build/Release  — 含 sharp.node（原生绑定）
-  //   node_modules/sharp/vendor/lib     — 含 libvips-*.dll（Windows）
-  //                                       或 libvips.so（Linux）
-  //                                       或 libvips.dylib（macOS）
+  // pkg 无法把 .node / 动态库内嵌进可执行文件，运行时必须从外部加载：
+  //   node_modules/sharp/build/Release          — sharp-<platform>.node（原生绑定）
+  //   node_modules/sharp/vendor/<vips>/<plat>/  — libvips 及其依赖
   //
-  // 复制目标：BIN_DIR/sharp/build/Release
-  //           BIN_DIR/sharp/vendor/lib
+  // ⚠ vendor 的目录层级必须原样保留（见 resolveVendor 的注释）：
+  //   sharp.node 的 RPATH 是 `$ORIGIN/../../vendor/<vips>/<plat>/lib`，
+  //   拍平成 vendor/lib 会让它在 Linux/macOS 上找不到 libvips。
   //
-  // Tauri 的 externalBin 机制会把 binaries/ 整目录打入安装包，
-  // 因此只要这两个子目录在 BIN_DIR 下，运行时路径就能对齐。
+  // Tauri 的 resources 映射（tauri.conf.json: "binaries/sharp" → "sharp"）
+  // 会把 BIN_DIR/sharp 整个目录放进安装包，层级因此得以保持。
   // ─────────────────────────────────────────────────────────
+
+  const vendor = resolveVendor(cfg.sharpPlatform);
+  if (!vendor) {
+    console.error(
+      `\n❌  sharp vendor runtime for ${cfg.sharpPlatform} not found.` +
+        `\n    Looked in: ${path.join(ROOT_DIR, 'node_modules', 'sharp', 'vendor')}` +
+        `\n    Cross-platform builds need the target's vendor directory installed.`,
+    );
+    return false;
+  }
+
+  // 先清掉上一次的暂存目录：旧版本曾把 vendor 拍平到 `vendor/lib`，
+  // 残留会让「这次打包是否真的修好了」无法判断（测试可能读到陈旧文件）。
+  // Tauri 会把整个 binaries/sharp 打进安装包，残留也会一起被打包。
+  const stagedSharp = path.join(BIN_DIR, 'sharp');
+  if (fs.existsSync(stagedSharp)) {
+    fs.rmSync(stagedSharp, { recursive: true, force: true });
+  }
+  // .gitkeep 是被 git 跟踪的占位文件，删掉会在工作区留下一条删除记录。
+  fs.mkdirSync(stagedSharp, { recursive: true });
+  fs.writeFileSync(path.join(stagedSharp, '.gitkeep'), '');
 
   const sharpLibs = [
     {
       src:  path.join(ROOT_DIR, 'node_modules', 'sharp', 'build', 'Release'),
-      dest: path.join(BIN_DIR,  'sharp', 'build', 'Release'),
+      dest: path.join(BIN_DIR, 'sharp', 'build', 'Release'),
       label: 'sharp/build/Release',
+      required: true,
     },
     {
-      src:  findVendorLib(),
-      dest: path.join(BIN_DIR,  'sharp', 'vendor', 'lib'),
-      label: 'sharp/vendor/lib',
+      // 整棵 vendor/<vips>/<plat>/ 都拷：lib/ 之外还有 versions.json，
+      // sharp 的 utility.js 会读它。
+      src:  vendor.dir,
+      dest: path.join(BIN_DIR, 'sharp', 'vendor', vendor.version, vendor.platform),
+      label: `sharp/vendor/${vendor.version}/${vendor.platform}`,
+      required: true,
     },
   ];
 
   for (const lib of sharpLibs) {
-    if (lib.src && fs.existsSync(lib.src)) {
-      copyDirSync(lib.src, lib.dest);
-      const fileCount = countFiles(lib.dest);
-      console.log(`    📁 Copied: ${lib.label} (${fileCount} files)`);
-    } else {
+    if (!fs.existsSync(lib.src)) {
+      if (lib.required) {
+        console.error(`\n❌  Required sharp runtime missing: ${lib.src}`);
+        return false;
+      }
       console.warn(`    ⚠  Source not found, skipped: ${lib.src}`);
+      continue;
     }
+    copyDirSync(lib.src, lib.dest);
+    console.log(`    📁 Copied: ${lib.label} (${countFiles(lib.dest)} files)`);
+  }
+
+  // 校验 RPATH 指向的路径确实存在，否则打包「成功」但运行时必崩。
+  const rpathLibDir = path.join(
+    BIN_DIR, 'sharp', 'vendor', vendor.version, vendor.platform, 'lib',
+  );
+  if (!fs.existsSync(rpathLibDir)) {
+    console.error(`\n❌  sharp.node RPATH target missing: ${rpathLibDir}`);
+    return false;
   }
 
   return true;
@@ -336,8 +392,8 @@ function main() {
     console.log(`       ${BIN_DIR}`);
     console.log('       ├── sharp-worker-{triple}[.exe]');
     console.log('       └── sharp/');
-    console.log('           ├── build/Release/   ← sharp.node');
-    console.log('           └── vendor/lib/      ← libvips .dll/.so/.dylib\n');
+    console.log('           ├── build/Release/                ← sharp-<platform>.node');
+    console.log('           └── vendor/<vips>/<platform>/     ← libvips（层级必须保留）\n');
   }
 }
 
