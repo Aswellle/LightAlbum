@@ -62,6 +62,9 @@ pub fn run_migrations(conn: &Connection, db_path: &Path) -> Result<()> {
     // version == 0 + 文件不存在 = 全新数据库，无需备份
     // version > 0 + 需迁移     = 备份当前版本，防止迁移故障导致数据丢失
     if version > 0 && version < LATEST_VERSION {
+        // WAL 模式下，已提交但尚未 checkpoint 的事务只存在于 `-wal` 文件里。
+        // 直接复制主库文件会得到一个缺数据的备份；迁移前先落盘。
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(FULL);");
         let bak_path = db_path.with_extension(format!("db.bak.{version}"));
         match std::fs::copy(db_path, &bak_path) {
             Ok(_) => tracing::info!(
