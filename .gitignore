@@ -41,6 +41,7 @@ package-lock.json
 CLAUDE.md
 AGENTS.md
 开发日志/
+docs/decisions/
 docs/superpowers/
 .full-review/
 .omc/
