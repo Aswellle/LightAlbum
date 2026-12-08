@@ -97,6 +97,11 @@ const WaterfallCell = memo(function WaterfallCell({ item, allIds, photoId }: Wat
     <motion.div
       ref={divRef}
       layoutId={`photo-${photoId}`}
+      // A-02：与固定网格一致的 gridcell 语义
+      role="gridcell"
+      aria-label={photo?.fileName ?? ''}
+      aria-selected={isSelected}
+      tabIndex={-1}
       onClick={interaction.handleClick}
       onPointerDown={interaction.handlePointerDown}
       onPointerMove={interaction.handlePointerMove}
@@ -262,6 +267,11 @@ export const WaterfallGridV2 = memo(function WaterfallGridV2({
       ref={containerRef}
       onScroll={handleScroll}
       data-testid="photo-grid"
+      // A-02：容器声明为网格。虚拟滚动只渲染视口内的格子，因此无障碍树
+      // 里始终只有当前可见的一小部分，不会把十万张照片全部塞进去。
+      role="grid"
+      aria-label="照片网格"
+      aria-rowcount={allPhotoIds.length}
       // 三态标记：E2E 逐帧断言「不出现空白网格 / 空态闪烁」的观测点
       data-grid-state={state}
       style={{

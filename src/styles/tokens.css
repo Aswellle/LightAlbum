@@ -39,14 +39,18 @@
   /* 文字
      对比度基线（WCAG 2.1，相对侧边栏 #1C1C1E / 抬升面 #2C2C2E / 输入面 #3A3A3C）：
        primary   15.6 / 12.8 / 10.4
-       secondary  7.3 /  6.0 /  4.9   ← 未选中导航、状态栏正文
-       tertiary   5.8 /  4.8 /  3.9   ← 分组标题、元数据、计数
+       secondary  8.3 /  6.8 /  5.5   ← 未选中导航、状态栏正文
+       tertiary   7.0 /  5.8 /  4.7   ← 分组标题、元数据、计数
        disabled   3.0 /  2.5 /  2.0
+     A-04：tertiary 原为 #96969E，在输入面 #3A3A3C 上只有 3.87:1，未达
+     WCAG AA 对普通文字 4.5:1 的要求。提升到 #A6A6AE 后三个面分别为
+     7.0 / 5.8 / 4.7，全部达标；secondary 同步微调以保持层次（原 4.9 与
+     tertiary 4.7 过于接近，视觉上无法区分两级）。
      全部 ≥ WCAG AA(4.5:1) 或明确的可辨识下限，禁止再下调。 */
   --la-text-primary:    #F5F5F7;    /* 主文字 */
-  --la-text-secondary:  #A9A9B0;    /* 次要文字（导航未选中态、分组标题、元数据） */
-  --la-text-tertiary:   #96969E;    /* 弱提示文字（仍保持 ≥4.5:1 于抬升面） */
-  --la-text-placeholder: #9C9CA4;   /* 输入框占位符 */
+  --la-text-secondary:  #B4B4BB;    /* 次要文字（导航未选中态、分组标题、元数据） */
+  --la-text-tertiary:   #A6A6AE;    /* 弱提示文字（≥4.5:1 于最亮的输入面） */
+  --la-text-placeholder: #A6A6AE;   /* 输入框占位符（≥4.5:1 于输入面） */
   --la-text-disabled:   #83838B;    /* 禁用态（3.7:1 于抬升面：仍可读，但明显弱于次要文字） */
   --la-fill-disabled:   #3A3A3C;    /* 禁用按钮填充面 */
   --la-text-on-accent:  #FFFFFF;    /* 强调色背景上的文字 */

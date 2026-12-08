@@ -100,11 +100,39 @@ export const GridItem = memo(function GridItem({ photo, size, allIds }: GridItem
 
   const borderRadius = size < 130 ? 0 : 4
 
+  // A-02：每个格子是一个可聚焦的 gridcell。
+  //   - role/tabIndex 让它进入无障碍树并可用 Tab/方向键到达；
+  //   - aria-label 用文件名，读屏用户听到的是「IMG_0001.jpg」而不是空白；
+  //   - aria-selected / aria-current 表达选中与键盘焦点；
+  //   - 键盘 Enter/Space 打开预览，Shift+F10 打开右键菜单（A-03）。
+  // 虚拟滚动下只有视口内的格子存在，因此无障碍树不会塞进十万个节点。
+  const label = photo.isFavorite
+    ? `${photo.fileName}（已收藏）`
+    : photo.fileName
+
   return (
     <div
       ref={divRef}
       data-photo-id={photo.id}
       className="la-grid-item"
+      role="gridcell"
+      tabIndex={isFocused ? 0 : -1}
+      aria-label={label}
+      aria-selected={isSelected}
+      aria-current={isFocused ? 'true' : undefined}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault()
+          openPreview(photo.id, allIds)
+        } else if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+          // A-03：键盘打开上下文菜单，定位到格子中心
+          e.preventDefault()
+          const rect = divRef.current?.getBoundingClientRect()
+          if (rect) {
+            openCtxMenu(rect.left + rect.width / 2, rect.top + rect.height / 2, [], photo.id)
+          }
+        }
+      }}
       onClick={interaction.handleClick}
       onPointerDown={interaction.handlePointerDown}
       onPointerMove={interaction.handlePointerMove}

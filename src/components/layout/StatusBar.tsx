@@ -26,7 +26,7 @@
  *   - 进度条：CSS transition width（线性）
  */
 
-import { memo } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { useCollectionStore, selectFacadeCollection } from '@/stores/collectionStore'
 import { useSelectionStore, selectSelectedCount } from '@/stores/selectionStore'
@@ -112,6 +112,28 @@ const ScanProgressBar = memo(function ScanProgressBar() {
   const isScanning  = useUiStore(selectIsScanning)
   const progress    = useUiStore(selectScanProgress)
 
+  // A-05：屏幕阅读器播报节流。
+  //
+  // 进度事件每 300ms 到达一次，直接放进 aria-live 会让读屏器连续播报，
+  // 用户既听不清也没法做别的事。这里只在「跨过 25% 台阶」或阶段变化时
+  // 更新播报文本——既保留进度反馈，又不会刷屏。
+  const [announcement, setAnnouncement] = useState('')
+  const lastAnnounced = useRef<{ bucket: number; phase: string } | null>(null)
+
+  useEffect(() => {
+    if (!isScanning || !progress) {
+      lastAnnounced.current = null
+      return
+    }
+    const bucket = Math.floor(progress.percent / 25) * 25
+    const prev = lastAnnounced.current
+    if (prev && prev.bucket === bucket && prev.phase === progress.phase) return
+    lastAnnounced.current = { bucket, phase: progress.phase }
+    setAnnouncement(
+      `${PHASE_LABELS[progress.phase]} ${bucket > 0 ? `${bucket}%` : ''}`.trim(),
+    )
+  }, [isScanning, progress])
+
   return (
     <AnimatePresence>
       {isScanning && progress && (
@@ -137,8 +159,14 @@ const ScanProgressBar = memo(function ScanProgressBar() {
             {PHASE_LABELS[progress.phase]}
           </span>
 
-          {/* 进度条轨道 */}
+          {/* 进度条轨道 — A-05：带进度语义，读屏用户能知道当前百分比 */}
           <div
+            role="progressbar"
+            aria-label={PHASE_LABELS[progress.phase]}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.round(progress.percent)}
+            aria-valuetext={`${PHASE_LABELS[progress.phase]} ${progress.percent.toFixed(0)}%`}
             style={{
               flex:            1,
               height:          '3px',
@@ -175,6 +203,26 @@ const ScanProgressBar = memo(function ScanProgressBar() {
           </span>
         </motion.div>
       )}
+
+      {/* A-05：只给读屏器用的播报区，视觉上不可见 */}
+      <span
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        style={{
+          position: 'absolute',
+          width:    '1px',
+          height:   '1px',
+          padding:  0,
+          margin:   '-1px',
+          overflow: 'hidden',
+          clip:     'rect(0 0 0 0)',
+          whiteSpace: 'nowrap',
+          border:   0,
+        }}
+      >
+        {announcement}
+      </span>
     </AnimatePresence>
   )
 })

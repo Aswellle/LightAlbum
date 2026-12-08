@@ -12,6 +12,7 @@
 
 import { useState, useRef, useEffect } from 'react'
 import { createPortal } from 'react-dom'
+import { useFocusTrap } from '@/hooks/useFocusTrap'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { motion } from 'framer-motion'
 import { api } from '@/services/tauriIpc'
@@ -26,10 +27,12 @@ interface CreateAlbumDialogProps {
 export function CreateAlbumDialog({ onClose, onCreated }: CreateAlbumDialogProps) {
   const [name, setName]  = useState('')
   const inputRef         = useRef<HTMLInputElement>(null)
+  const dialogRef        = useRef<HTMLDivElement>(null)
   const queryClient      = useQueryClient()
   const setView          = useUiStore((s) => s.setView)
 
-  useEffect(() => { inputRef.current?.focus() }, [])
+  // A-01：焦点陷阱（初始焦点由 input 的 autoFocus 语义保证）
+  useFocusTrap(true, dialogRef)
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose() }
@@ -56,6 +59,7 @@ export function CreateAlbumDialog({ onClose, onCreated }: CreateAlbumDialogProps
 
   return createPortal(
     <div
+      ref={dialogRef}
       className="fixed inset-0 flex items-center justify-center"
       role="dialog"
       aria-modal="true"

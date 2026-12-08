@@ -51,6 +51,7 @@ import { createPortal } from 'react-dom'
 import { motion, AnimatePresence } from 'framer-motion'
 import { Icon } from '@/components/common/Icon'
 import type { IconName } from '@/components/common/Icon'
+import { useFocusTrap } from '@/hooks/useFocusTrap'
 
 // ─────────────────────────────────────────────────────────
 //  类型
@@ -133,13 +134,11 @@ export function ConfirmDialog({
 }: ConfirmDialogProps) {
   const cfg        = DIALOG_VARIANTS[variant]
   const confirmRef = useRef<HTMLButtonElement>(null)
+  const dialogRef  = useRef<HTMLDivElement>(null)
 
-  // 打开时聚焦确认按钮（使 Enter 键可直接确认）
-  useEffect(() => {
-    if (open) {
-      setTimeout(() => confirmRef.current?.focus(), 50)
-    }
-  }, [open])
+  // A-01：焦点陷阱 + 关闭后归还焦点。
+  // 初始焦点仍落在确认按钮上（Enter 可直接确认），但 Tab 不会再走出弹窗。
+  useFocusTrap(open, dialogRef)
 
   // Esc 关闭
   useEffect(() => {
@@ -175,6 +174,7 @@ export function ConfirmDialog({
           {/* 弹窗 */}
           <motion.div
             key="dialog"
+            ref={dialogRef}
             role="dialog"
             aria-modal="true"
             aria-labelledby="confirm-title"

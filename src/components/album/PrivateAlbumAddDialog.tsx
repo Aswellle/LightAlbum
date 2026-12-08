@@ -9,6 +9,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { useFocusTrap } from '@/hooks/useFocusTrap'
 import { AnimatePresence, motion } from 'framer-motion'
 import { useQueryClient } from '@tanstack/react-query'
 import { api } from '@/services/tauriIpc'
@@ -23,7 +24,11 @@ export function PrivateAlbumAddDialog() {
   const [password, setPassword] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [verifying, setVerifying] = useState(false)
-  const inputRef = useRef<HTMLInputElement>(null)
+  const inputRef  = useRef<HTMLInputElement>(null)
+  const dialogRef = useRef<HTMLDivElement>(null)
+
+  // A-01：焦点陷阱。request 为空时不渲染对话框，open 传 Boolean(request)。
+  useFocusTrap(request != null, dialogRef)
 
   // 每个请求都是独立的一次解锁；切换相册时清空上一次的输入与错误。
   useEffect(() => {
@@ -94,6 +99,7 @@ export function PrivateAlbumAddDialog() {
       {request && (
         <motion.div
           key="private-album-add"
+          ref={dialogRef}
           className="fixed inset-0 flex items-center justify-center"
           role="dialog"
           aria-modal="true"
