@@ -102,6 +102,18 @@ export interface StubOptions {
     previewOnDoubleClick?: boolean
     autoHidePreviewUi?:    boolean
   }
+  /**
+   * T-01：私密相册。提供时 `albums_list_all` / `albums_get` /
+   * `album_verify_password` / `album_check_token` 都按这个配置应答，
+   * 便于验证「锁定 → 解锁 → 过期 → 主动退出」的完整前端行为。
+   */
+  privateAlbum?: {
+    id:        string
+    name:      string
+    password:  string
+    /** 每次验证失败后的锁定次数阈值（模拟后端退避） */
+    maxAttempts?: number
+  }
 }
 
 const THUMB_DATA_URL =
@@ -172,7 +184,11 @@ export async function installTauriStub(page: Page, options: StubOptions = {}): P
   const thumb     = THUMB_DATA_URL
 
   await page.addInitScript(
-    ({ photos: basePhotos, photoCount, favorites, tagged, tags, delayMs, settings, thumb }) => {
+    ({ photos: basePhotos, photoCount, favorites, tagged, tags, delayMs, settings, thumb, privateAlbum }) => {
+      // T-01：私密相册的会话状态（仅存在于页面内，模拟后端 token 生命周期）
+      let issuedToken: string | null = null
+      let failedAttempts = 0
+      const maxAttempts = privateAlbum?.maxAttempts ?? 3
       const photos = photoCount != null
         ? Array.from({ length: photoCount }, (_, i) => ({
             id:           `p-${i}`,
@@ -338,11 +354,76 @@ export async function installTauriStub(page: Page, options: StubOptions = {}): P
                 lastScanAt:   null,
               }
             case 'albums_list':
-            case 'albums_list_all':
               if (delayMs) await sleep(delayMs)
               // 列表数据真正到达的时刻：此前的空态提示都属于「闪烁」
               markAlbumsResolved()
               return []
+
+            // ── T-01：私密相册 ──────────────────────────────
+            case 'albums_list_all': {
+              if (delayMs) await sleep(delayMs)
+              markAlbumsResolved()
+              if (!privateAlbum) return []
+              const unlocked = issuedToken != null
+              return [{
+                id:             privateAlbum.id,
+                name:           privateAlbum.name,
+                // 锁定状态：封面与数量都必须被后端脱敏
+                coverThumbnail: unlocked ? thumb : null,
+                coverPhotoId:   unlocked ? photos[0]?.id ?? null : null,
+                photoCount:     unlocked ? photos.length : 0,
+                updatedAt:      '2025-01-01T00:00:00Z',
+                isPrivate:      true,
+                hasPassword:    true,
+              }]
+            }
+
+            case 'albums_get': {
+              if (!privateAlbum || args?.id !== privateAlbum.id) return null
+              const unlocked = issuedToken != null
+              return {
+                id:             privateAlbum.id,
+                name:           privateAlbum.name,
+                description:    unlocked ? '私密相册' : null,
+                coverPhotoId:   unlocked ? photos[0]?.id ?? null : null,
+                coverThumbnail: unlocked ? thumb : null,
+                createdAt:      '2025-01-01T00:00:00Z',
+                updatedAt:      '2025-01-01T00:00:00Z',
+                sortOrder:      0,
+                photoCount:     unlocked ? photos.length : 0,
+                isPrivate:      true,
+                hasPassword:    true,
+              }
+            }
+
+            case 'album_verify_password': {
+              if (!privateAlbum || args?.id !== privateAlbum.id) return null
+              if (failedAttempts >= maxAttempts) {
+                return Promise.reject({
+                  code: 'TOO_MANY_ATTEMPTS',
+                  message: 'TOO_MANY_ATTEMPTS',
+                })
+              }
+              if (args?.password === privateAlbum.password) {
+                failedAttempts = 0
+                issuedToken = 'e2e-session-token'
+                return issuedToken
+              }
+              failedAttempts += 1
+              return null
+            }
+
+            case 'album_check_token':
+              return (
+                issuedToken != null &&
+                args?.token === issuedToken &&
+                args?.id === privateAlbum?.id
+              )
+
+            /** 模拟会话过期 / 主动锁定：后续受保护命令都会失败 */
+            case 'e2e_expire_private_session':
+              issuedToken = null
+              return null
             case 'tags_list':
               if (delayMs) await sleep(delayMs)
               markTagsResolved()
@@ -411,7 +492,7 @@ export async function installTauriStub(page: Page, options: StubOptions = {}): P
       })
       window.setInterval(sample, 50)
     },
-    { photos, photoCount: options.photoCount, favorites, tagged, tags, delayMs, settings, thumb },
+    { photos, photoCount: options.photoCount, favorites, tagged, tags, delayMs, settings, thumb, privateAlbum: options.privateAlbum },
   )
 }
 
