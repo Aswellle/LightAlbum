@@ -10,7 +10,6 @@
  * 用户主观感受应该是"一直有东西可看"。
  */
 
-import { convertFileSrc } from '@tauri-apps/api/core'
 
 export type PreviewSource =
   | {
@@ -117,8 +116,10 @@ export function shouldLoadOriginal(scale: number, canUseOriginal: boolean): bool
 }
 
 /**
- * 将磁盘文件路径转换为可直接用于 <img src> 的 URL。
+ * 原图 URL 的查询键。
+ *
+ * S-01：原图不再能由磁盘路径直接拼出 `asset://` URL（asset 协议已不再授权
+ * 图库目录），必须由后端签发绑定 photo_id 的资源能力 URL。
  */
-export function filePathToPreviewUrl(filePath: string): string {
-  return convertFileSrc(filePath)
-}
+export const originalAssetQueryKey = (photoId: string) =>
+  ['photo-asset', photoId] as const

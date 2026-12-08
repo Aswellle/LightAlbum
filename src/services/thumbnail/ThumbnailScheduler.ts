@@ -11,7 +11,6 @@
  */
 
 import { api } from '@/services/tauriIpc'
-import { convertFileSrc } from '@tauri-apps/api/core'
 import type { ThumbSize } from '@/types/photo'
 
 export type ThumbPriority = 'high' | 'normal' | 'low'
@@ -112,6 +111,12 @@ class Deque<T> {
 
 export class ThumbnailScheduler {
   private cache: LruCache<string, string>
+  /**
+   * S-01：缓存里存的是后端签发的资源能力 URL，有效期 15 分钟。
+   * 记录到期时间，过期后重新向后端要一个新 URL——否则长时间停留的视图
+   * 会一直用已失效的地址请求，图片变成 403 且不会自愈。
+   */
+  private urlExpiry = new Map<string, number>()
   private taskMap = new Map<string, ThumbTask>()
   private keyGeneration = new Map<string, number>()
   /** 后端已明确失败的 key；避免轮询不断重新请求同一张损坏图片 */
@@ -141,7 +146,12 @@ export class ThumbnailScheduler {
     const key = this.cacheKey(photoId, size)
 
     const cached = this.cache.get(key)
-    if (cached) return Promise.resolve(cached)
+    if (cached && this.isUrlFresh(key)) return Promise.resolve(cached)
+    if (cached) {
+      // 能力 URL 已过期：丢掉旧地址，重新向后端签发。
+      this.cache.delete(key)
+      this.urlExpiry.delete(key)
+    }
     if (this.failedKeys.has(key)) {
       return Promise.reject(new ThumbFailedError(photoId))
     }
@@ -209,6 +219,7 @@ export class ThumbnailScheduler {
   invalidate(photoId: string, size: ThumbSize): void {
     const key = this.cacheKey(photoId, size)
     this.cache.delete(key)
+    this.urlExpiry.delete(key)
     // 成功事件优先于旧的失败标记（例如用户重新扫描后修复了图片）。
     this.failedKeys.delete(key)
     this.keyGeneration.set(key, (this.keyGeneration.get(key) ?? 0) + 1)
@@ -227,6 +238,7 @@ export class ThumbnailScheduler {
   notifyFailed(photoId: string, size: ThumbSize): void {
     const key = this.cacheKey(photoId, size)
     this.cache.delete(key)
+    this.urlExpiry.delete(key)
     this.failedKeys.add(key)
     this.keyGeneration.set(key, (this.keyGeneration.get(key) ?? 0) + 1)
 
@@ -252,6 +264,7 @@ export class ThumbnailScheduler {
 
   clear(): void {
     this.cache.clear()
+    this.urlExpiry.clear()
     this.taskMap.clear()
     this.keyGeneration.clear()
     this.failedKeys.clear()
@@ -267,6 +280,12 @@ export class ThumbnailScheduler {
 
   private cacheKey(photoId: string, size: ThumbSize): string {
     return `${photoId}:${size}`
+  }
+
+  /** 缓存里的能力 URL 是否仍在有效期内（无记录视为已过期）。 */
+  private isUrlFresh(key: string): boolean {
+    const expiresAt = this.urlExpiry.get(key)
+    return expiresAt != null && Date.now() < expiresAt
   }
 
   /**
@@ -373,8 +392,12 @@ export class ThumbnailScheduler {
         return
       }
 
-      const url = convertFileSrc(filePath)
+      // S-01：后端已返回可直接加载的资源能力 URL，不能再转成 asset://
+      // （asset 协议已不再授权图库目录，转换后必然 403）。
+      const url = filePath
       this.cache.set(key, url)
+      // 后端能力有效期 15 分钟；本地按略短的 14 分钟提前失效，避免边界竞态。
+      this.urlExpiry.set(key, Date.now() + 14 * 60 * 1000)
       if (this.detach(task, 'fulfilled')) {
         task.resolve(url)
         this.onResult?.(task.photoId, task.size, url)

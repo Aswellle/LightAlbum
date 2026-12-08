@@ -86,8 +86,11 @@ export interface IpcCommands {
   search_stats:       () => LibraryStats
 
   // ── 缩略图 ──
+  /** S-01：返回 la-photo:// 资源能力 URL（不是磁盘路径） */
   thumbnail_get_path: (args: { photoId: string; size: ThumbSize; sessionToken?: string }) => string | null
   thumbnail_request:  (args: { photoIds: string[]; size: ThumbSize; priority?: 'high' | 'normal'; sessionToken?: string }) => void
+  /** S-01：为原图签发资源能力 URL */
+  photo_asset_url:    (args: { photoId: string; sessionToken?: string }) => string
 
   // ── 相册 ──
   albums_list:        () => AlbumSummary[]

@@ -11,6 +11,10 @@ export interface Album {
   name: string
   description: string | null
   coverPhotoId: string | null
+  /**
+   * S-01：后端签发的 `la-photo://` 资源能力 URL（不是磁盘路径）。
+   * 可直接放进 `<img src>`，不要再用 `convertFileSrc` 转换。
+   */
   coverThumbnail: string | null
   createdAt: string
   updatedAt: string
@@ -25,7 +29,10 @@ export interface Album {
 export interface AlbumSummary {
   id: string
   name: string
+  /** S-01：已签发的 `la-photo://` 能力 URL，可直接用于 `<img src>`。 */
   coverThumbnail: string | null
+  /** S-01：封面照片 ID（私密相册在锁定时为 null）。 */
+  coverPhotoId?: string | null
   photoCount: number
   updatedAt: string
   /** v2 新增 */

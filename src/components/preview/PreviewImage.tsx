@@ -7,19 +7,20 @@
  *     1. 有损压缩细节损失
  *     2. 缩略图尺寸与显示宽高比计算耦合，反复出现变形 bug
  *
- *   v7 方案：直接用 convertFileSrc(photo.filePath) 将磁盘绝对路径
- *   转换为 asset:// 协议 URL，<img> 直接加载原始文件。
+ *   原图加载：后端签发绑定 photo_id 的资源能力 URL（la-photo://），
+ *   <img> 直接加载原始文件；不再由前端把磁盘路径拼成 asset:// URL。
  *     - 完整像素内容，无压缩损失
  *     - naturalWidth/naturalHeight = 原图真实尺寸，无需额外校正
  *     - 彻底消除缩略图宽高比不匹配导致的变形问题
  *
  *   实现（最小改动，仅 ImageContent 内部）：
  *     1. useQuery(['photo', photoId]) — 与 ExifPanel 共用，TanStack Query 去重
- *     2. convertFileSrc(photo.filePath) → originalUrl
+ *     2. photo_asset_url(photoId) → originalUrl（后端签发的资源能力）
  *     3. 原图加载前用缩略图 thumbUrl 过渡，保证用户体验
  *     4. fitDim 仍用元数据宽高（orientation 校正），布局稳定
  *
- *   Tauri 权限：tauri.conf.json 已有 assetProtocol.enable=true, scope=["**"]
+ *   S-01：照片不再走 asset 协议的文件路径授权，改由 la-photo:// 协议
+ *   做资源级鉴权；私密相册照片的 URL 绑定会话，锁定后立即失效。
  *
  * 继承 v4-v6 所有修复（flex 布局、useLayoutEffect、metaSize、objectFit:contain）
  */
@@ -46,7 +47,7 @@ import {
   selectPhotoIds,
 } from '@/features/library/preview/PreviewController'
 import {
-  filePathToPreviewUrl,
+  originalAssetQueryKey,
   ORIGINAL_ZOOM_THRESHOLD,
   resolvePreviewSource,
   shouldLoadOriginal,
@@ -234,14 +235,21 @@ const ImageContent = memo(function ImageContent({
     gcTime:    10 * 60 * 1000,
   })
 
-  // Tauri asset:// 协议 URL → 浏览器直接读磁盘原文件。
   // HEIC/RAW/TIFF 等 WebView 无法解码的格式不加载原图，改用后端 L 预览图。
   // 即便格式支持，也只在用户放大后才请求原图：打开预览先用 M/L 出图。
+  //
+  // S-01：原图 URL 由后端签发（绑定 photo_id 的资源能力），前端不能再用
+  // 磁盘路径拼 asset:// URL。能力 URL 有时效，因此只在真正需要时才查询，
+  // 并把当前 scale 作为 query 的启用条件。
   const canUseOriginal = supportsOriginalPreview(photo?.format, photo?.fileName)
-  const originalUrl =
-    shouldLoadOriginal(scale, canUseOriginal) && photo?.filePath
-      ? filePathToPreviewUrl(photo.filePath)
-      : undefined
+  const wantsOriginal = shouldLoadOriginal(scale, canUseOriginal)
+  const { data: originalUrl } = useQuery({
+    queryKey: originalAssetQueryKey(photoId),
+    queryFn: () => api.photos.assetUrl(photoId),
+    enabled: wantsOriginal && Boolean(photo),
+    staleTime: 5 * 60 * 1000, // 能力 URL 有效期 15 分钟，缓存 5 分钟后重取
+    gcTime: 10 * 60 * 1000,
+  })
 
   // 底图：'s' 在网格里通常已缓存 → 切换照片时立即可见；
   // 'm' 更清晰；'l'（1600px）就绪后作为预览级底图。原图加载完成后再覆盖。
