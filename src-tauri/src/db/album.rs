@@ -47,6 +47,10 @@ pub struct AlbumSummary {
     pub id: String,
     pub name: String,
     pub cover_thumbnail: Option<String>,
+    /// 封面照片的 ID。S-01 之后封面不再直接暴露磁盘路径，
+    /// 命令层据此签发资源能力 URL。
+    #[serde(default)]
+    pub cover_photo_id: Option<String>,
     pub photo_count: i64,
     pub updated_at: String,
     /// v2 新增
@@ -91,6 +95,7 @@ fn row_to_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<AlbumSummary> {
         id: row.get("id")?,
         name: row.get("name")?,
         cover_thumbnail: row.get("cover_thumbnail")?,
+        cover_photo_id: row.get("cover_photo_id")?,
         photo_count: row.get("photo_count")?,
         updated_at: row.get("updated_at")?,
         is_private: row.get::<_, i32>("is_private")? != 0,
@@ -463,7 +468,7 @@ pub fn list_photos(
 
 const ALBUM_BY_ID_SQL: &str = r#"
     SELECT
-        a.id, a.name, a.description, a.cover_photo_id,
+        a.id, a.name, a.description,
         COALESCE(
             (SELECT p.thumbnail_m FROM photos p WHERE p.id = a.cover_photo_id),
             (SELECT p.thumbnail_m FROM photos p
@@ -471,6 +476,13 @@ const ALBUM_BY_ID_SQL: &str = r#"
              WHERE ap2.album_id = a.id AND p.is_deleted = 0
              ORDER BY ap2.sort_order DESC LIMIT 1)
         ) AS cover_thumbnail,
+        COALESCE(
+            a.cover_photo_id,
+            (SELECT p.id FROM photos p
+             INNER JOIN album_photos ap2 ON p.id = ap2.photo_id
+             WHERE ap2.album_id = a.id AND p.is_deleted = 0
+             ORDER BY ap2.sort_order DESC LIMIT 1)
+        ) AS cover_photo_id,
         a.created_at, a.updated_at, a.sort_order,
         CASE WHEN COALESCE(a.is_private, 0) = 1 THEN a.photo_count ELSE
             (SELECT COUNT(*) FROM album_photos apc
@@ -499,6 +511,13 @@ const ALBUM_SUMMARIES_SQL: &str = r#"
              WHERE ap2.album_id = a.id AND p.is_deleted = 0
              ORDER BY ap2.sort_order DESC LIMIT 1)
         ) AS cover_thumbnail,
+        COALESCE(
+            a.cover_photo_id,
+            (SELECT p.id FROM photos p
+             INNER JOIN album_photos ap2 ON p.id = ap2.photo_id
+             WHERE ap2.album_id = a.id AND p.is_deleted = 0
+             ORDER BY ap2.sort_order DESC LIMIT 1)
+        ) AS cover_photo_id,
         (SELECT COUNT(*) FROM album_photos apc
          INNER JOIN photos pc ON pc.id = apc.photo_id
          WHERE apc.album_id = a.id AND pc.is_deleted = 0
@@ -527,6 +546,13 @@ const ALBUM_ALL_SUMMARIES_SQL: &str = r#"
              WHERE ap2.album_id = a.id AND p.is_deleted = 0
              ORDER BY ap2.sort_order DESC LIMIT 1)
         ) AS cover_thumbnail,
+        COALESCE(
+            a.cover_photo_id,
+            (SELECT p.id FROM photos p
+             INNER JOIN album_photos ap2 ON p.id = ap2.photo_id
+             WHERE ap2.album_id = a.id AND p.is_deleted = 0
+             ORDER BY ap2.sort_order DESC LIMIT 1)
+        ) AS cover_photo_id,
         CASE WHEN COALESCE(a.is_private, 0) = 1 THEN a.photo_count ELSE
             (SELECT COUNT(*) FROM album_photos apc
              INNER JOIN photos pc ON pc.id = apc.photo_id

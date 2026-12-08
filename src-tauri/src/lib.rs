@@ -19,12 +19,12 @@
 //   photo_tags_add     — 为照片添加标签
 //   photo_tags_remove  — 从照片移除标签
 
-pub mod asset_scope;
 pub mod auth;
 pub mod commands;
 pub mod db;
 pub mod error;
 pub mod metadata;
+pub mod photo_asset;
 pub mod query;
 pub mod scanner;
 pub mod state;
@@ -42,12 +42,17 @@ pub fn run() {
         )
         .init();
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
-        .manage(AppState::new().expect("Failed to initialize AppState"))
+        .manage(AppState::new().expect("Failed to initialize AppState"));
+
+    // S-01：照片与缩略图改走资源级鉴权的自定义协议，不再用 asset: 的路径授权。
+    let builder = photo_asset::register(builder);
+
+    builder
         .invoke_handler(tauri::generate_handler![
             // ── 扫描 ──────────────────────────────────────
             commands::scan::import_scan,
@@ -76,6 +81,7 @@ pub fn run() {
             // ── 缩略图 ────────────────────────────────────
             commands::thumbnail::thumbnail_get_path,
             commands::thumbnail::thumbnail_request,
+            commands::thumbnail::photo_asset_url,
             // ── 相册 ──────────────────────────────────────
             commands::album::albums_list,
             commands::album::albums_list_all, // v2 新增：含私密相册
@@ -117,9 +123,9 @@ pub fn run() {
                 e
             })?;
 
-            // SEC: the asset protocol must not expose the whole filesystem.
-            // Rebuild its allow-list from the persisted library on every start.
-            crate::asset_scope::allow_library_roots(app.handle(), &state_arc)?;
+            // S-01: 照片与缩略图不再经过 asset 协议的路径授权。图库目录
+            // 完全不在 asset scope 里，渲染进程只能通过 la-photo:// 的
+            // 能力 URL 读取照片，且每次请求都会重新校验权限。
 
             // 安装版把 sharp/ 作为 bundle resource 打包；macOS/Linux 的
             // resources 不在 sidecar 旁边，SidecarHandle 会按需暂存到数据目录。
