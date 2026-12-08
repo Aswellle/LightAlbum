@@ -640,8 +640,37 @@ fn handle_watch_events(
                             }
                         }
                         Ok(_) => {
-                            // INSERT OR IGNORE 跳过（文件已索引）
-                            tracing::debug!("Watcher: file already indexed — {file_path}");
+                            // INSERT OR IGNORE 跳过：文件已索引，或者之前被
+                            // watcher 标记为缺失（磁盘暂时离线）而现在重新出现。
+                            // 后者必须复活，否则照片会一直隐形到下次手动扫描。
+                            match photo_db::reactivate_missing(&conn, &file_path) {
+                                Ok(true) => {
+                                    added_paths.push(file_path.clone());
+                                    tracing::info!("Watcher: photo reactivated — {file_path}");
+                                    if let Some(ref p) = pipeline {
+                                        if let Ok(Some(photo)) =
+                                            photo_db::get_by_path(&conn, &file_path)
+                                        {
+                                            p.enqueue(PipelineTask {
+                                                photo_id: photo.id,
+                                                file_path: file_path.clone(),
+                                                file_hash: hash,
+                                                priority: Priority::Low,
+                                                need_large: false,
+                                                need_xl: false,
+                                            });
+                                        }
+                                    }
+                                }
+                                Ok(false) => {
+                                    tracing::debug!("Watcher: file already indexed — {file_path}");
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "Watcher: reactivate failed for {file_path}: {e}"
+                                    );
+                                }
+                            }
                         }
                         Err(e) => {
                             tracing::error!("Watcher: insert failed for {file_path}: {e}");

@@ -437,6 +437,19 @@ pub fn soft_delete_folder(
     Ok(affected)
 }
 
+/// 文件重新出现时复活被 watcher 标记为缺失的照片。
+///
+/// 只处理 `deleted_at IS NULL` 的行（用户主动删除的照片有 deleted_at，
+/// 不能因为文件还在磁盘上就悄悄回到图库）。
+pub fn reactivate_missing(conn: &Connection, file_path: &str) -> Result<bool> {
+    let affected = conn.execute(
+        "UPDATE photos SET is_deleted = 0 \
+         WHERE file_path = ?1 AND is_deleted = 1 AND deleted_at IS NULL",
+        rusqlite::params![file_path],
+    )?;
+    Ok(affected > 0)
+}
+
 pub fn soft_delete(conn: &Connection, ids: &[String]) -> Result<()> {
     if ids.is_empty() {
         return Ok(());
