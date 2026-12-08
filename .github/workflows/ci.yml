@@ -39,6 +39,13 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      # E-03：依赖安全审计。High/Critical 直接让 CI 失败——不加 `|| true`，
+      # 也不降级为 warning，否则这个检查就没有失败能力。
+      #
+      # 已知无法立即修复的上游漏洞记录在 .github/audit-allowlist.md，
+      # 每一条都必须写明影响范围与处理期限。
+      - name: Dependency security audit
+        run: pnpm audit --audit-level=high
 
       - name: Lint
         run: pnpm lint
