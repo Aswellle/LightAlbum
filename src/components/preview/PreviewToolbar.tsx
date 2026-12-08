@@ -186,7 +186,7 @@ export const PreviewToolbar = memo(function PreviewToolbar({ photoId }: PreviewT
   const currentIndex = usePreviewController((s) => s.index)
   const totalCount   = usePreviewController((s) => s.orderedIds.length)
 
-  const currentPhoto = usePhotoEntityStore((s) => s.byId[photoId] ?? null)
+  const currentPhoto = usePhotoEntityStore((s) => s.byId.get(photoId) ?? null)
 
   const queryClient = useQueryClient()
 
@@ -221,7 +221,7 @@ export const PreviewToolbar = memo(function PreviewToolbar({ photoId }: PreviewT
   const favMutation = useMutation({
     mutationFn: (fav: boolean) => api.photos.setFavorite(photoId, fav),
     onMutate: (fav) => {
-      const prev = usePhotoEntityStore.getState().byId[photoId]?.isFavorite
+      const prev = usePhotoEntityStore.getState().byId.get(photoId)?.isFavorite
       patchPhotoInStores(photoId, { isFavorite: fav })
       return { prev }
     },

@@ -71,7 +71,7 @@ describe('usePhotoCollection', () => {
 
     const key = buildCollectionKey(FILTER_A)
     const epochAfterFirstPage = useCollectionStore.getState().collections[key]?.epoch
-    expect(usePhotoEntityStore.getState().byId.a?.id).toBe('a')
+    expect(usePhotoEntityStore.getState().byId.get("a")?.id).toBe('a')
 
     act(() => result.current.loadMore())
 

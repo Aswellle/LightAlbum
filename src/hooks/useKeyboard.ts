@@ -59,7 +59,7 @@ export function useKeyboard(allIds: string[]) {
           e.preventDefault()
           const photoId = preview.photoId
           if (!photoId) return
-          const photo  = usePhotoEntityStore.getState().byId[photoId]
+          const photo  = usePhotoEntityStore.getState().byId.get(photoId)
           const newFav = !(photo?.isFavorite ?? false)
           api.photos.setFavorite(photoId, newFav)
             .then(() => {
@@ -163,7 +163,7 @@ export function useKeyboard(allIds: string[]) {
         if (ids.length === 0) break
 
         const byId     = usePhotoEntityStore.getState().byId
-        const allFaved = ids.every((id) => byId[id]?.isFavorite === true)
+        const allFaved = ids.every((id) => byId.get(id)?.isFavorite === true)
         const newFav   = !allFaved
 
         // 多选收藏走批量命令：后端只写一条 undo_log，Ctrl+Z 可整批回滚。

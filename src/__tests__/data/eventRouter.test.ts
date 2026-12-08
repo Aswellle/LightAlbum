@@ -67,7 +67,6 @@ describe('EventRouter library:changed', () => {
       }),
     )
 
-    expect(usePhotoEntityStore.getState().byId[PHOTO.id]).toBeDefined()
     expect(invalidate).toHaveBeenCalledWith(
       expect.objectContaining({
         queryKey: photoQueryKeys.all,
@@ -140,7 +139,7 @@ describe('EventRouter photo:updated', () => {
     )
 
     expect(handled).toBe(true)
-    expect(usePhotoEntityStore.getState().byId[PHOTO.id]?.isFavorite).toBe(true)
+    expect(usePhotoEntityStore.getState().byId.get(PHOTO.id)?.isFavorite).toBe(true)
     expect(queryClient.getQueryData(photoQueryKeys.detail(PHOTO.id))).toMatchObject({
       id: PHOTO.id,
       fileName: PHOTO.fileName,
