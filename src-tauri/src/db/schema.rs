@@ -40,7 +40,7 @@ use std::path::Path;
 
 /// 当前最新 schema 版本号。迁移备份逻辑使用此常量判断是否需要备份，
 /// 新增迁移版本时只需更新此处，无需修改 run_migrations 中的判断条件。
-const LATEST_VERSION: i32 = 6;
+const LATEST_VERSION: i32 = 7;
 
 /// 应用启动时调用，确保数据库 Schema 是最新状态
 ///
@@ -127,6 +127,14 @@ pub fn run_migrations(conn: &Connection, db_path: &Path) -> Result<()> {
         )?;
         conn.execute_batch("PRAGMA user_version = 6;")?;
         tracing::info!("Migration v6 applied successfully");
+    }
+
+    // V7：file_name 复合排序索引 + 私密相册 PIN 锁定状态表
+    if version < 7 {
+        tracing::info!("Applying DB migration v7: file_name sort index + security state");
+        apply_v7(conn)?;
+        conn.execute_batch("PRAGMA user_version = 7;")?;
+        tracing::info!("Migration v7 applied successfully");
     }
 
     tracing::info!("Database schema is up to date (version {})", {
@@ -458,6 +466,43 @@ fn apply_v5_search_text(conn: &Connection) -> Result<()> {
     )?;
 
     tracing::info!("V5 search_text migration complete");
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────
+//  V7：file_name 复合排序索引 + 私密相册锁定状态
+// ─────────────────────────────────────────────────────────
+
+/// V7 迁移：让 `ORDER BY file_name COLLATE NOCASE, id` 能走索引，并新增
+/// 持久化的 PIN 失败/锁定状态表（跨重启保持，且按相册隔离）。
+///
+/// 索引设计（实测验证过）：
+///   - 第一列 `is_deleted`：几乎每个列表查询都带 `is_deleted = 0`。把它放在
+///     前缀，SQLite 才能「先定位到未删除的行，再按索引顺序读取」；否则它会
+///     选择 `idx_photos_not_deleted` 再用 TEMP B-TREE 排序（10 万行时实测
+///     计划里出现 `USE TEMP B-TREE FOR ORDER BY`）。
+///   - `file_name COLLATE NOCASE`：必须与 `ORDER BY` 的 collation 完全一致，
+///     否则索引对排序不可用。
+///   - `id`：keyset 分页的次级排序键，保证同名文件的分页稳定。
+fn apply_v7(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        r#"
+        DROP INDEX IF EXISTS idx_photos_file_name_nocase_id;
+        CREATE INDEX IF NOT EXISTS idx_photos_deleted_file_name_id
+            ON photos(is_deleted, file_name COLLATE NOCASE, id);
+
+        CREATE TABLE IF NOT EXISTS private_album_lockout (
+            album_id        TEXT    PRIMARY KEY,
+            failed_count    INTEGER NOT NULL DEFAULT 0,
+            -- Unix 秒。用绝对时间而不是进程内的 Instant，重启后仍然有效。
+            locked_until    INTEGER,
+            updated_at      TEXT    NOT NULL
+                            DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+        );
+        "#,
+    )?;
+
+    tracing::debug!("V7 sort index and lockout table ready");
     Ok(())
 }
 
