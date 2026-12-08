@@ -29,7 +29,11 @@ use tauri::State;
 //  thumbnail_get_path
 // ─────────────────────────────────────────────────────────
 
-/// 获取缩略图磁盘路径（前端通过 convertFileSrc 转为可用 URL）
+/// 获取缩略图的**可加载 URL**（`la-photo://` 能力 URL）。
+///
+/// S-01：返回的 URL 不再是磁盘路径 + `convertFileSrc`，而是绑定
+/// photo_id / 尺寸 / 过期时间的资源能力。前端可以直接放进 `<img src>`，
+/// 但无法从 URL 推断任何文件路径，也无法通过改 URL 读取别的照片。
 ///
 /// 若缩略图尚未生成，返回 null（前端显示骨架屏，等待 thumb:ready 事件）。
 /// 不返回 Error，避免大量"未就绪"情况让前端 TanStack Query 重试。
@@ -48,8 +52,8 @@ pub async fn thumbnail_get_path(
     state: State<'_, AppState>,
 ) -> Result<Option<String>, AppError> {
     // 单次 conn() 完成授权校验与所有 DB 操作，避免多次取连接压垮 pool。
-    // SEC-H3: 缩略图路径会暴露私密相册照片的内容，必须先校验相册令牌。
-    let (stored, file_hash, file_path) = {
+    // SEC-H3: 缩略图会暴露私密相册照片的内容，必须先校验相册令牌。
+    let (file_hash, file_path, private_album) = {
         let conn = state.conn()?;
         crate::auth::access::ensure_photo_access(
             &conn,
@@ -57,49 +61,21 @@ pub async fn thumbnail_get_path(
             &photo_id,
             session_token.as_deref(),
         )?;
-        let photo = crate::db::photo::get_by_id(&conn, &photo_id)?;
-        match photo {
+        let photo = match crate::db::photo::get_by_id(&conn, &photo_id)? {
             None => return Ok(None),
-            Some(p) => {
-                let stored = match size {
-                    ThumbSize::S => p.thumbnail_s,
-                    ThumbSize::M => p.thumbnail_m,
-                    ThumbSize::L => p.thumbnail_l,
-                    // XL 只存在磁盘（按 hash 定位），不写 DB 列
-                    ThumbSize::Xl => None,
-                };
-                (stored, p.file_hash, p.file_path)
-            }
-        }
+            Some(p) => p,
+        };
+        let private_album = crate::photo_asset::private_album_of(&conn, &photo_id);
+        (photo.file_hash, photo.file_path, private_album)
     };
 
-    // 1. DB 记录存在且文件在磁盘 → 直接返回（最快路径）
-    if let Some(ref p) = stored {
-        if std::path::Path::new(p).exists() {
-            return Ok(stored);
-        }
+    if file_hash.is_empty() {
+        return Ok(None);
     }
 
-    // 2. DB 记录不存在或文件已删除 → 从 hash 推算磁盘路径
-    if !file_hash.is_empty() {
-        let disk_path = thumbnail::thumb_path(&state.thumb_dir, &file_hash, size);
-        if disk_path.exists() {
-            let path_str = disk_path.to_string_lossy().to_string();
-            // XL 不落 DB；S/M/L 补充 DB 记录（懒更新）— 复用同一次 conn()
-            if size != ThumbSize::Xl {
-                let conn = state.conn()?;
-                let (s, m, l) = match size {
-                    ThumbSize::S => (Some(path_str.as_str()), None, None),
-                    ThumbSize::M => (None, Some(path_str.as_str()), None),
-                    ThumbSize::L => (None, None, Some(path_str.as_str())),
-                    ThumbSize::Xl => (None, None, None),
-                };
-                let _ = crate::db::photo::update_thumbnails(&conn, &photo_id, s, m, l);
-            }
-            return Ok(Some(path_str));
-        }
-
-        // 3. 缩略图确实不存在 → 加入高优先级队列触发生成
+    let disk_path = thumbnail::thumb_path(&state.thumb_dir, &file_hash, size);
+    if !disk_path.exists() {
+        // 缩略图确实不存在 → 加入高优先级队列触发生成
         if !file_path.is_empty() {
             let pipeline_opt = {
                 let lock = state.pipeline.lock().unwrap();
@@ -108,17 +84,70 @@ pub async fn thumbnail_get_path(
             if let Some(pipeline) = pipeline_opt {
                 pipeline.enqueue(PipelineTask {
                     photo_id: photo_id.clone(),
-                    file_path: file_path.clone(),
-                    file_hash: file_hash.clone(),
+                    file_path,
+                    file_hash,
                     priority: Priority::High,
                     need_large: matches!(size, ThumbSize::L),
                     need_xl: matches!(size, ThumbSize::Xl),
                 });
             }
         }
+        return Ok(None);
     }
 
-    Ok(None)
+    // S/M/L 懒更新 DB 列（XL 只落盘不入库）。
+    if size != ThumbSize::Xl {
+        if let Ok(conn) = state.conn() {
+            let path_str = disk_path.to_string_lossy().to_string();
+            let (s, m, l) = match size {
+                ThumbSize::S => (Some(path_str.as_str()), None, None),
+                ThumbSize::M => (None, Some(path_str.as_str()), None),
+                ThumbSize::L => (None, None, Some(path_str.as_str())),
+                ThumbSize::Xl => (None, None, None),
+            };
+            let _ = crate::db::photo::update_thumbnails(&conn, &photo_id, s, m, l);
+        }
+    }
+
+    let kind = match size {
+        ThumbSize::S => crate::photo_asset::AssetKind::ThumbS,
+        ThumbSize::M => crate::photo_asset::AssetKind::ThumbM,
+        ThumbSize::L => crate::photo_asset::AssetKind::ThumbL,
+        ThumbSize::Xl => crate::photo_asset::AssetKind::ThumbXl,
+    };
+    Ok(Some(crate::photo_asset::issue_url(
+        &state,
+        &photo_id,
+        kind,
+        private_album,
+        session_token,
+    )))
+}
+
+/// S-01：为原图签发资源能力 URL（预览放大到 1:1 时使用）。
+///
+/// 私密相册照片需要携带绑定该相册的会话令牌；公开照片不需要。
+#[tauri::command]
+pub async fn photo_asset_url(
+    photo_id: String,
+    session_token: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<String, AppError> {
+    let conn = state.conn()?;
+    crate::auth::access::ensure_photo_access(
+        &conn,
+        state.hmac_secret.as_slice(),
+        &photo_id,
+        session_token.as_deref(),
+    )?;
+    let private_album = crate::photo_asset::private_album_of(&conn, &photo_id);
+    Ok(crate::photo_asset::issue_url(
+        &state,
+        &photo_id,
+        crate::photo_asset::AssetKind::Original,
+        private_album,
+        session_token,
+    ))
 }
 
 // ─────────────────────────────────────────────────────────

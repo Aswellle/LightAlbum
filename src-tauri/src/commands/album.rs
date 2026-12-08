@@ -38,7 +38,12 @@ const MAX_LOCKOUT_SECS: u64 = 300;
 #[tauri::command]
 pub async fn albums_list(state: State<'_, AppState>) -> Result<Vec<AlbumSummary>, AppError> {
     // 侧边栏：排除私密相册，避免泄漏存在
-    state.albums.list_summaries()
+    let mut summaries = state.albums.list_summaries()?;
+    // S-01：封面缩略图改为资源能力 URL（不再暴露磁盘路径）。
+    for s in summaries.iter_mut() {
+        s.cover_thumbnail = cover_asset_url(&state, s.cover_photo_id.as_deref());
+    }
+    Ok(summaries)
 }
 
 /// 列出所有相册含私密（管理/私密相册入口用）
@@ -50,10 +55,34 @@ pub async fn albums_list_all(state: State<'_, AppState>) -> Result<Vec<AlbumSumm
     for s in summaries.iter_mut() {
         if s.is_private {
             s.cover_thumbnail = None;
+            s.cover_photo_id = None;
             s.photo_count = 0;
+        } else {
+            s.cover_thumbnail = cover_asset_url(&state, s.cover_photo_id.as_deref());
         }
     }
     Ok(summaries)
+}
+
+/// 为相册封面签发缩略图能力 URL。
+///
+/// 封面永远来自公开相册（私密相册的封面在锁定状态下已被清空），因此不需要
+/// 绑定会话令牌；若某张照片同时属于私密相册，`private_album_of` 会返回相册
+/// ID，但这里没有会话可绑定，故直接返回 `None`——宁可显示占位图，也不签发
+/// 一个未绑定会话的私密能力。
+fn cover_asset_url(state: &AppState, photo_id: Option<&str>) -> Option<String> {
+    let photo_id = photo_id?;
+    let conn = state.conn().ok()?;
+    if crate::photo_asset::private_album_of(&conn, photo_id).is_some() {
+        return None;
+    }
+    Some(crate::photo_asset::issue_url(
+        state,
+        photo_id,
+        crate::photo_asset::AssetKind::ThumbM,
+        None,
+        None,
+    ))
 }
 
 /// Fetch a single album's full record by ID. Returns `ALBUM_NOT_FOUND` if absent.
@@ -81,7 +110,27 @@ pub async fn albums_get(
             album.cover_photo_id = None;
             album.cover_thumbnail = None;
             album.photo_count = 0;
+            return Ok(album);
         }
+    }
+
+    // S-01：封面缩略图改为资源能力 URL；私密相册封面绑定当前会话。
+    if let Some(ref cover_id) = album.cover_photo_id {
+        let private_album = if album.is_private {
+            Some(album.id.clone())
+        } else {
+            let conn = state.conn()?;
+            crate::photo_asset::private_album_of(&conn, cover_id)
+        };
+        album.cover_thumbnail = Some(crate::photo_asset::issue_url(
+            &state,
+            cover_id,
+            crate::photo_asset::AssetKind::ThumbM,
+            private_album,
+            session_token.clone(),
+        ));
+    } else {
+        album.cover_thumbnail = None;
     }
 
     Ok(album)

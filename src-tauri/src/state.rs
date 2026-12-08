@@ -146,6 +146,9 @@ pub struct AppState {
     /// 图库数据版本。任何会改变照片集合/元数据的批次完成后 +1；
     /// 事件信封携带该值，前端据此检测丢失的事件（revision gap）。
     pub(crate) revision: Arc<AtomicU64>,
+
+    /// S-01：`la-photo://` 协议的能力令牌表（进程内，重启即清空）。
+    pub photo_assets: crate::photo_asset::CapabilityStore,
 }
 
 impl AppState {
@@ -232,6 +235,7 @@ impl AppState {
             failed_attempts: Arc::new(Mutex::new(std::collections::HashMap::new())),
             hmac_secret,
             revision: Arc::new(AtomicU64::new(0)),
+            photo_assets: crate::photo_asset::CapabilityStore::new(),
         })
     }
 

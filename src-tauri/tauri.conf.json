@@ -27,7 +27,7 @@
       "csp": {
         "default-src": "'self'",
         "connect-src": "ipc: http://ipc.localhost",
-        "img-src": "'self' asset: http://asset.localhost https://asset.localhost blob: data:",
+        "img-src": "'self' asset: http://asset.localhost https://asset.localhost la-photo: http://la-photo.localhost https://la-photo.localhost blob: data:",
         "style-src": "'self' 'unsafe-inline'",
         "script-src": "'self'",
         "font-src": "'self' data:",

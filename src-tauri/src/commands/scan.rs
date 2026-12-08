@@ -130,21 +130,10 @@ pub async fn import_scan(
     // F-03：向 watcher 动态注册新文件夹
     state.register_watch(&folder);
 
-    // 新增图库根目录立即获得 asset 协议访问权，无需等待下次启动。
-    crate::asset_scope::allow_folder(&app, &folder);
+    // S-01：不再为图库根目录做 asset 协议授权——照片走 la-photo:// 的
+    // 资源能力 URL，与文件系统路径无关。
 
     let task_id = Uuid::new_v4().to_string();
-
-    {
-        let mut status = state.scan_status.lock().unwrap();
-        *status = ScanStatus {
-            is_scanning: true,
-            total: 0,
-            done: 0,
-            new_photos: 0,
-            progress: None,
-        };
-    }
 
     let _ = app.emit(
         "scan:started",
