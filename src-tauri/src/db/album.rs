@@ -402,15 +402,21 @@ pub fn list_photos(
             ) \
         )";
 
-    let total: i64 = conn.query_row(
-        &format!(
-            "SELECT COUNT(*) FROM album_photos ap \
-             INNER JOIN photos p ON p.id = ap.photo_id \
-             WHERE ap.album_id = ?1 AND p.is_deleted = 0 {privacy_clause}"
-        ),
-        params![album_id],
-        |row| row.get(0),
-    )?;
+    // 只有首页需要精确总数（前端只读取 pages[0].total）；翻页时跳过统计，
+    // 避免滚动过程中反复扫描整个相册。
+    let total: i64 = if cursor.is_some() {
+        0
+    } else {
+        conn.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM album_photos ap \
+                 INNER JOIN photos p ON p.id = ap.photo_id \
+                 WHERE ap.album_id = ?1 AND p.is_deleted = 0 {privacy_clause}"
+            ),
+            params![album_id],
+            |row| row.get(0),
+        )?
+    };
 
     let sql = format!(
         "SELECT {PHOTO_THUMB_SELECT} FROM photos p \
