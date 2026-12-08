@@ -70,19 +70,6 @@ Adding or modifying a Tauri command requires **two changes in lockstep**:
 
 Skipping either half causes a runtime panic (Rust side) or TypeScript type error (frontend side).
 
-## Architecture Decisions
-
-Key decisions are documented in `docs/decisions/`:
-
-| ADR | Topic |
-|-----|-------|
-| [ADR-001](docs/decisions/ADR-001-stale-time-infinity.md) | `staleTime: Infinity` — use `resetQueries` not `invalidateQueries` |
-| [ADR-002](docs/decisions/ADR-002-dual-state-management.md) | Zustand + TanStack Query dual-state pattern |
-| [ADR-003](docs/decisions/ADR-003-sharp-sidecar.md) | Sharp sidecar for HEIC/RAW thumbnail decoding |
-| [ADR-004](docs/decisions/ADR-004-private-album-security.md) | Private album bcrypt + rate-limiting security model |
-
-Read these before making architectural changes. For significant new decisions, add an ADR.
-
 ## Release Process
 
 See [docs/RELEASE.md](docs/RELEASE.md) for versioning, code signing, and publishing instructions.
