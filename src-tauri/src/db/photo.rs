@@ -678,6 +678,17 @@ pub fn query_paged(
         Some("imported_at") => "imported_at",
         _ => "created_at",
     };
+    // file_name 排序必须大小写不敏感，并且与 V7 复合索引
+    // `idx_photos_file_name_nocase_id (file_name COLLATE NOCASE, id)` 的
+    // collation 完全一致，否则 SQLite 无法用索引消除排序。
+    //
+    // ORDER BY、游标比较、索引三者必须使用同一个 collation：只改其中一处会让
+    // keyset 分页与排序顺序不一致，翻页时出现重复或漏项。
+    let sort_expr = if sort_col == "file_name" {
+        "file_name COLLATE NOCASE"
+    } else {
+        sort_col
+    };
     let order = if filter.sort_asc { "ASC" } else { "DESC" };
     let cmp_dir = if filter.sort_asc { ">" } else { "<" };
     let cmp_eq_id = if filter.sort_asc { ">" } else { "<" };
@@ -791,8 +802,8 @@ pub fn query_paged(
             bind.push(Box::new(cid.to_string()));
             let id_idx = bind.len();
             format!(
-                "AND (p.{sort_col} {cmp_dir} ?{val_idx} \
-                 OR (p.{sort_col} = ?{val_idx} AND p.id {cmp_eq_id} ?{id_idx}))"
+                "AND (p.{sort_expr} {cmp_dir} ?{val_idx} \
+                 OR (p.{sort_expr} = ?{val_idx} AND p.id {cmp_eq_id} ?{id_idx}))"
             )
         } else {
             String::new()
@@ -831,7 +842,7 @@ pub fn query_paged(
          {join_clause} \
          {where_base} \
          {cursor_clause} \
-         ORDER BY p.{sort_col} {order}, p.id {order} \
+         ORDER BY p.{sort_expr} {order}, p.id {order} \
          LIMIT ?{}",
         bind.len() + 1
     );
