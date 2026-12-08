@@ -627,6 +627,34 @@ pub fn list_folder_index(
     Ok(rows)
 }
 
+/// 把一批文件路径解析成 (id, file_path, is_deleted)。
+///
+/// P-02：扫描与 watcher 事件带的是路径，前端需要 photo_id 才能做局部
+/// 实体更新。一次 `IN (...)` 完成，避免逐条查询占满连接池。
+pub fn resolve_paths(
+    conn: &Connection,
+    paths: &[String],
+) -> Result<Vec<crate::commands::photo::PhotoPathRef>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = (1..=paths.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql =
+        format!("SELECT id, file_path, is_deleted FROM photos WHERE file_path IN ({placeholders})");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(paths.iter()), |row| {
+        Ok(crate::commands::photo::PhotoPathRef {
+            id: row.get(0)?,
+            file_path: row.get(1)?,
+            is_deleted: row.get::<_, i32>(2)? != 0,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 /// 文件从磁盘消失（watcher 触发）时标记为缺失。
 ///
 /// 与用户主动删除（soft_delete）的关键区别：**不设置 deleted_at**。

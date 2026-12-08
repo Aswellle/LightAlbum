@@ -358,6 +358,11 @@ pub fn suggestions(conn: &Connection, q: &str, limit: u32) -> Result<SearchSugge
 //  库统计（状态栏 / 信息面板）
 // ─────────────────────────────────────────────────────────
 
+/// 图库统计的聚合查询。
+///
+/// P-01：这是全表扫描最集中的地方——7 条独立聚合，10 万行图库上单次
+/// 约 60–120 ms。结果由 `stats_cache` 按 revision 缓存，同一 revision 下
+/// 不再重复执行。
 pub fn library_stats(conn: &Connection) -> Result<LibraryStats> {
     let excl = private_exclusion(conn);
     // 基础计数（排除私密相册照片，避免统计信息泄漏其数量/体积）

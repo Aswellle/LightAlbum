@@ -160,6 +160,9 @@ pub struct AppState {
 
     /// S-02：原生目录选择签发的一次性授权凭证。
     pub folder_grants: crate::folder_grant::FolderGrants,
+
+    /// P-01：图库统计按 revision 缓存（全表聚合，同一 revision 只算一次）。
+    pub stats_cache: crate::db::stats_cache::StatsCache,
 }
 
 impl AppState {
@@ -248,6 +251,7 @@ impl AppState {
             revision: Arc::new(AtomicU64::new(0)),
             photo_assets: crate::photo_asset::CapabilityStore::new(),
             folder_grants: crate::folder_grant::FolderGrants::new(),
+            stats_cache: crate::db::stats_cache::StatsCache::new(),
         })
     }
 

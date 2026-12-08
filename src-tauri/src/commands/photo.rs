@@ -514,9 +514,52 @@ pub async fn search_suggestions(
 
 /// Return aggregate library statistics: total photo count, favorites count,
 /// per-month breakdown, and storage size. Used by the sidebar stats widget.
+///
+/// P-01：按当前图库 revision 缓存。7 条全表聚合在 10 万行图库上每次约
+/// 60–120 ms，而同一 revision 下结果不会变化——扫描/写入推进 revision 后
+/// 缓存自然失效。
 #[tauri::command]
 pub async fn search_stats(state: State<'_, AppState>) -> Result<LibraryStats, AppError> {
-    state.photos.search_stats()
+    let revision = state.current_revision();
+    state
+        .stats_cache
+        .get_or_compute(revision, || state.photos.search_stats())
+}
+
+/// 把文件路径解析成照片记录（供 `library:changed` 做局部更新）。
+///
+/// P-02：扫描与 watcher 的 `library:changed` 事件携带的是**文件路径**，
+/// 而前端实体/集合都以 photo_id 为键。以前前端无法建立这个映射，只能
+/// 把所有已加载分页整体失效重取——深度滚动后一次事件就会触发几十次
+/// 请求。这里提供一次批量解析，让前端能做精确的实体更新。
+///
+/// 单次上限 2000 条：超出时前端应退化为整表刷新（事件量本身已经很大，
+/// 逐个解析不再划算）。
+#[tauri::command]
+pub async fn photos_resolve_paths(
+    paths: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<PhotoPathRef>, AppError> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    if paths.len() > 2000 {
+        return Err(AppError::InvalidArgument(
+            "Batch size exceeds limit of 2000".into(),
+        ));
+    }
+    let conn = state.conn()?;
+    crate::db::photo::resolve_paths(&conn, &paths)
+}
+
+/// 路径解析结果：只含局部更新所需的最小字段。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhotoPathRef {
+    pub id: String,
+    pub file_path: String,
+    /// 该行是否已被标记删除（回收站或 watcher 缺失）。
+    pub is_deleted: bool,
 }
 
 #[cfg(test)]
