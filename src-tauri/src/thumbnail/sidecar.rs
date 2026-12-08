@@ -55,7 +55,42 @@ fn wait_for_response(rx: &Receiver<String>, timeout: Duration) -> ResponseWait {
     }
 }
 
-/// 递归复制目录（sharp/build/Release、sharp/vendor/lib 都是多层目录）。
+/// 暂存目录里的 sharp 布局是否与源目录一致。
+///
+/// 只比较「是否存在版本化的 vendor 子目录」这一条：这正是 sharp.node 的
+/// RPATH 依赖的层级。旧版本把 vendor 拍平成 `vendor/lib`，这样的暂存目录
+/// 必须被判定为过期并重拷。
+fn sharp_layout_matches(src: &Path, staged: &Path) -> bool {
+    if !staged.is_dir() {
+        return false;
+    }
+    // 源里有版本化 vendor，暂存里也必须有；反之亦然。
+    has_versioned_vendor(src) == has_versioned_vendor(staged)
+        && staged.join("build").join("Release").is_dir()
+}
+
+/// `sharp/vendor/<vips>/<platform>/lib` 是否存在。
+fn has_versioned_vendor(sharp_dir: &Path) -> bool {
+    let Ok(versions) = fs::read_dir(sharp_dir.join("vendor")) else {
+        return false;
+    };
+    for version in versions.flatten() {
+        if !version.path().is_dir() {
+            continue;
+        }
+        let Ok(platforms) = fs::read_dir(version.path()) else {
+            continue;
+        };
+        for platform in platforms.flatten() {
+            if platform.path().join("lib").is_dir() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 递归复制目录（sharp/build/Release、sharp/vendor/<vips>/<platform>/ 都是多层目录）。
 fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst)
         .map_err(|e| AppError::Sidecar(format!("Failed to create {}: {e}", dst.display())))?;
@@ -338,7 +373,11 @@ impl SidecarHandle {
 
         let src_len = fs::metadata(bin_path).map(|m| m.len()).unwrap_or(0);
         let staged_len = fs::metadata(&staged_bin).map(|m| m.len()).unwrap_or(0);
-        let needs_copy = staged_len != src_len || !staged_sharp.is_dir();
+        // 除了二进制大小，还要确认暂存目录里的 sharp 布局与源一致。
+        // 旧版本把 vendor 拍平到 `vendor/lib`，这类暂存目录即使二进制没变
+        // 也必须重拷，否则升级后的用户会一直带着一个 Linux/macOS 上必然
+        // 崩溃的运行时（原生模块的 RPATH 指向 vendor/<vips>/<plat>/lib）。
+        let needs_copy = staged_len != src_len || !sharp_layout_matches(&sharp_src, &staged_sharp);
 
         if needs_copy {
             let _ = fs::remove_file(&staged_bin);
@@ -590,5 +629,43 @@ mod tests {
         // 第二次解析复用暂存目录，不重复复制。
         let run_path_again = handle.resolve_runtime(&bin).unwrap();
         assert_eq!(run_path, run_path_again);
+    }
+
+    #[test]
+    fn versioned_vendor_layout_is_detected() {
+        let root = tempfile::tempdir().unwrap();
+        let sharp_dir = root.path().join("sharp");
+        fs::create_dir_all(sharp_dir.join("vendor/8.14.5/linux-x64/lib")).unwrap();
+        fs::create_dir_all(sharp_dir.join("build/Release")).unwrap();
+
+        assert!(has_versioned_vendor(&sharp_dir));
+
+        // 拍平布局（旧版本产物）不算版本化布局。
+        let flat = root.path().join("flat");
+        fs::create_dir_all(flat.join("vendor/lib")).unwrap();
+        fs::create_dir_all(flat.join("build/Release")).unwrap();
+        assert!(!has_versioned_vendor(&flat));
+    }
+
+    #[test]
+    fn flattened_vendor_layout_forces_a_restage() {
+        // 源是版本化布局，暂存目录是旧版本拍平出来的：必须判定为不一致，
+        // 否则升级后的用户会一直带着一个 Linux/macOS 上必然崩溃的运行时。
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("src");
+        fs::create_dir_all(src.join("vendor/8.14.5/linux-x64/lib")).unwrap();
+        fs::create_dir_all(src.join("build/Release")).unwrap();
+
+        let staged = root.path().join("staged");
+        fs::create_dir_all(staged.join("vendor/lib")).unwrap();
+        fs::create_dir_all(staged.join("build/Release")).unwrap();
+
+        assert!(!sharp_layout_matches(&src, &staged));
+
+        // 布局一致时才复用。
+        let staged_ok = root.path().join("staged-ok");
+        fs::create_dir_all(staged_ok.join("vendor/8.14.5/linux-x64/lib")).unwrap();
+        fs::create_dir_all(staged_ok.join("build/Release")).unwrap();
+        assert!(sharp_layout_matches(&src, &staged_ok));
     }
 }

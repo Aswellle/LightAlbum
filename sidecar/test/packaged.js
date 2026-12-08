@@ -71,6 +71,9 @@ class Client {
   constructor(proc) {
     this.proc = proc
     this.pending = []
+    this.stderr = ''
+    this.exited = null
+
     this.rl = readline.createInterface({ input: proc.stdout, terminal: false })
     this.rl.on('line', (line) => {
       const [resolve] = this.pending.shift() || []
@@ -81,14 +84,53 @@ class Client {
         resolve({ ok: false, error: `Invalid JSON: ${line.slice(0, 120)}` })
       }
     })
+
+    // 收集 stderr：sharp 加载失败等致命错误只写 stderr，stdout 一行都不会有。
+    // 早先这里直接 resume() 丢弃，于是「进程崩了」和「进程卡住」在测试里
+    // 表现完全相同——都只是 ping 超时，无法定位。
+    proc.stderr.setEncoding('utf8')
+    proc.stderr.on('data', (chunk) => {
+      this.stderr += chunk
+      if (this.stderr.length > 20_000) this.stderr = this.stderr.slice(-20_000)
+    })
+
+    proc.on('error', (err) => {
+      // spawn 本身失败（权限、缺少动态加载器）时不会触发 exit。
+      this.exited = { code: null, signal: null }
+      const pending = this.pending
+      this.pending = []
+      for (const [, reject] of pending) {
+        reject(this.diagnose(`failed to start: ${err.message}`))
+      }
+    })
+
+    proc.on('exit', (code, signal) => {
+      this.exited = { code, signal }
+      // 进程已退出，挂起的请求不会再有响应，立即失败而不是等满 30 秒。
+      const pending = this.pending
+      this.pending = []
+      for (const [, reject] of pending) {
+        reject(this.diagnose(`exited before replying (code=${code} signal=${signal})`))
+      }
+    })
+  }
+
+  /** 把子进程的真实死因拼进错误信息，让 CI 日志能直接指出问题。 */
+  diagnose(reason) {
+    const tail = this.stderr.trim()
+    if (!tail) return new Error(`sidecar ${reason}; stderr was empty`)
+    return new Error(`sidecar ${reason}\n--- sidecar stderr ---\n${tail}\n----------------------`)
   }
 
   send(req) {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        reject(new Error(`timeout waiting for reply to ${req.cmd}`))
+        reject(this.diagnose(`timeout waiting for reply to ${req.cmd}`))
       }, 30_000)
-      this.pending.push([(v) => { clearTimeout(timer); resolve(v) }])
+      this.pending.push([
+        (v) => { clearTimeout(timer); resolve(v) },
+        (e) => { clearTimeout(timer); reject(e) },
+      ])
       this.proc.stdin.write(`${JSON.stringify(req)}\n`)
     })
   }
@@ -102,11 +144,60 @@ class Client {
 function spawnBinary(bin) {
   const proc = spawn(bin, [], {
     stdio: ['pipe', 'pipe', 'pipe'],
-    env: { ...process.env, SIDECAR_LOG: 'error' },
+    // info 级别：启动日志与加载失败都留在 stderr 里供诊断。
+    env: { ...process.env, SIDECAR_LOG: 'info' },
   })
-  // stderr 是日志，不是协议；读掉它避免管道缓冲写满导致子进程阻塞。
-  proc.stderr.resume()
   return new Client(proc)
+}
+
+/**
+ * 校验 binaries/sharp 的目录层级与 sharp.node 的 RPATH 约定一致。
+ *
+ * 这是打包产物的静态契约：即使当前平台的加载器恰好不受影响（Windows），
+ * 布局错了也必须让测试失败，否则同一份脚本在 Linux/macOS 上必崩。
+ */
+function checkSharpLayout() {
+  const sharpDir = path.join(BIN_DIR, 'sharp')
+  const releaseDir = path.join(sharpDir, 'build', 'Release')
+
+  if (!fs.existsSync(releaseDir)) {
+    fail('sharp native module staged', `${releaseDir} not found`)
+    return
+  }
+  const natives = fs.readdirSync(releaseDir).filter((f) => f.endsWith('.node'))
+  if (natives.length === 0) {
+    fail('sharp native module staged', `no .node file in ${releaseDir}`)
+    return
+  }
+  pass('sharp native module staged', natives.join(', '))
+
+  const vendorRoot = path.join(sharpDir, 'vendor')
+  if (!fs.existsSync(vendorRoot)) {
+    fail('sharp vendor layout keeps the versioned path', `${vendorRoot} not found`)
+    return
+  }
+
+  // 期望：vendor/<vipsVersion>/<platformAndArch>/lib
+  const layouts = []
+  for (const version of fs.readdirSync(vendorRoot, { withFileTypes: true })) {
+    if (!version.isDirectory()) continue
+    for (const plat of fs.readdirSync(path.join(vendorRoot, version.name), { withFileTypes: true })) {
+      if (!plat.isDirectory()) continue
+      const libDir = path.join(vendorRoot, version.name, plat.name, 'lib')
+      if (fs.existsSync(libDir)) layouts.push(`${version.name}/${plat.name}`)
+    }
+  }
+
+  if (layouts.length === 0) {
+    // 明确指出拍平布局的危害，而不是只说「没找到」。
+    fail(
+      'sharp vendor layout keeps the versioned path',
+      `expected vendor/<vips>/<platform>/lib under ${vendorRoot} — ` +
+        `a flattened vendor/lib breaks sharp.node's RPATH on Linux/macOS`,
+    )
+    return
+  }
+  pass('sharp vendor layout keeps the versioned path', layouts.join(', '))
 }
 
 async function main() {
@@ -130,6 +221,13 @@ async function main() {
     return
   }
   pass('packaged binary exists', `${(stat.size / 1024 / 1024).toFixed(1)} MB`)
+
+  // ── sharp 运行时布局 ──
+  // sharp.node 的 RPATH 是 `$ORIGIN/../../vendor/<vips>/<plat>/lib`，
+  // 因此暂存目录里必须保留版本化层级；拍平成 vendor/lib 会让 Linux/macOS
+  // 在 require 阶段就崩溃（Windows 因为加载器查模块同目录而侥幸不受影响）。
+  // 在这里断言，可以让「布局被改坏」在 ping 超时之前就以清晰理由失败。
+  checkSharpLayout()
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'la-packaged-'))
   const client = spawnBinary(bin)
