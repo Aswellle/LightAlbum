@@ -6,6 +6,8 @@ vi.mock('@/services/tauriIpc', () => ({
   api: {
     photos: {
       list: vi.fn().mockResolvedValue({ items: [], nextCursor: null, total: 0 }),
+      // P-02：library:changed 的路径解析；默认返回空映射（无匹配路径）
+      resolvePaths: vi.fn().mockResolvedValue([]),
     },
     folders: {
       pick: vi.fn().mockResolvedValue(null),
