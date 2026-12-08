@@ -41,8 +41,10 @@ pub async fn library_get_sync_state(
         [],
         |row| row.get(0),
     )?;
+    // D-04：回收站计数只统计用户主动删除的行（deleted_at 非空），
+    // 与 photos_list 的回收站筛选保持一致；watcher 标记缺失的照片不计入。
     let deleted_count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM photos p WHERE p.is_deleted = 1 \
+        "SELECT COUNT(*) FROM photos p WHERE p.is_deleted = 1 AND p.deleted_at IS NOT NULL \
          AND NOT EXISTS ( \
              SELECT 1 FROM album_photos ap \
              INNER JOIN albums a ON a.id = ap.album_id \

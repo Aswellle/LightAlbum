@@ -428,19 +428,11 @@ pub async fn photos_purge(
             session_token.as_deref(),
         )?;
     }
-    // Collect file paths + hashes before touching the DB; if purge fails we haven't deleted anything.
-    // BUGFIX: use get_batch (single IN(...) query) instead of a per-id get() loop — avoids up to
-    // 1000 serialized pool checkouts on a max-5 connection pool.
-    let purge_info: Vec<(String, String, String)> = state
-        .photos
-        .get_batch(&ids)?
-        .into_iter()
-        .map(|p| (p.id, p.file_path, p.file_hash))
-        .collect();
-    // DB deletion is atomic — abort here if it fails, leaving disk untouched
-    state.photos.purge(&ids)?;
+    // D-03：删除资格（is_deleted = 1）在数据库层校验，purge 返回真正被删除的
+    // 行。磁盘清理只针对这些行，未进入回收站的照片既不会被删记录，也不会被删原图。
+    let removed = state.photos.purge(&ids)?;
     // Best-effort file deletion now that the DB record is gone
-    for (photo_id, file_path, file_hash) in &purge_info {
+    for (photo_id, file_path, file_hash) in &removed {
         let path = std::path::Path::new(file_path.as_str());
         if path.exists() {
             if let Err(e) = std::fs::remove_file(path) {
@@ -448,6 +440,9 @@ pub async fn photos_purge(
             }
         }
         state.remove_thumbnails(photo_id, file_hash);
+    }
+    if removed.is_empty() {
+        return Ok(());
     }
     notify_library_changed(&app, &state);
     Ok(())
@@ -479,17 +474,14 @@ pub async fn photos_purge_data(
             session_token.as_deref(),
         )?;
     }
-    // BUGFIX: 同 photos_purge，清除记录后也要删缩略图文件，否则同样留下孤儿文件。
-    let purge_info: Vec<(String, String)> = state
-        .photos
-        .get_batch(&ids)?
-        .into_iter()
-        .map(|p| (p.id, p.file_hash))
-        .collect();
-    // purge() 只删除 DB 记录，不涉及原始文件系统
-    state.photos.purge(&ids)?;
-    for (photo_id, file_hash) in &purge_info {
+    // D-03：与 photos_purge 使用同一守卫——只有真正位于回收站的记录会被清除。
+    // purge() 只删除 DB 记录，不涉及原始文件系统。
+    let removed = state.photos.purge(&ids)?;
+    for (photo_id, _file_path, file_hash) in &removed {
         state.remove_thumbnails(photo_id, file_hash);
+    }
+    if removed.is_empty() {
+        return Ok(());
     }
     notify_library_changed(&app, &state);
     Ok(())

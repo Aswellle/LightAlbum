@@ -38,7 +38,8 @@ pub trait PhotoRepository: Send + Sync {
     fn set_rating(&self, id: &str, rating: i32) -> Result<()>;
     fn soft_delete(&self, ids: &[String]) -> Result<()>;
     fn restore(&self, ids: &[String]) -> Result<()>;
-    fn purge(&self, ids: &[String]) -> Result<()>;
+    /// 永久删除，仅作用于已进入回收站的行；返回实际删除的记录。
+    fn purge(&self, ids: &[String]) -> Result<Vec<(String, String, String)>>;
     fn insert_batch(&self, photos: &[NewPhoto]) -> Result<usize>;
     fn update_metadata(&self, file_path: &str, photo: &NewPhoto) -> Result<bool>;
     fn update_metadata_batch(&self, photos: &[NewPhoto]) -> Result<usize>;
@@ -189,7 +190,7 @@ impl PhotoRepository for SqlitePhotoRepository {
         crate::db::photo::restore(&conn, ids)
     }
 
-    fn purge(&self, ids: &[String]) -> Result<()> {
+    fn purge(&self, ids: &[String]) -> Result<Vec<(String, String, String)>> {
         let conn = self.conn()?;
         crate::db::photo::purge(&conn, ids)
     }
