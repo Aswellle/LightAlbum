@@ -119,11 +119,26 @@ function buildUserMessage(err: import('@/types/ipc').IpcError): string {
 export const api = {
 
   folders: {
-    pick: async (): Promise<string | null> => {
-      const selected = await openFileDialog({ directory: true, multiple: false, title: '选择照片文件夹' })
+    /**
+     * S-02：目录选择交给 Rust 的原生对话框，前端不再自行调用
+     * plugin-dialog —— 后端只接受「由它签发过凭证」的新路径。
+     */
+    pick: async (): Promise<{ path: string; grant: string } | null> => {
+      return ipc('import_pick_folder')
+    },
+    add:        (path: string, grant?: string) => ipc('import_scan', { path, grant }),
+    /**
+     * 导出目标目录。这不是图库导入，不涉及 `import_scan` 的路径授权，
+     * 仍由前端弹原生对话框选择（导出命令只在该目录下写新文件）。
+     */
+    pickDestination: async (): Promise<string | null> => {
+      const selected = await openFileDialog({
+        directory: true,
+        multiple: false,
+        title: '选择导出目录',
+      })
       return typeof selected === 'string' ? selected : null
     },
-    add:        (path: string) => ipc('import_scan', { path }),
     scanStatus: () => ipc('import_scan_status'),
     list:       () => ipc('folders_list'),
     remove:     (path: string, deletePhotos = false) => ipc('folders_remove', { path, deletePhotos }),

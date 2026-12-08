@@ -44,7 +44,10 @@ export interface LibrarySyncSnapshot {
 
 export interface IpcCommands {
   // ── 扫描 ──
-  import_scan:        (args: { path: string }) => ScanProgress
+  /** S-02：Rust 侧弹出原生目录选择框；取消返回 null */
+  import_pick_folder: () => { path: string; grant: string } | null
+  /** S-02：新路径必须携带 import_pick_folder 签发的 grant */
+  import_scan:        (args: { path: string; grant?: string }) => ScanProgress
   import_scan_status: () => { isScanning: boolean; progress: ScanProgress | null }
   folders_list:       () => WatchedFolder[]
   folders_remove:     (args: { path: string; deletePhotos?: boolean }) => void

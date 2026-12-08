@@ -23,6 +23,7 @@ pub mod auth;
 pub mod commands;
 pub mod db;
 pub mod error;
+pub mod folder_grant;
 pub mod metadata;
 pub mod photo_asset;
 pub mod query;
@@ -55,6 +56,7 @@ pub fn run() {
     builder
         .invoke_handler(tauri::generate_handler![
             // ── 扫描 ──────────────────────────────────────
+            commands::scan::import_pick_folder,
             commands::scan::import_scan,
             commands::scan::import_scan_status,
             commands::scan::folders_list,

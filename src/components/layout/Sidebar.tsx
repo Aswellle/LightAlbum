@@ -447,10 +447,10 @@ export function Sidebar() {
   }, [openCtxMenu, removeFolder])
 
   const handleAddFolder = useCallback(async () => {
-    const path = await api.folders.pick()
-    if (!path) return
+    const picked = await api.folders.pick()
+    if (!picked) return
     try {
-      await api.folders.add(path)
+      await api.folders.add(picked.path, picked.grant)
       queryClient.invalidateQueries({ queryKey: ['folders'] })
       toast.success('已开始扫描文件夹')
     } catch { /* error toast handled by ipc */ }

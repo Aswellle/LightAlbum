@@ -149,6 +149,9 @@ pub struct AppState {
 
     /// S-01：`la-photo://` 协议的能力令牌表（进程内，重启即清空）。
     pub photo_assets: crate::photo_asset::CapabilityStore,
+
+    /// S-02：原生目录选择签发的一次性授权凭证。
+    pub folder_grants: crate::folder_grant::FolderGrants,
 }
 
 impl AppState {
@@ -236,6 +239,7 @@ impl AppState {
             hmac_secret,
             revision: Arc::new(AtomicU64::new(0)),
             photo_assets: crate::photo_asset::CapabilityStore::new(),
+            folder_grants: crate::folder_grant::FolderGrants::new(),
         })
     }
 
@@ -856,6 +860,48 @@ pub struct ScanStatus {
     pub done: u64,
     pub new_photos: u64,
     pub progress: Option<serde_json::Value>,
+}
+
+/// 扫描任务的独占占用权（D-02）。
+///
+/// 扫描状态曾经是「先检查 is_scanning，释放锁，再做别的事，最后重新加锁
+/// 置位」——两个并发 `import_scan` 都能通过检查，同时启动两个后台扫描，
+/// 互相覆盖 ScanStatus 并重复写入同一批照片。
+///
+/// 现在把「检查 + 置位」放进同一个临界区，由这个 RAII 守卫持有占用权：
+/// 守卫析构时自动复位 `is_scanning`，因此扫描正常结束、提前 return、
+/// 线程 panic 都不会让状态永久卡在「扫描中」。
+pub struct ScanGuard {
+    status: Arc<Mutex<ScanStatus>>,
+}
+
+impl ScanGuard {
+    /// 原子地占用扫描槽位；已有扫描在进行时返回 `None`。
+    pub fn try_acquire(status: &Arc<Mutex<ScanStatus>>) -> Option<Self> {
+        let mut guard = status.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.is_scanning {
+            return None;
+        }
+        *guard = ScanStatus {
+            is_scanning: true,
+            ..ScanStatus::default()
+        };
+        Some(Self {
+            status: Arc::clone(status),
+        })
+    }
+
+    /// 更新进度字段（与占用权同一把锁，避免与释放竞争）。
+    pub fn status_handle(&self) -> &Arc<Mutex<ScanStatus>> {
+        &self.status
+    }
+}
+
+impl Drop for ScanGuard {
+    fn drop(&mut self) {
+        let mut guard = self.status.lock().unwrap_or_else(|p| p.into_inner());
+        guard.is_scanning = false;
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

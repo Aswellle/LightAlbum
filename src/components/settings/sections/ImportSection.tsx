@@ -320,9 +320,9 @@ export const ImportSection = memo(function ImportSection({
     if (addingFolder) return
     setAddingFolder(true)
     try {
-      const path = await api.folders.pick()
-      if (!path) return
-      await api.folders.add(path)
+      const picked = await api.folders.pick()
+      if (!picked) return
+      await api.folders.add(picked.path, picked.grant)
       queryClient.invalidateQueries({ queryKey: ['folders'] })
       queryClient.invalidateQueries({ queryKey: ['photos'] })
       toast.success(`已添加文件夹，正在扫描…`)

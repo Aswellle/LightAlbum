@@ -350,6 +350,23 @@ export async function installTauriStub(page: Page, options: StubOptions = {}): P
             case 'folders_list':
               if (delayMs) await sleep(delayMs)
               return []
+            // S-02：目录选择在 Rust 侧完成，返回路径 + 一次性凭证
+            case 'import_pick_folder':
+              return { path: 'C:\\e2e-library', grant: 'e2e-grant' }
+            case 'import_scan':
+              return {
+                taskId:        'e2e-task',
+                folder:        (args?.path as string) ?? '',
+                phase:         'discovering',
+                discovered:    0,
+                indexed:       0,
+                thumbnailsDone: 0,
+                errors:        0,
+                currentFile:   null,
+                speedPerSec:   0,
+                etaSeconds:    null,
+                percent:       0,
+              }
             case 'photo_tags_get':
             case 'photo_tags_list':
               return []
