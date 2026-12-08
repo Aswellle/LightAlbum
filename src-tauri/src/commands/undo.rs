@@ -15,7 +15,17 @@ pub async fn undo_last(
 ) -> Result<serde_json::Value, AppError> {
     let entry = state.undo.pop_last()?.ok_or_else(|| AppError::UndoEmpty)?;
 
-    let reversed = apply_undo(&state, &entry.action, &entry.payload).await?;
+    // 撤销失败时把记录放回日志，否则一次数据库/IO 抖动就会永久丢掉
+    // 用户的撤销机会。放回后仍是最新一条，可以直接重试。
+    let reversed = match apply_undo(&state, &entry.action, &entry.payload).await {
+        Ok(reversed) => reversed,
+        Err(e) => {
+            if let Err(restore_err) = state.undo.record(&entry.action, &entry.payload) {
+                tracing::warn!("Failed to restore undo entry after error: {restore_err}");
+            }
+            return Err(e);
+        }
+    };
 
     // 撤销会改变照片/相册数据，必须推进 revision 并通知前端。
     // 事件本身不携带路径（撤销可能涉及多张照片），前端据此整体刷新。

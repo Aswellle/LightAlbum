@@ -8,6 +8,7 @@
 
 use crate::error::{AppError, Result};
 use crate::state::DbPool;
+use rusqlite::OptionalExtension;
 use std::sync::Arc;
 
 // ─────────────────────────────────────────────────────────
@@ -74,14 +75,17 @@ impl UndoRepository for SqliteUndoRepository {
 
     /// Atomically fetch the most recent undo entry and delete it.
     /// Returns `None` when the log is empty.
+    ///
+    /// `DELETE ... RETURNING` makes the read and the delete one statement, so two
+    /// concurrent `undo_last` calls cannot both replay the same entry.
     fn pop_last(&self) -> Result<Option<UndoEntry>> {
         let conn = self.conn()?;
 
-        // Fetch the newest row.
         let row: Option<UndoEntry> = conn
             .query_row(
-                "SELECT id, action, payload, created_at \
-                 FROM undo_log ORDER BY id DESC LIMIT 1",
+                "DELETE FROM undo_log \
+                 WHERE id = (SELECT id FROM undo_log ORDER BY id DESC LIMIT 1) \
+                 RETURNING id, action, payload, created_at",
                 [],
                 |row| {
                     Ok(UndoEntry {
@@ -92,15 +96,7 @@ impl UndoRepository for SqliteUndoRepository {
                     })
                 },
             )
-            .ok();
-
-        // Delete it (only if it exists).
-        if let Some(ref entry) = row {
-            conn.execute(
-                "DELETE FROM undo_log WHERE id = ?1",
-                rusqlite::params![entry.id],
-            )?;
-        }
+            .optional()?;
 
         Ok(row)
     }
