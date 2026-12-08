@@ -57,6 +57,9 @@ export function useTheme(): void {
   const setPreloadThumbnails    = useUiStore((s) => s.setPreloadThumbnails)
   const initLayout   = useLayoutStore((s) => s.init)
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // 设置尚未加载完成时不得回写主题：挂载瞬间的默认值（system）会覆盖
+  // 用户已保存的偏好（磁盘较慢 / settings_get 被锁排队时确实会发生）。
+  const settingsLoadedRef = useRef(false)
 
   // ── 启动：从 AppSettings 恢复所有持久化偏好 ──
   useEffect(() => {
@@ -73,13 +76,16 @@ export function useTheme(): void {
         })
         // 预览与交互偏好
         setPreviewOnDoubleClick(settings.previewOnDoubleClick)
-        setAutoHidePreviewUi(settings.autoHidePreviewUI)
+        setAutoHidePreviewUi(settings.autoHidePreviewUi)
         setSidebarWidth(settings.sidebarWidth ?? 220)
         setConfirmBeforeDelete(settings.confirmBeforeDelete ?? true)
         setPreloadThumbnails(settings.preloadThumbnails ?? true)
       })
       .catch(() => {
         // 读取失败：使用默认值，不中断启动流程
+      })
+      .finally(() => {
+        settingsLoadedRef.current = true
       })
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -102,6 +108,7 @@ export function useTheme(): void {
 
   // ── 主题变化：debounce 持久化 ──
   useEffect(() => {
+    if (!settingsLoadedRef.current) return
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
     saveTimerRef.current = setTimeout(() => {
       api.settings.update({ theme }).catch(() => {})

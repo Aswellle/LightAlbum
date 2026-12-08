@@ -60,6 +60,8 @@ export function PhotoGrid() {
   const viewKey   = tagQuery.isTagSearch ? tagQuery.viewKey   : baseQuery.viewKey
   const loadMore  = tagQuery.isTagSearch ? tagQuery.loadMore : baseQuery.loadMore
   const hasMore   = tagQuery.isTagSearch ? tagQuery.hasMore  : baseQuery.hasMore
+  const error     = tagQuery.isTagSearch ? tagQuery.error    : baseQuery.error
+  const refresh   = tagQuery.isTagSearch ? tagQuery.refresh  : baseQuery.refresh
 
   // 空视图不播放骨架屏：用视图元数据（总数/收藏数/相册计数等）提前判断。
   const contentHint = useViewContentHint()
@@ -107,6 +109,9 @@ export function PhotoGrid() {
       removePhotosFromStores(ids)
       clearSelection()
       queryClient.invalidateQueries({ queryKey: ['photos'] })
+      queryClient.invalidateQueries({ queryKey: ['stats'] })
+      queryClient.invalidateQueries({ queryKey: ['folders'] })
+      queryClient.invalidateQueries({ queryKey: ['library', 'sync-state'] })
       toast.success(`已移入回收站`, {
         label:   '撤销',
         onClick: async () => {
@@ -138,6 +143,8 @@ export function PhotoGrid() {
         onLoadMore={loadMore}
         hasMore={hasMore}
         contentHint={contentHint}
+        error={error}
+        onRetry={refresh}
       />
     )
   }
@@ -151,6 +158,8 @@ export function PhotoGrid() {
       onLoadMore={loadMore}
       hasMore={hasMore}
       contentHint={contentHint}
+      error={error}
+      onRetry={refresh}
     />
   )
 }

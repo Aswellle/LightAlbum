@@ -338,6 +338,10 @@ export const useCollectionStore = create<CollectionState>()(
 
         for (const id of ids) delete cache[id]
 
+        // 只减去该集合中真实存在的条目：删除操作会广播到所有缓存集合，
+        // 用 ids.length 会把本来就不包含这些照片的集合也算少。
+        const removedCount = existing.orderedIds.length - orderedIds.length
+
         return {
           collections: {
             ...s.collections,
@@ -345,7 +349,7 @@ export const useCollectionStore = create<CollectionState>()(
               ...existing,
               orderedIds,
               sections,
-              total: Math.max(0, existing.total - ids.length),
+              total: Math.max(0, existing.total - removedCount),
               revision: existing.revision + 1,
               epoch: existing.epoch + 1,
             },

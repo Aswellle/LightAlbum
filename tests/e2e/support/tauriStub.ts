@@ -88,8 +88,11 @@ export interface StubOptions {
   favorites?: StubPhoto[]
   /** 标签视图数据集（默认 4 张） */
   tagged?:    StubPhoto[]
-  /** 侧边栏标签（默认一个「旅行」，photoCount 取 tagged 数量） */
-  tags?:      Array<{ id: string; name: string; color: string; photoCount: number }>
+  /** 侧边栏标签（默认一个「旅行」，usageCount 取 tagged 数量） */
+  tags?:      Array<{
+    id: string; name: string; color: string
+    usageCount: number; sortOrder?: number; createdAt?: string
+  }>
   /** 列表类命令的响应延迟（毫秒）——用于人为放大启动/加载窗口 */
   delayMs?:   number
   /** 覆盖 settings_get 的部分字段（如两个预览行为开关） */
@@ -97,7 +100,7 @@ export interface StubOptions {
     theme?:                string
     gridDensity?:          number
     previewOnDoubleClick?: boolean
-    autoHidePreviewUI?:    boolean
+    autoHidePreviewUi?:    boolean
   }
 }
 
@@ -157,8 +160,12 @@ export async function installTauriStub(page: Page, options: StubOptions = {}): P
   const photos    = options.photos    ?? (options.photoCount != null ? [] : makePhotos('p', 12))
   const favorites = options.favorites ?? makePhotos('fav', 6, { isFavorite: true })
   const tagged    = options.tagged    ?? makePhotos('tag', 4)
+  // 与真实 Rust `Tag` 结构对齐（camelCase：usageCount / sortOrder / createdAt）。
   const tags      = options.tags      ?? [
-    { id: 'tag-1', name: '旅行', color: '#0A84FF', photoCount: tagged.length },
+    {
+      id: 'tag-1', name: '旅行', color: '#0A84FF',
+      usageCount: tagged.length, sortOrder: 0, createdAt: '2024-01-01T00:00:00Z',
+    },
   ]
   const delayMs   = options.delayMs   ?? 0
   const settings  = options.settings  ?? {}
@@ -273,7 +280,7 @@ export async function installTauriStub(page: Page, options: StubOptions = {}): P
                 sortBy: 'created_at',
                 sortAsc: false,
                 sidebarWidth: 220,
-                autoHidePreviewUI: true,
+                autoHidePreviewUi: true,
                 previewOnDoubleClick: false,
                 layoutMode: 'grid',
                 confirmBeforeDelete: true,
@@ -313,10 +320,10 @@ export async function installTauriStub(page: Page, options: StubOptions = {}): P
                 totalPhotos:     photos.length,
                 totalFavorites:  favorites.length,
                 totalAlbums:     0,
-                totalTags:       tags.length,
                 totalSizeBytes:  0,
-                formatDistribution: {},
-                cameraDistribution: {},
+                // 与 Rust `Vec<FormatCount>` / `Vec<CameraCount>` 一致（数组）。
+                formatDistribution: [],
+                cameraDistribution: [],
                 dateRange:       { earliest: null, latest: null },
                 monthlyCounts:   [],
               }

@@ -59,7 +59,7 @@ export interface AppSettings {
   sortBy: PhotoSortField
   sortAsc: boolean
   sidebarWidth: number
-  autoHidePreviewUI: boolean
+  autoHidePreviewUi: boolean
   previewOnDoubleClick: boolean
   /** 启动时使用的布局 */
   layoutMode: 'grid' | 'waterfall'

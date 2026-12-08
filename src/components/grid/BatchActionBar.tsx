@@ -111,6 +111,11 @@ const AlbumPickerPopover = memo(function AlbumPickerPopover({
       await api.albums.addPhotos(album.id, selectedIds, token)
       toast.success(`已将 ${selectedIds.length} 张照片加入「${album.name}」`)
       queryClient.invalidateQueries({ queryKey: ['albums'] })
+      queryClient.invalidateQueries({ queryKey: ['albums-all'] })
+      queryClient.invalidateQueries({ queryKey: ['album', album.id] })
+      // 相册成员变化后，已挂载的相册视图集合必须重取（staleTime Infinity）。
+      queryClient.invalidateQueries({ queryKey: ['photos'], refetchType: 'active' })
+      queryClient.invalidateQueries({ queryKey: ['stats'] })
       onClose()
     } catch {
       if (album.isPrivate) {
@@ -434,6 +439,10 @@ export const BatchActionBar = memo(function BatchActionBar({ allIds, totalCount 
       removePhotosFromStores(selectedArr)
       exitSelectionMode()
       queryClient.invalidateQueries({ queryKey: ['photos'] })
+      // 侧边栏统计、文件夹计数与回收站提示都依赖这些缓存。
+      queryClient.invalidateQueries({ queryKey: ['stats'] })
+      queryClient.invalidateQueries({ queryKey: ['folders'] })
+      queryClient.invalidateQueries({ queryKey: ['library', 'sync-state'] })
       toast.success(`已移入回收站`, {
         label: '撤销',
         onClick: async () => {
@@ -462,6 +471,10 @@ export const BatchActionBar = memo(function BatchActionBar({ allIds, totalCount 
     try {
       await api.albums.addPhotos(albumId, selectedArr)
       queryClient.invalidateQueries({ queryKey: ['albums'] })
+      queryClient.invalidateQueries({ queryKey: ['albums-all'] })
+      queryClient.invalidateQueries({ queryKey: ['album', albumId] })
+      queryClient.invalidateQueries({ queryKey: ['photos'], refetchType: 'active' })
+      queryClient.invalidateQueries({ queryKey: ['stats'] })
       toast.success(`已将 ${selectedArr.length} 张照片加入新相册`)
     } catch {
       toast.error('加入相册失败')

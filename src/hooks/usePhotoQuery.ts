@@ -35,6 +35,8 @@ export interface UsePhotoQueryResult {
   hasMore: boolean
   totalCount: number
   loadMore: () => void
+  /** 重新请求当前视图（错误态重试） */
+  refresh: () => void
   error: Error | null
   viewKey: string
   isSynced: boolean
@@ -103,6 +105,7 @@ export function usePhotoQuery(options?: UsePhotoQueryOptions): UsePhotoQueryResu
     hasMore: result.hasMore,
     totalCount: result.totalCount,
     loadMore: result.loadMore,
+    refresh: result.refresh,
     error: result.error,
     viewKey: result.viewKey,
     isSynced: result.isSynced,

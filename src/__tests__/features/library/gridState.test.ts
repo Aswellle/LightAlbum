@@ -42,4 +42,22 @@ describe('resolveGridState', () => {
       synced: false, loading: true, itemCount: 0,
     })).toBe('pending')
   })
+
+  it('shows the error state instead of an empty view when the query failed', () => {
+    expect(resolveGridState({
+      synced: true, loading: false, itemCount: 0, contentHint: 'empty', error: true,
+    })).toBe('error')
+  })
+
+  it('does not loop the skeleton when the query failed for a non-empty view', () => {
+    expect(resolveGridState({
+      synced: true, loading: false, itemCount: 0, contentHint: 'nonEmpty', error: true,
+    })).toBe('error')
+  })
+
+  it('keeps already-rendered photos when a background refresh fails', () => {
+    expect(resolveGridState({
+      synced: true, loading: false, itemCount: 3, contentHint: 'nonEmpty', error: true,
+    })).toBe('content')
+  })
 })

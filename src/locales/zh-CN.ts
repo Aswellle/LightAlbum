@@ -111,6 +111,9 @@ export const zhCN = {
     loadMore:    '加载更多',
     selectAll:   '全选',
     deselectAll: '取消全选',
+    loadFailed:  '照片加载失败',
+    loadFailedHint: '请检查图库文件夹是否可访问，然后重试',
+    retry:       '重试',
   },
 
   common: {

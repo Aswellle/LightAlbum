@@ -150,6 +150,15 @@ export class EventRouter {
       queryKey: ['tag-photos'],
       refetchType: 'active',
     })
+    // 扫描会新增/更新照片，侧边栏的文件夹计数与统计必须同步刷新。
+    this.queryClient.invalidateQueries({
+      queryKey: ['folders'],
+      refetchType: 'active',
+    })
+    this.queryClient.invalidateQueries({
+      queryKey: ['stats'],
+      refetchType: 'active',
+    })
     return true
   }
 
@@ -180,6 +189,10 @@ export class EventRouter {
     })
     this.queryClient.invalidateQueries({
       queryKey: ['stats'],
+      refetchType: 'active',
+    })
+    this.queryClient.invalidateQueries({
+      queryKey: ['folders'],
       refetchType: 'active',
     })
     return true
