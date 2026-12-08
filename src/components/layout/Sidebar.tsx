@@ -229,8 +229,18 @@ const AlbumItem = memo(function AlbumItem({
 
   return (
     <div
+      role="button"
+      tabIndex={isRenaming ? -1 : 0}
+      aria-current={active ? 'page' : undefined}
       onContextMenu={(e) => onContext(e, album)}
       onClick={() => !isRenaming && onClick()}
+      onKeyDown={(e) => {
+        if (isRenaming) return
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault()
+          onClick()
+        }
+      }}
       style={{
         display:         'flex',
         alignItems:      'center',
@@ -266,7 +276,7 @@ const AlbumItem = memo(function AlbumItem({
           onBlur={commitRename}
           onClick={(e) => e.stopPropagation()}
           maxLength={64}
-          style={{ flex: 1, fontSize: 'var(--la-text-sm)', color: 'var(--la-text-primary)', backgroundColor: 'var(--la-bg-overlay)', border: '1px solid var(--la-accent)', borderRadius: 'var(--la-radius-sm)', padding: '3px 6px', outline: 'none', userSelect: 'text', minWidth: 0 }}
+          style={{ flex: 1, fontSize: 'var(--la-text-sm)', color: 'var(--la-text-primary)', backgroundColor: 'var(--la-bg-overlay)', border: '1px solid var(--la-accent)', borderRadius: 'var(--la-radius-sm)', padding: '3px 6px', userSelect: 'text', minWidth: 0 }}
           autoFocus
         />
       ) : (
@@ -303,8 +313,17 @@ const FolderItem = memo(function FolderItem({
   const displayName = folder.path.split(/[/\\]/).filter(Boolean).pop() ?? folder.path
   return (
     <div
+      role="button"
+      tabIndex={0}
+      aria-current={active ? 'page' : undefined}
       onContextMenu={(e) => onContext(e, folder)}
       onClick={onClick}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault()
+          onClick()
+        }
+      }}
       title={folder.path}
       style={{
         display: 'flex', alignItems: 'center', gap: '8px',

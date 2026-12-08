@@ -163,6 +163,9 @@ export const CoverPicker = memo(function CoverPicker({
         }}
       >
         <motion.div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="cover-picker-title"
           initial={{ opacity: 0, scale: 0.95, y: 8 }}
           animate={{ opacity: 1, scale: 1,    y: 0 }}
           exit={{   opacity: 0, scale: 0.95, y: 8 }}
@@ -189,12 +192,15 @@ export const CoverPicker = memo(function CoverPicker({
             borderBottom:    '1px solid var(--la-border)',
             flexShrink:      0,
           }}>
-            <h2 style={{
-              fontSize:    'var(--la-text-base)',
-              fontWeight: 'var(--la-weight-semibold)',
-              color:      'var(--la-text-primary)',
-              margin:      0,
-            }}>
+            <h2
+              id="cover-picker-title"
+              style={{
+                fontSize:    'var(--la-text-base)',
+                fontWeight: 'var(--la-weight-semibold)',
+                color:      'var(--la-text-primary)',
+                margin:      0,
+              }}
+            >
               选择封面照片
             </h2>
             <button

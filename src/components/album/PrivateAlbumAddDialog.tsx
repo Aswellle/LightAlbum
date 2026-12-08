@@ -170,7 +170,6 @@ export function PrivateAlbumAddDialog() {
                 border: `1px solid ${error ? 'var(--la-danger)' : 'var(--la-border)'}`,
                 borderRadius: 'var(--la-radius-md)',
                 color: 'var(--la-text-primary)',
-                outline: 'none',
                 boxSizing: 'border-box',
               }}
             />

@@ -38,7 +38,7 @@ const fieldStyle: CSSProperties = {
   width: '100%', backgroundColor: 'var(--la-bg-overlay)',
   border: '1px solid var(--la-border)', borderRadius: 'var(--la-radius-md)',
   padding: '8px 12px', fontSize: 'var(--la-text-sm)',
-  color: 'var(--la-text-primary)', outline: 'none', userSelect: 'text',
+  color: 'var(--la-text-primary)', userSelect: 'text',
 }
 
 export function ExportDialog({ photoIds, onClose }: ExportDialogProps) {
@@ -109,6 +109,9 @@ export function ExportDialog({ photoIds, onClose }: ExportDialogProps) {
       style={{ zIndex: 'var(--la-z-modal)', backgroundColor: 'rgba(0,0,0,0.55)' }}
     >
       <motion.div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="export-dialog-title"
         initial={{ opacity: 0, scale: 0.95, y: 8 }}
         animate={{ opacity: 1, scale: 1,    y: 0 }}
         exit={{   opacity: 0, scale: 0.95, y: 8 }}
@@ -123,10 +126,13 @@ export function ExportDialog({ photoIds, onClose }: ExportDialogProps) {
         }}
         onClick={(e) => e.stopPropagation()}
       >
-        <h2 style={{
-          fontSize: 'var(--la-text-base)', fontWeight: 'var(--la-weight-semibold)',
-          color: 'var(--la-text-primary)', marginBottom: '4px',
-        }}>
+        <h2
+          id="export-dialog-title"
+          style={{
+            fontSize: 'var(--la-text-base)', fontWeight: 'var(--la-weight-semibold)',
+            color: 'var(--la-text-primary)', marginBottom: '4px',
+          }}
+        >
           导出照片
         </h2>
         <p style={{ fontSize: 'var(--la-text-xs)', color: 'var(--la-text-secondary)', marginBottom: '16px' }}>

@@ -205,7 +205,7 @@ const AlbumPickerPopover = memo(function AlbumPickerPopover({
               fontSize: 'var(--la-text-sm)', backgroundColor: 'var(--la-bg-overlay)',
               border: `1px solid ${passwordError ? 'var(--la-danger)' : 'var(--la-border-strong)'}`,
               borderRadius: 'var(--la-radius-sm)',
-              color: 'var(--la-text-primary)', outline: 'none', boxSizing: 'border-box',
+              color: 'var(--la-text-primary)', boxSizing: 'border-box',
             }}
           />
           {passwordError && (
@@ -247,7 +247,7 @@ const AlbumPickerPopover = memo(function AlbumPickerPopover({
             width: '100%', height: '30px', padding: '0 8px',
             fontSize: 'var(--la-text-sm)', backgroundColor: 'var(--la-bg-overlay)',
             border: '1px solid var(--la-border-strong)', borderRadius: 'var(--la-radius-sm)',
-            color: 'var(--la-text-primary)', outline: 'none',
+            color: 'var(--la-text-primary)',
           }}
         />
       </div>
