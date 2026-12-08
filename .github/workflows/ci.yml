@@ -67,6 +67,25 @@ jobs:
         run: node test/smoke.js
         working-directory: sidecar
 
+      # E-02：验证 pkg 打出来的独立二进制真的能跑（源码入口测试覆盖不到
+      # sharp 原生模块在打包环境里的加载路径）。
+      # pkg 首次运行会下载对应平台的预编译 Node 运行时（约 40MB），
+      # 放进缓存避免每次 CI 都重新下载。
+      - name: Cache pkg runtime
+        uses: actions/cache@v4
+        with:
+          path: ~/.pkg-cache
+          key: pkg-${{ runner.os }}-${{ hashFiles('sidecar/package-lock.json') }}
+          restore-keys: pkg-${{ runner.os }}-
+
+      - name: Build packaged sidecar
+        run: node scripts/bundle.js --platform linux
+        working-directory: sidecar
+
+      - name: Packaged sidecar test
+        run: node test/packaged.js --triple x86_64-unknown-linux-gnu
+        working-directory: sidecar
+
 
   rust:
     name: Rust (fmt + clippy + audit + test)
