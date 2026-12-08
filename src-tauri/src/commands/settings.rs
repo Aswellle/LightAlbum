@@ -215,27 +215,63 @@ pub async fn storage_get_info(state: State<'_, AppState>) -> Result<StorageInfo,
 //  storage_clear_thumbnails
 // ─────────────────────────────────────────────────────────
 
-/// 清空缩略图缓存，返回删除的文件数量
-/// 替代前端 @tauri-apps/plugin-fs 的 readDir + remove 操作
+/// 清空缩略图缓存，返回删除的文件数量。
+///
+/// S-03(B)：这个命令的删除范围完全由后端决定，前端无法指定任何路径：
+/// `thumb_dir` 来自 `AppState`，是 `{data_dir}/thumbnails`，与照片原件、
+/// 数据库、用户其它文件都不重叠。因此它不需要（也不应该）复用私密相册的
+/// 会话令牌——那会把「清缓存」错误地绑到「解锁私密相册」上。
+///
+/// 但它确实是破坏性操作，来自可能失陷的渲染进程，所以由原生确认框把关：
+/// 用户必须在前端弹窗之外，再在**系统级**对话框里点一次确认。
+/// React 的确认弹窗不是安全边界，原生对话框才是。
+///
+/// 失败不再伪装成成功：删除过程收集错误，任何一步失败都返回明确错误。
 #[tauri::command]
-pub async fn storage_clear_thumbnails(state: State<'_, AppState>) -> Result<u64, AppError> {
+pub async fn storage_clear_thumbnails(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<u64, AppError> {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+
+    let confirmed = app
+        .dialog()
+        .message("将删除所有已生成的缩略图缓存，照片原图不受影响。")
+        .title("清空缩略图缓存")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "清空缓存".to_string(),
+            "取消".to_string(),
+        ))
+        .blocking_show();
+    if !confirmed {
+        return Ok(0);
+    }
+
     let thumb_dir = state.thumb_dir.clone();
     let cache = std::sync::Arc::clone(&state.cache);
 
-    let deleted_count = tokio::task::spawn_blocking(move || -> u64 {
+    let result = tokio::task::spawn_blocking(move || -> Result<u64, AppError> {
         // 缩略图按 hash 前缀放在两级目录：thumbnails/{aa}/{hash}.{size}.webp。
         // 只扫顶层会把所有 bucket 目录当成“非文件”跳过，结果一个文件都删不掉。
-        let count = remove_thumbnail_files(&thumb_dir);
-        // 重建内存缓存索引（清空 LRU 并清零 used_bytes）
+        let outcome = remove_thumbnail_files(&thumb_dir);
+        // 重建内存缓存索引（清空 LRU 并清零 used_bytes）——即使删除部分失败
+        // 也要重建，否则内存里的 used_bytes 与实际磁盘永久不一致。
         if let Ok(mut c) = cache.lock() {
             c.rebuild_usage();
         }
-        count
+        if outcome.failed > 0 {
+            return Err(AppError::Other(format!(
+                "Failed to delete {} thumbnail file(s) (deleted {})",
+                outcome.failed, outcome.deleted
+            )));
+        }
+        Ok(outcome.deleted)
     })
     .await
-    .unwrap_or(0);
+    .map_err(|e| AppError::Other(format!("Task join error: {e}")))??;
 
-    Ok(deleted_count)
+    Ok(result)
 }
 
 /// 递归统计目录下的文件总字节数与文件数（缩略图 bucket 是两层目录）。
@@ -261,21 +297,48 @@ fn dir_stats(dir: &std::path::Path) -> (u64, u64) {
     (bytes, count)
 }
 
-/// 递归删除缩略图 bucket 下的所有文件，返回删除数量。
-fn remove_thumbnail_files(dir: &std::path::Path) -> u64 {
-    let mut count = 0u64;
+/// 删除结果：成功数量与失败数量。
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RemoveOutcome {
+    deleted: u64,
+    failed: u64,
+}
+
+/// 递归删除缩略图 bucket 下的所有文件。
+///
+/// S-03(B)：记录失败数量而不是静默忽略——「一个都没删掉」和「全部删掉」
+/// 都返回 0/成功，调用方无法区分，会把失败当成已完成。
+fn remove_thumbnail_files(dir: &std::path::Path) -> RemoveOutcome {
+    let mut outcome = RemoveOutcome::default();
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return count;
+        // 目录不存在 = 没有缓存可清，不算失败。
+        return outcome;
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::warn!("Failed to read thumbnail dir entry: {e}");
+                outcome.failed += 1;
+                continue;
+            }
+        };
         let path = entry.path();
         if path.is_dir() {
-            count += remove_thumbnail_files(&path);
-        } else if path.is_file() && std::fs::remove_file(&path).is_ok() {
-            count += 1;
+            let child = remove_thumbnail_files(&path);
+            outcome.deleted += child.deleted;
+            outcome.failed += child.failed;
+        } else if path.is_file() {
+            match std::fs::remove_file(&path) {
+                Ok(()) => outcome.deleted += 1,
+                Err(e) => {
+                    tracing::warn!("Failed to delete thumbnail {}: {e}", path.display());
+                    outcome.failed += 1;
+                }
+            }
         }
     }
-    count
+    outcome
 }
 
 // ─────────────────────────────────────────────────────────
@@ -417,9 +480,39 @@ mod tests {
         std::fs::write(bucket.join("a3f1.m.webp"), b"y").unwrap();
         std::fs::write(dir.path().join("a3f1.l.webp"), b"z").unwrap();
 
-        assert_eq!(remove_thumbnail_files(dir.path()), 3);
+        let outcome = remove_thumbnail_files(dir.path());
+        assert_eq!(outcome.deleted, 3);
+        assert_eq!(outcome.failed, 0);
         assert!(!bucket.join("a3f1.s.webp").exists());
         assert!(!bucket.join("a3f1.m.webp").exists());
         assert!(!dir.path().join("a3f1.l.webp").exists());
+    }
+
+    #[test]
+    fn removing_from_a_missing_directory_is_not_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let outcome = remove_thumbnail_files(&dir.path().join("does-not-exist"));
+        assert_eq!(outcome, super::RemoveOutcome::default());
+    }
+
+    #[test]
+    fn clearing_thumbnails_leaves_sibling_files_alone() {
+        // 清理范围严格限定在 thumb_dir 内部：同一数据目录下的数据库与
+        // settings.json 必须完好无损。
+        let dir = tempfile::tempdir().unwrap();
+        let thumb_dir = dir.path().join("thumbnails");
+        let bucket = thumb_dir.join("aa");
+        std::fs::create_dir_all(&bucket).unwrap();
+        std::fs::write(bucket.join("aa11.s.webp"), b"x").unwrap();
+
+        let db = dir.path().join("library.db");
+        let settings = dir.path().join("settings.json");
+        std::fs::write(&db, b"db").unwrap();
+        std::fs::write(&settings, b"{}").unwrap();
+
+        let outcome = remove_thumbnail_files(&thumb_dir);
+        assert_eq!(outcome.deleted, 1);
+        assert!(db.exists(), "数据库文件不能被清理影响");
+        assert!(settings.exists(), "设置文件不能被清理影响");
     }
 }
