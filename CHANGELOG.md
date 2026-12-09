@@ -5,13 +5,15 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
-### 发行与工程
+## [0.7.2] — 2026-12-09
 
-#### Changed
+### 安全与访问控制
 
-- **版本递增改为小步 Patch，并由脚本与 CI 强制** —— 0.x 阶段 Patch 成为常规发行单位，新功能、修复、性能、安全、重构都走 Patch；Minor 必须是 `version-policy.json` 中精确授权的产品里程碑；`0.x → 1.0.0` 需要 `kind: "stable"` 授权；1.x 起恢复严格 SemVer。任何阶段都拒绝跳号，候选版本必须是最近已占用 Tag 的合法直接后继，版本按整数比较（`0.7.10 > 0.7.9`）。规则集中在 `scripts/version-policy.mjs` 与 `scripts/release-policy.mjs`，本地命令、发行预检、发行演练和 Tag 触发的 workflow 共用同一套判断。`scripts/`、`version-policy.json`、`docs/RELEASE.md`
+#### Added
 
-### 安全
+- **照片改用能力令牌协议加载** —— 照片与缩略图原本通过 `asset:` 协议按文件路径读取，为此必须把整个图库根目录递归授权给渲染进程，私密相册的照片因此可以绕过命令层令牌被直接读出。现在改用 `la-photo://` 自定义协议：URL 里只有绑定照片 ID、资源类型与过期时间的不可猜测令牌，真实路径只在协议处理器内部由数据库解析，私密照片每次请求都重新校验会话；`asset_scope` 随之删除，图库目录不再出现在 asset scope 中。`src-tauri/src/photo_asset.rs`、`src-tauri/src/commands/thumbnail.rs`、`src-tauri/src/lib.rs`
+- **导入路径需要一次性凭证** —— `import_scan` 原本直接信任渲染进程传入的路径字符串。现在选择动作在 Rust 侧完成：弹出原生文件夹对话框，`canonicalize` 后签发一次性、120 秒、绑定该路径的凭证，新路径必须消费匹配凭证才能扫描；已在监听列表中的路径允许免凭证增量重扫。`src-tauri/src/folder_grant.rs`、`src-tauri/src/commands/scan.rs`
+- **私密相册锁定状态跨重启保留** —— 失败计数与锁定截止时间写入 `private_album_lockout` 表（绝对 Unix 秒），重启后不再清零；同一相册的并发密码验证在按相册的互斥锁内串行，不同相册互不影响。`src-tauri/src/auth/lockout.rs`、`src-tauri/src/db/schema.rs`、`src-tauri/src/commands/album.rs`
 
 #### Fixed
 
@@ -31,17 +33,40 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **撤销失败即丢失** —— 撤销应用失败时记录已被弹出，一次数据库抖动就永久失去撤销机会；现在失败后写回日志，且弹出改为单条 `DELETE ... RETURNING` 保证原子。`src-tauri/src/commands/undo.rs`、`src-tauri/src/db/repositories/undo.rs`
 - **迁移备份缺 WAL 数据** —— WAL 模式下已提交但未 checkpoint 的数据不在备份文件里；迁移前先 `wal_checkpoint(FULL)`。`src-tauri/src/db/schema.rs`
 - **部分更新先写后报错** —— `photos_update` 先写收藏再校验评分，失败时状态已被部分修改；现在先整体校验。`src-tauri/src/commands/photo.rs`
+- **嵌套目录缺失检测不到** —— `find_missing` 只按 `folder_path` 精确匹配，父目录重扫永远看不到嵌套子目录的照片；改为先按祖先/后代路径粗筛，再用路径组件比较确认（`/Photos/A` 不会匹配 `/Photos/AB`）。`src-tauri/src/db/photo.rs`
+- **回收站清理可能误删** —— 删除资格写进最终 `DELETE` 的 `WHERE`（`is_deleted = 1` 且 `deleted_at` 非空），并用 `RETURNING` 只清理确实被删除的行对应的磁盘文件；回收站列表与计数同样排除监听器标记缺失的行。`src-tauri/src/db/photo.rs`
+- **缩略图写入可能留下截断文件** —— 改为同目录临时文件 + rename 的原子写入，崩溃或磁盘写满不会再留下被截断的 `.webp` 被当成有效缩略图；缩略图计数查询失败时按「仍被引用」处理，避免误删共享缩略图。`src-tauri/src/thumbnail/pipeline.rs`
+- **sidecar 挂起会永久阻塞** —— `read_line` 没有超时，子进程挂起时请求线程永久阻塞；改为独立读线程 + `recv_timeout`（120 秒），超时或断连时杀掉子进程并返回可重试错误。在途任务数限制为 worker 数，后到的高优先级任务不再排在整批低优先级任务之后。`src-tauri/src/thumbnail/sidecar.rs`、`src-tauri/src/thumbnail/pipeline.rs`
 
 ### 界面与交互
 
+#### Added
+
+- **对话框焦点陷阱** —— 新增 `useFocusTrap` 并接入四个对话框：Tab 循环、打开时聚焦、关闭后把焦点还给打开前的元素。`src/hooks/useFocusTrap.ts`、`src/components/common/ConfirmDialog.tsx`
+
 #### Fixed
 
+- **键盘无法到达侧边栏条目** —— 相册与文件夹行是纯 `div`，键盘无法到达也无法激活；现在加上 `role="button"`、`tabIndex`、`aria-current` 与 Enter/Space 处理。同时补齐导出对话框与封面选择器的 `role="dialog"`、`aria-modal`、`aria-labelledby`，并移除 7 处内联 `outline: 'none'`，让全局 `:focus-visible` 焦点环重新生效。`src/components/layout/Sidebar.tsx`、`src/components/album/`、`src/components/grid/ExportDialog.tsx`
+- **网格语义与暗色对比度** —— 网格与瀑布流补上 `grid`/`gridcell` 语义与 `aria-label`/`selected`/`current`，右键菜单支持方向键与 Shift+F10；状态栏进度条带 `progressbar` 语义，并按 25% 台阶节流 `aria-live` 播报。暗色主题的 secondary/tertiary/placeholder 提高到 4.5:1 以上，新增对比度测试防止回退。`src/components/common/ContextMenu.tsx`、`src/components/grid/GridItem.tsx`、`src/styles/tokens.css`
+- **查询失败时界面像「没有照片」** —— 网格会落到空态或无限骨架屏；现在新增错误态与重试入口，已有内容时保留画面不清空。`src/components/grid/GridErrorState.tsx`、`src/features/library/grid/VirtualPhotoGrid.tsx`
+- **删除/恢复后侧边栏统计不刷新** —— 删除、恢复、清空后侧边栏统计、文件夹计数与同步状态现在会同步更新；回收站批量操作部分失败不再留下幽灵条目；`collectionStore.removeIds` 按实际命中数扣减 total；主题不再在设置加载完成前把默认值写回磁盘。`src/components/trash/TrashView.tsx`、`src/stores/collectionStore.ts`、`src/hooks/useTheme.ts`
+- **标签视图空提示与实际查询不一致** —— 空态提示改为与标签查询使用同一份计数来源。`src/features/library/hooks/useViewContentHint.ts`
 - **空态插画没有居中** —— 空态圆形底板中的图案整体偏上，视觉重心失衡；改为几何居中的简约照片图案，并补充几何回归测试。`src/components/grid/GridEmptyState.tsx`
 - **空视图闪骨架屏** —— 首次进入没有照片的视图时会先播放一小段骨架屏动画；现在用视图计数提前判断空/非空，空视图直接显示空态，只有已知有照片的视图才播放骨架屏。`src/features/library/grid/gridState.ts`、`src/features/library/hooks/useViewContentHint.ts`
 - **空视图仍可进入批量选择** —— 当前视图没有照片时禁用「选择」按钮、忽略 Ctrl+A，并在视图变空时自动退出选择模式。`src/components/layout/Toolbar.tsx`、`src/hooks/useKeyboard.ts`、`src/components/grid/BatchActionBar.tsx`
 - **点击遮罩误关设置与对话框** —— 设置、标签编辑、封面选择、新建相册、导出、确认框等模态框不再因为点击遮罩而关闭，减少误触导致的操作丢失。`src/components/settings/SettingsPage.tsx`、`src/components/common/`、`src/components/album/`
 - **侧边栏与工具栏、状态栏之间的缝隙** —— 侧边栏右侧的拖拽分隔条原本是一条 4px 宽、背景透明的布局列，透出应用背景色，把窗口切成互不相连的三块；改为不占布局宽度的绝对定位命中区后，侧边栏边框直接与内容区相接，拖拽调整宽度的能力保持不变。`src/components/layout/AppShell.tsx`
 - **切换排序方向时闪骨架屏** —— 拍摄时间「从早到晚 / 从晚到早」切换会清空当前集合再重新加载，期间闪一帧骨架屏与空态；现在只在排序变化时沿用上一份照片，新顺序到达后原地重排，切视图或改筛选仍会重新加载。`src/features/library/hooks/usePhotoCollection.ts`
+
+### 大图库性能
+
+#### Changed
+
+- **图库统计按 revision 缓存** —— `library_stats` 是 7 条全表聚合，10 万行图库上单次约 60–120 ms，而同一 revision 下结果不会变化；改为按 revision 缓存，计算在锁外执行，迟到的旧结果不会覆盖新缓存。新增 `photos_resolve_paths` 批量把路径解析成照片 ID，供局部刷新使用。`src-tauri/src/db/stats_cache.rs`、`src-tauri/src/commands/photo.rs`
+- **文件名排序走复合索引** —— `ORDER BY`、游标比较与索引三处统一使用 `file_name COLLATE NOCASE`，保留 `id` 作为稳定次级键，keyset 分页不会因同名文件重复或漏项；`EXPLAIN QUERY PLAN` 断言不再出现 `TEMP B-TREE`。`src-tauri/src/db/photo.rs`、`src-tauri/tests/data_integrity_test.rs`
+- **翻页不再重复统计** —— 前端只读取首页的 `total`，但每次翻页都会重新执行 `COUNT(*)`；现在 cursor 存在时跳过统计。私密相册排除改用走索引的 `EXISTS` 先判断有无私密相册，绝大多数图库直接省掉这个条件。`src-tauri/src/db/photo.rs`、`src-tauri/src/db/search.rs`
+- **实体存储改用可变 Map** —— `photoEntityStore` 每次 mutation 都展开整个键集合，10 万实体下 patch 84 ms、连续 100 次 8.1 秒；改为 `Map` 就地增删改，整体变化信号交给 `version` 计数器，实体对象本身仍不可变。`src/stores/photoEntityStore.ts`
+- **文件变化改为合并窗口与局部刷新** —— `library:changed` 在 200 ms 窗口内合并，窗口结束时解析一次路径：删除直接移除实体，修改只失效该照片详情，新增才让当前视图重取首页；路径数超限、解析失败或检测到 revision 缺口时退回整表刷新。`src/data/events/eventRouter.ts`
 
 ### 设置
 
@@ -56,6 +81,15 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - **设置面板重组** —— 主题移入外观分区，与布局、密度、侧边栏宽度聚合；删除性能面板中的线程优先级、连接池、缓存实现等纯展示技术项；导入面板的扫描说明合并为监听文件夹下的提示；存储面板保留照片库统计。`src/components/settings/`
 - **侧边栏宽度与默认布局真正持久化** —— 启动时恢复侧边栏宽度；网格/瀑布流切换会保存为默认布局，重新启动后保持。`src/hooks/useTheme.ts`、`src/stores/layoutStore.ts`、`src/components/layout/AppShell.tsx`
+- **设置读写串行化** —— 设置更新接收的是部分补丁而非完整配置，逐字段夹取范围并忽略非法枚举与未知字段；读写由同一把锁串行化，快速连续修改不会互相覆盖。`src-tauri/src/commands/settings.rs`、`src-tauri/src/state.rs`
+- **缩略图缓存大小统计与清理** —— 缩略图按哈希分桶存放，`storage_get_info` 原先只扫顶层目录、统计永远是 0；改为递归统计，并补一个断言分桶目录被计入的单元测试。清空缓存改由系统级对话框二次确认，删除过程记录失败数量，不再把「一个都没删掉」当成成功返回。`src-tauri/src/commands/settings.rs`
+
+### 发行与工程
+
+#### Changed
+
+- **版本递增改为小步 Patch，并由脚本与 CI 强制** —— 0.x 阶段 Patch 成为常规发行单位，新功能、修复、性能、安全、重构都走 Patch；Minor 必须是 `version-policy.json` 中精确授权的产品里程碑；`0.x → 1.0.0` 需要 `kind: "stable"` 授权；1.x 起恢复严格 SemVer。任何阶段都拒绝跳号，候选版本必须是最近已占用 Tag 的合法直接后继，版本按整数比较（`0.7.10 > 0.7.9`）。规则集中在 `scripts/version-policy.mjs` 与 `scripts/release-policy.mjs`，本地命令、发行预检、发行演练和 Tag 触发的 workflow 共用同一套判断。`scripts/`、`version-policy.json`、`docs/RELEASE.md`
+- **发行演练与依赖审计分流** —— 新增不创建 Tag / Release 的三平台构建演练，Tag 前必须在拟发布 commit 上跑通；依赖审计从每次 push 移到锁文件变化与每日定时，避免外部 advisory 数据库让无关推送随机变红。`.github/workflows/release-rehearsal.yml`、`.github/workflows/audit.yml`
 
 ## [0.7.1] — 2026-12-05
 
