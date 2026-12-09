@@ -48,6 +48,12 @@ jobs:
       - name: Build frontend
         run: pnpm build
 
+      # 只校验授权账本的结构，不读 Tag 历史：普通 PR 的浅克隆没有完整 Tag，
+      # 真正依赖 Tag 的候选版本校验在 release.yml / release-rehearsal.yml 的
+      # preflight 里执行（那里 checkout 了 fetch-depth: 0）。
+      - name: Validate version policy config
+        run: pnpm version:policy:config-check
+
       - name: Unit tests
         run: pnpm test
 

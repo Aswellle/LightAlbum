@@ -24,8 +24,12 @@ jobs:
     name: Rehearsal preflight
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout
+      # 完整历史 + 全部 Tag：版本政策要据此确定「上一个已占用版本」。
+      - name: Checkout full history and tags
         uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6.1.1
@@ -38,10 +42,11 @@ jobs:
       - name: Validate application version
         run: pnpm version:check
 
-      # E-01：在进入三平台矩阵之前先校验候选 Tag 与应用版本一致。
+      # 在进入三平台矩阵之前校验候选版本：格式、四处版本一致、
+      # 是最近已占用稳定 Tag 的合法直接后继、目标 Tag 尚未被占用。
       # 没有输入时用 package.json 的版本推导（v<version>），保证演练默认
       # 校验的就是「如果现在发版会用的那个 tag」。
-      - name: Verify candidate tag matches the application version
+      - name: Verify candidate against version policy
         shell: bash
         env:
           CANDIDATE_TAG: ${{ inputs.candidate_tag }}
