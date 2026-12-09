@@ -22,10 +22,12 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
 
     steps:
-      - name: Checkout full history
+      # 完整历史 + 全部 Tag：版本政策要据此确定「上一个已占用版本」。
+      - name: Checkout full history and tags
         uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
+          fetch-tags: true
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6.1.1
@@ -57,6 +59,18 @@ jobs:
       - name: Validate application version
         run: pnpm version:check
 
+      # 版本政策关口：候选 Tag 必须是最近已占用稳定 Tag 的合法直接后继。
+      # 必须放在 Full CI / 三平台构建之前 —— 非法版本不应该消耗数十分钟构建。
+      # 该命令同时确认 Tag 指向当前 commit（tagged 模式）。
+      - name: Verify tagged candidate against version policy
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          node scripts/release.mjs verify-tagged-candidate "$TAG" "$COMMIT"
+
       - name: Verify updater signing key
         shell: bash
         env:
@@ -67,24 +81,6 @@ jobs:
           if [[ -z "$TAURI_SIGNING_PRIVATE_KEY" ]]; then
             echo "TAURI_SIGNING_PRIVATE_KEY is not configured."
             echo "Updater artifacts cannot be built or signed without it."
-            exit 1
-          fi
-
-      - name: Verify tag points to this commit
-        shell: bash
-        env:
-          TAG: ${{ github.ref_name }}
-          EXPECTED_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-
-          TAG_SHA="$(git rev-list -n 1 "$TAG")"
-
-          echo "Tag SHA:      $TAG_SHA"
-          echo "Workflow SHA: $EXPECTED_SHA"
-
-          if [[ "$TAG_SHA" != "$EXPECTED_SHA" ]]; then
-            echo "The tag does not point to the workflow commit."
             exit 1
           fi
 
