@@ -2,8 +2,9 @@
 <h1 align="center">LightAlbum</h1>
 
 <p align="center">
-  本地优先的桌面照片管理器 · 面向十万级图库设计，只为视口付出渲染成本<br/>
-  照片只留在你自己的磁盘上
+  让本地文件夹，成为真正的私人照片库。<br/>
+  十万张照片，依然流畅浏览；RAW / HEIC，轻松预览。<br/>
+  原图不搬家，照片不出盘。
 </p>
 
 <p align="center">
@@ -242,6 +243,12 @@ cd src-tauri && cargo fmt --check && cargo clippy -- -D warnings && cargo test
 ---
 
 ## English
+
+<p align="center">
+  Turn the folders you already have into a truly private photo library.<br/>
+  Browse 100,000 photos without stutter; preview RAW and HEIC with ease.<br/>
+  Originals stay where they are — nothing leaves your drive.
+</p>
 
 <p align="center">
   <img src="docs/images/screenshot-library.png" width="920" alt="The LightAlbum grid after importing a local folder" />
