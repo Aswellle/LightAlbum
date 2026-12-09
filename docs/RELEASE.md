@@ -17,18 +17,132 @@
 只改 `package.json`，其余由脚本同步（禁止手改，容易漏 `Cargo.lock`）：
 
 ```bash
-pnpm version:set 0.4.1      # 同步四个文件到指定版本
-pnpm version:bump patch     # 或 minor / major（按 package.json 当前值推导）
-pnpm version:check          # 校验四者一致
+# 先同步 Tag 历史：版本递增以「已占用 Tag」为基准，不是 package.json
+git fetch origin --tags --prune
+
+pnpm version:bump           # 默认 patch：从最近的 Tag 推导（0.7.1 → 0.7.2）
+pnpm version:bump patch     # 同上，显式写法
+pnpm version:bump minor     # 只有 version-policy.json 有精确授权时才成功
+pnpm version:bump major     # 0.x 阶段即 1.0.0，需要 kind: "stable" 授权
+pnpm version:set 0.7.2      # 指定候选版本；同样受政策约束，不是后门
+pnpm version:check          # 四处版本 + 发行说明一致性（不读 Tag）
+pnpm version:policy:check   # 当前候选版本是否符合递增政策（需要完整 Tag）
 ```
 
-版本号语义：`patch` = 仅修复；`minor` = 体验/功能升级（0.x 下的常规发行）；`major` = 稳定承诺。
+### 版本号语义
+
+规则由 `scripts/version-policy.mjs` 实现，本地脚本、发行预检、发行演练与
+Tag 触发的 CI 共用同一套判断。
+
+#### 0.x：Patch 是常规发行单位
+
+**在 0.x 阶段，PATCH 表示「下一次向用户交付的常规产品更新」，不只是 bugfix。**
+新功能、体验优化、性能提升、安全修复、重构、依赖升级——全部走 Patch。
+
+| 更新内容 | 版本递增 | 是否需要授权 |
+|---|---|---|
+| Bug / 安全 / 性能 / UI 改进 | Patch | 否 |
+| 新增小功能或完整用户功能 | Patch | 否 |
+| 内部重构、依赖更新 | Patch | 否 |
+| 完成明确产品里程碑 | Minor | **是** |
+| 正式进入稳定产品阶段 | 0.x → 1.0.0 | **是** |
+
+不得按功能数量、代码行数、提交数量或开发任务规模自动升 Minor。
+「攒了一批功能」不是升 Minor 的理由——这正是 0.4 → 0.7 每一跳都跨次版本号
+所暴露的问题。
+
+#### 0.x：Minor 需要精确授权
+
+`0.y.z → 0.(y+1).0` 必须同时满足：
+
+1. 目标版本 patch 为 `0`，且是当前 Minor 的直接后继。
+2. 与最近已占用 Tag 之间没有其他未处理的稳定版本。
+3. `version-policy.json` 中存在 `fromVersion` / `toVersion` / `kind: "minor"`
+   完全匹配的授权记录。
+4. 记录包含里程碑名称、理由、审批链接、审批人、日期，且不是占位文本。
+
+JSON 记录只证明仓库里有一项具体、可审计的决策。**它不能证明 PR 获得了真实
+审批**——那必须靠 Branch Protection / Ruleset 对 `version-policy.json` 启用
+Required Review。不要以为写一条 JSON 就等于审批完成。
+
+#### 0.x → 1.0.0：独立稳定阶段转换
+
+目标只能是 `1.0.0`，必须存在 `kind: "stable"` 的精确授权。`0.x → 1.1.0` 被拒绝。
+`1.0.0` 不能当作普通功能发行或「开发到某个数字」的自然结果。
+
+#### 1.x 起：严格 SemVer
+
+| 变更 | 允许的版本变化 |
+|---|---|
+| 向后兼容的修复 | Patch +1 |
+| 向后兼容的新功能 | Minor +1，Patch 归零 |
+| 破坏兼容的变更 | Major +1，Minor / Patch 归零 |
+
+1.x 不再套用 0.x 的「功能都走 Patch」策略。
+
+#### 任何阶段：禁止跳号
+
+候选版本必须是最近已占用稳定 Tag 的**合法直接后继**。版本按整数比较，
+`0.7.10 > 0.7.9`；字符串排序被视为实现缺陷。
+
+| 最近 Tag | 候选 | 结果 |
+|---|---|---|
+| `v0.7.1` | `0.7.2` | 允许 |
+| `v0.7.1` | `0.7.3` | 拒绝：跳过 `0.7.2` |
+| `v0.7.9` | `0.7.10` | 允许 |
+| `v0.7.9` | `0.8.0` | 仅在有精确 Minor 授权时允许 |
+| `v0.7.9` | `0.8.1` | 拒绝：Minor 转换必须从 `.0` 开始 |
+| `v0.7.9` | `1.0.0` | 仅在有 Stable 授权时允许 |
+| `v1.0.1` | `1.1.0` | 允许（严格 SemVer） |
+| `v1.0.1` | `1.2.0` | 拒绝：跳过 `1.1.0` |
+
+### Tag 是版本占用的事实来源
+
+已存在的 Tag 一律视为已占用，即使 Release workflow 失败、Draft 资产不完整、
+Release 尚未 Publish。原因见开头的不可变发行账本模型：Tag 一旦推送就不该移动，
+因此同一版本号不能再被另一个 commit 使用。
+
+`version:bump` 从最近的 Tag 推导，而不是给 `package.json` 加一：
+如果 `package.json` 已经是尚未打 Tag 的 `0.7.2`，再 bump 一次会提示
+「已是当前候选」并保持幂等，不会重复消耗版本号。
+
+浅克隆、无 Tag、配置损坏、无法确定唯一基准版本都会失败（fail closed），
+不会退回到「按 package.json 猜一个」。
+
+### `version-policy.json`
+
+仓库根目录的授权账本，初始为空：
+
+```json
+{ "schemaVersion": 1, "approvedTransitions": [] }
+```
+
+需要跨 Minor 时追加一条记录（必须经过 PR 审查）：
+
+```json
+{
+  "fromVersion": "0.7.9",
+  "toVersion": "0.8.0",
+  "kind": "minor",
+  "milestone": "明确的产品阶段名称",
+  "rationale": "说明该版本线代表的产品能力基线，以及为什么不属于普通增量更新。",
+  "approvalRef": "https://github.com/Aswellle/LightAlbum/pull/123",
+  "approvedBy": "维护者 GitHub 登录名",
+  "approvedAt": "YYYY-MM-DD"
+}
+```
+
+`kind: "stable"` 的记录形状相同，但 `toVersion` 必须是 `1.0.0`。
+历史记录保留作审计用途，不会授权其他版本。
 
 ## Release process
 
 ### 1. Prepare
 
-- `CHANGELOG.md`：把 `[Unreleased]` 提升为新版本小节（`## [0.4.1] — YYYY-MM-DD`），条目按 Added / Changed / Fixed 归类。
+- 同步 Tag：`git fetch origin --tags --prune`。
+- 定版本号：常规发行直接 `pnpm version:bump`（默认 patch）。只有符合上节
+  Minor 条件、且已在 `version-policy.json` 记录授权时，才 `pnpm version:bump minor`。
+- `CHANGELOG.md`：把 `[Unreleased]` 提升为新版本小节（`## [0.7.2] — YYYY-MM-DD`），条目按 Added / Changed / Fixed 归类。
 - 写 `release_notes.md`：**用户视角**的发行说明，按「实现 / 添加 / 修复」分条，不含文件名、组件名、令牌等实现细节——它会被用作 GitHub Release 正文（`--notes-file` **原样**发布）。版式约定：
   - **下载表格放在正文末尾**（最后一个二级标题必须是 `## 下载`）：先读更新内容，再看下载。
   - **不要写指向 Releases 页面的链接**：正文本身就显示在发行页面上。
@@ -59,21 +173,36 @@ gh run watch <run-id>          # 或打开 Actions 页面
 ### 3. Preflight and tag（不要手写 `git tag`）
 
 ```bash
-pnpm release:preflight v0.4.1   # tag 格式 · 版本一致 · 在 main 上 · 工作树干净 · 远端无重名 tag · 非不可变版本
-pnpm release:tag v0.4.1         # 创建**附注** tag 并推送 → 触发 Release workflow
+pnpm release:preflight v0.7.2   # tag 格式 · 四处版本一致 · 平台矩阵 · 工作树干净 · 在 main 上 · 版本政策 · Tag 未占用
+pnpm release:tag v0.7.2         # 再次 preflight → 创建**附注** tag 并推送 → 触发 Release workflow
 ```
 
-参数直接跟在脚本名后（`pnpm release:tag -- v0.4.1` 会把 `--` 原样传给脚本并报错）。脚本是 create-only：不会删除或覆盖任何已有 tag。
+`release:tag` 会重新执行完整 preflight，因此不存在「先通过检查、再改代码打 Tag」
+的窗口。脚本是 create-only：不会删除、覆盖或移动任何已有 Tag。
+
+版本政策是 preflight 的一部分：候选版本不是最近已占用 Tag 的合法直接后继、
+Minor / Stable 没有精确授权、Tag 已被占用——任一情况都会失败，且失败发生在
+创建 Tag 之前。
+
+参数直接跟在脚本名后（`pnpm release:tag -- v0.7.2` 会把 `--` 原样传给脚本并报错）。
 
 ### 4. What the workflow does
 
 ```
-Preflight → Full CI (workflow_call) → Create Draft Release (release_id)
+Checkout（完整历史 + 全部 Tag）
+  → Tag 格式 / 四处版本 / 版本政策 + Tag 指向当前 commit   ← 最早阻断非法版本
+  → 更新签名密钥 / 不可变与 Draft 状态
+  → Full CI (workflow_call) → Dependency audit
+  → Create Draft Release (release_id)
   → Build Windows x64 / macOS Apple Silicon / Linux x64（同一 release_id）
   → Verify Assets（三个平台产物 · 更新包与 .sig · latest.json 版本与 URL · 仍为 Draft）
   → release Environment（人工批准）
   → Publish → 不可变
 ```
+
+版本政策在 **preflight 的第一步**执行，早于任何耗时构建：非法版本不会消耗
+三平台构建时间，也不会创建 Draft。GitHub 侧无法用本地脚本替代这道关口——
+即使有人绕过 `pnpm release:tag` 直接推送 Tag，workflow 仍会拒绝。
 
 > **发行平台固定为三平台**：Windows x64 / macOS Apple Silicon / Linux x64。
 > 不再提供 macOS Intel（`x86_64-apple-darwin`）—— Intel macOS 已不在新系统更新的支持范围内，
@@ -113,7 +242,7 @@ Settings → Environments → `release` → **Deployment branches and tags** →
 | 单平台构建失败（Tag / Commit 未变，Release 仍为 Draft） | Actions → 该 run → **Re-run failed jobs** |
 | publish 被 environment 规则拒绝 | 按上节补 tag 规则 → **Re-run failed jobs**（Tag / Commit 未变，允许重跑） |
 | Draft 的正文/标题不合格 | Publish 之前用 `gh release edit --notes-file` 或网页编辑 |
-| 已发布后发现 bug | 新版本号（0.4.2）→ 新 tag → 新 Release；**禁止**重传资产或改写已发布 Release |
+| 已发布后发现 bug | 新版本号（0.7.3）→ 新 tag → 新 Release；**禁止**重传资产或改写已发布 Release |
 
 ## Code signing
 
@@ -207,7 +336,14 @@ Distributing outside the Mac App Store requires notarization:
 ## Hotfix releases
 
 For critical fixes (security vulnerabilities, data-loss bugs):
-1. Branch from the release tag: `git checkout -b hotfix/0.1.1 v0.1.0`
+1. Branch from the release tag: `git checkout -b hotfix/0.7.2 v0.7.1`
 2. Apply the minimum fix.
-3. Update version + CHANGELOG, tag `v0.1.1` via `pnpm release:tag v0.1.1`, push.
+3. `pnpm version:bump`（hotfix 也是 patch，不需要写理由）+ CHANGELOG，再 `pnpm release:tag v0.7.2`，push。
 4. Merge the hotfix branch back to `main`.
+
+hotfix 的版本递增与普通发行相同：它仍然是 patch。Hotfix 是工作流属性（从已发布
+Tag 拉分支、只做最小修复），不是版本号语义——不要因为「紧急」就升 Minor。
+
+注意 `version:bump` 以**最近的 Tag** 为基准，而 hotfix 分支的 Tag 历史可能落后于
+main。若 main 上已有更高的 Tag，应显式 `pnpm version:set <下一个 patch>` 并确认
+版本政策通过，而不是依赖自动推导。
