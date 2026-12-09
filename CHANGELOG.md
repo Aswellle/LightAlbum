@@ -5,6 +5,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### 发行与工程
+
+#### Changed
+
+- **版本递增改为小步 Patch，并由脚本与 CI 强制** —— 0.x 阶段 Patch 成为常规发行单位，新功能、修复、性能、安全、重构都走 Patch；Minor 必须是 `version-policy.json` 中精确授权的产品里程碑；`0.x → 1.0.0` 需要 `kind: "stable"` 授权；1.x 起恢复严格 SemVer。任何阶段都拒绝跳号，候选版本必须是最近已占用 Tag 的合法直接后继，版本按整数比较（`0.7.10 > 0.7.9`）。规则集中在 `scripts/version-policy.mjs` 与 `scripts/release-policy.mjs`，本地命令、发行预检、发行演练和 Tag 触发的 workflow 共用同一套判断。`scripts/`、`version-policy.json`、`docs/RELEASE.md`
+
 ### 安全
 
 #### Fixed
