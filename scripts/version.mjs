@@ -5,6 +5,21 @@ import {
   rewriteReleaseNotes,
   checkReleaseNotes,
 } from "./release-notes.mjs";
+import { readPolicyConfig } from "./policy-config.mjs";
+import {
+  isShallowRepository,
+  listLocalStableTags,
+  tagExists,
+} from "./git-tags.mjs";
+import { evaluateCandidateVersion } from "./release-policy.mjs";
+import {
+  BUMP_KINDS,
+  DEFAULT_BUMP,
+  VersionPolicyError,
+  computeNextVersion,
+  latestStableVersion,
+  parseStableVersion,
+} from "./version-policy.mjs";
 
 const ROOT = process.cwd();
 
@@ -15,10 +30,13 @@ const FILES = {
   cargoLock: path.join(ROOT, "src-tauri", "Cargo.lock"),
 };
 
+const POLICY_FILE = path.join(ROOT, "version-policy.json");
+
 /** 发行说明（GitHub Release 正文的唯一来源） */
 const NOTES_FILE = path.join(ROOT, "release_notes.md");
 
-const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+const FETCH_HINT =
+  "Run `git fetch origin --tags --prune` so the release tag history is complete.";
 
 function fail(message) {
   console.error(`\nERROR: ${message}\n`);
@@ -38,18 +56,21 @@ function loadPackageVersion() {
   return data.version;
 }
 
-function updateJsonVersion(file, version) {
+/*
+ * 下面三个函数只计算「更新后的文件内容」，不写盘。
+ * 写盘统一在 setVersion 末尾进行：任何一处解析失败都不会留下
+ * 四个文件只改了一半的状态。
+ */
+
+function renderJsonVersion(file, version) {
   const data = JSON.parse(read(file));
 
   data.version = version;
 
-  write(
-    file,
-    `${JSON.stringify(data, null, 2)}\n`,
-  );
+  return `${JSON.stringify(data, null, 2)}\n`;
 }
 
-function updateCargoTomlVersion(version) {
+function renderCargoTomlVersion(version) {
   const source = read(FILES.cargoToml);
 
   const updated = source.replace(
@@ -61,10 +82,10 @@ function updateCargoTomlVersion(version) {
     fail("Could not find [package].version in src-tauri/Cargo.toml");
   }
 
-  write(FILES.cargoToml, updated);
+  return updated;
 }
 
-function updateCargoLockVersion(version) {
+function renderCargoLockVersion(version) {
   const source = read(FILES.cargoLock);
 
   const updated = source.replace(
@@ -78,17 +99,24 @@ function updateCargoLockVersion(version) {
     );
   }
 
-  write(FILES.cargoLock, updated);
+  return updated;
 }
 
 function assertVersion(version) {
-  if (!SEMVER_RE.test(version)) {
-    fail(
-      `Invalid version "${version}". Expected stable SemVer X.Y.Z.`,
-    );
+  try {
+    parseStableVersion(version);
+  } catch (error) {
+    fail(error.message);
   }
 }
 
+/**
+ * 只校验四处版本声明与发行说明的一致性。
+ *
+ * 不读取 Git Tag 历史：它同时承担普通 CI 的四文件一致性检查，
+ * 而 PR checkout 不一定有完整 Tag。版本政策由 `policy-check`、
+ * `release.mjs preflight` 与发行工作流负责。
+ */
 function checkVersions() {
   const packageVersion = loadPackageVersion();
 
@@ -144,37 +172,22 @@ function checkVersions() {
   checkReleaseNotesVersion(packageVersion);
 
   console.log(`\nVersion check passed: ${packageVersion}`);
-}
 
-function setVersion(version) {
-  assertVersion(version);
-
-  updateJsonVersion(FILES.packageJson, version);
-  updateJsonVersion(FILES.tauriConfig, version);
-  updateCargoTomlVersion(version);
-  updateCargoLockVersion(version);
-
-  updateReleaseNotes(version);
-
-  checkVersions();
-
-  console.log(`\nVersion set to ${version}`);
+  return packageVersion;
 }
 
 /**
- * 同步发行说明中的版本号（标题 + 下载文件名）。
- * 文件缺失时跳过：release_notes.md 由人工维护正文，但其中的版本号不该手改。
+ * 计算同步版本号后的发行说明内容（标题 + 下载文件名），不写盘。
+ * 文件缺失或无需改动时返回 null：release_notes.md 由人工维护正文，
+ * 但其中的版本号不该手改。
  */
-function updateReleaseNotes(version) {
-  if (!fs.existsSync(NOTES_FILE)) return;
+function renderReleaseNotes(version) {
+  if (!fs.existsSync(NOTES_FILE)) return null;
 
   const source = read(NOTES_FILE);
   const updated = rewriteReleaseNotes(source, version);
 
-  if (updated !== source) {
-    write(NOTES_FILE, updated);
-    console.log(`release_notes.md: ${version}`);
-  }
+  return updated === source ? null : updated;
 }
 
 /** 发行说明的版本号必须与四文件一致，否则发版会把上一版的文件名发出去 */
@@ -191,41 +204,214 @@ function checkReleaseNotesVersion(version) {
   }
 }
 
-function bumpVersion(kind) {
-  const current = loadPackageVersion();
-
-  assertVersion(current);
-
-  let [major, minor, patch] = current
-    .split(".")
-    .map(Number);
-
-  switch (kind) {
-    case "major":
-      major += 1;
-      minor = 0;
-      patch = 0;
-      break;
-
-    case "minor":
-      minor += 1;
-      patch = 0;
-      break;
-
-    case "patch":
-      patch += 1;
-      break;
-
-    default:
-      fail(
-        `Unknown bump type "${kind}". Use major, minor, or patch.`,
-      );
+/**
+ * 读取 Tag 历史与授权配置，并判定候选版本是否合法。
+ *
+ * 浅克隆、无 Tag、配置损坏、无法确定基准版本都会失败（fail closed），
+ * 不会退回到「按 package.json 猜一个」。
+ */
+function evaluateCandidate(candidateVersion, mode = "pre-tag") {
+  if (isShallowRepository()) {
+    fail(
+      "This repository is a shallow clone, so release tag history is incomplete.\n" +
+        "Run `git fetch --unshallow --tags` before versioning.",
+    );
   }
 
-  const next = `${major}.${minor}.${patch}`;
+  let stableTags;
+  let policy;
 
-  console.log(`${current} -> ${next}`);
-  setVersion(next);
+  try {
+    stableTags = listLocalStableTags();
+    policy = readPolicyConfig(POLICY_FILE);
+  } catch (error) {
+    fail(error.message);
+  }
+
+  try {
+    return evaluateCandidateVersion({
+      mode,
+      candidateVersion,
+      stableTags,
+      candidateTagExists: tagExists(`v${candidateVersion}`),
+      approvedTransitions: policy.approvedTransitions,
+    });
+  } catch (error) {
+    if (error instanceof VersionPolicyError) {
+      fail(`${error.message}\n\n${FETCH_HINT}`);
+    }
+
+    throw error;
+  }
+}
+
+/**
+ * 把四处版本声明与 release_notes.md 同步到指定版本。
+ *
+ * 所有读取、解析与政策校验都在第一次写入之前完成：政策不通过时
+ * 不会留下部分文件已更新的状态。
+ */
+function setVersion(version, { checkPolicy = true } = {}) {
+  assertVersion(version);
+
+  const current = loadPackageVersion();
+
+  if (checkPolicy && version !== current) {
+    const decision = evaluateCandidate(version);
+
+    console.log(
+      `Policy: ${decision.fromVersion} -> ${version} (${decision.kind})`,
+    );
+
+    if (decision.authorization) {
+      console.log(
+        `Authorization: ${decision.authorization.milestone} ` +
+          `(${decision.authorization.approvalRef})`,
+      );
+    }
+  } else if (version === current) {
+    console.log(`Policy: ${version} is already the current candidate version`);
+  }
+
+  const rendered = {
+    [FILES.packageJson]: renderJsonVersion(FILES.packageJson, version),
+    [FILES.tauriConfig]: renderJsonVersion(FILES.tauriConfig, version),
+    [FILES.cargoToml]: renderCargoTomlVersion(version),
+    [FILES.cargoLock]: renderCargoLockVersion(version),
+  };
+
+  const notes = renderReleaseNotes(version);
+
+  for (const [file, content] of Object.entries(rendered)) {
+    write(file, content);
+  }
+
+  if (notes !== null) {
+    write(NOTES_FILE, notes);
+    console.log(`release_notes.md: ${version}`);
+  }
+
+  checkVersions();
+
+  console.log(`\nVersion set to ${version}`);
+}
+
+/**
+ * 从最近的已占用稳定 Tag 推导下一个版本。
+ *
+ * 不使用 `package.json` 当前值作基准：如果 package.json 已经是尚未打
+ * Tag 的候选版本，再 bump 一次不应该把它推成下一个号。
+ */
+function bumpVersion(kind = DEFAULT_BUMP) {
+  if (!BUMP_KINDS.includes(kind)) {
+    fail(`Unknown bump type "${kind}". Use ${BUMP_KINDS.join(", ")}.`);
+  }
+
+  let latest;
+
+  try {
+    if (isShallowRepository()) {
+      fail(
+        "This repository is a shallow clone, so release tag history is incomplete.\n" +
+          "Run `git fetch --unshallow --tags` before versioning.",
+      );
+    }
+
+    latest = latestStableVersion(listLocalStableTags());
+  } catch (error) {
+    if (error instanceof VersionPolicyError) {
+      fail(`${error.message}\n\n${FETCH_HINT}`);
+    }
+
+    throw error;
+  }
+
+  const target = computeNextVersion(latest, kind);
+  const current = loadPackageVersion();
+
+  if (current === target) {
+    console.log(`v${latest} -> ${target} (${kind}) is already the current candidate.`);
+    console.log("Nothing to do; run `pnpm version:check` to verify the four files.");
+    return;
+  }
+
+  console.log(`v${latest} -> ${target} (${kind})`);
+  console.log(`  Baseline: the highest occupied stable tag (v${latest})`);
+  console.log(`  Current package.json version: ${current}`);
+
+  setVersion(target);
+}
+
+/**
+ * 只校验 version-policy.json 的结构，不读取 Tag 历史。
+ *
+ * 供普通 CI 使用：PR 的浅克隆没有完整 Tag，但仍应确保授权账本格式正确。
+ */
+function policyConfigCheck() {
+  let policy;
+
+  try {
+    policy = readPolicyConfig(POLICY_FILE);
+  } catch (error) {
+    fail(error.message);
+  }
+
+  console.log(
+    `version-policy.json: schemaVersion ${policy.schemaVersion}, ` +
+      `${policy.approvedTransitions.length} approved transition(s)`,
+  );
+}
+
+/** 独立检查当前候选版本（package.json）是否符合版本政策 */
+function policyCheck() {
+  const candidate = loadPackageVersion();
+
+  assertVersion(candidate);
+
+  // package.json 等于一个已占用的 Tag，说明还没开始下一次发行：
+  // 没有候选版本，也就没有可违反的规则。这不是放行，而是「无事可做」。
+  if (tagExists(`v${candidate}`)) {
+    console.log(
+      `No pending candidate: v${candidate} is already a released tag.\n` +
+        "Run `pnpm version:bump` to derive the next version before releasing.",
+    );
+    return;
+  }
+
+  const decision = evaluateCandidate(candidate);
+
+  console.log(
+    `Policy check passed: ${decision.fromVersion} -> ${candidate} (${decision.kind})`,
+  );
+
+  if (decision.authorization) {
+    console.log(
+      `Authorization: ${decision.authorization.milestone} ` +
+        `(${decision.authorization.approvalRef}, approved by ` +
+        `${decision.authorization.approvedBy} on ${decision.authorization.approvedAt})`,
+    );
+  }
+}
+
+function printUsage() {
+  console.log(`
+LightAlbum version manager
+
+Usage:
+  node scripts/version.mjs check                 # 四处版本 + 发行说明一致性
+  node scripts/version.mjs policy-check          # 当前候选版本的递增政策
+  node scripts/version.mjs policy-config-check   # 仅校验 version-policy.json 结构
+  node scripts/version.mjs bump [kind]           # 从最近的 Tag 推导下一个版本
+  node scripts/version.mjs set X.Y.Z             # 同步到指定候选版本（同样受政策约束）
+
+Bump policy:
+  patch  0.x 的常规发行：新功能、修复、体验、性能、安全、重构、依赖升级。
+  minor  仅用于 version-policy.json 中精确授权的产品里程碑。
+  major  0.x -> 1.0.0 需要 kind: "stable" 的精确授权；1.x 起按严格 SemVer。
+
+所有会写入版本文件的命令都要求完整 Tag 历史：
+  git fetch origin --tags --prune
+`);
 }
 
 const [command, argument] = process.argv.slice(2);
@@ -233,6 +419,14 @@ const [command, argument] = process.argv.slice(2);
 switch (command) {
   case "check":
     checkVersions();
+    break;
+
+  case "policy-check":
+    policyCheck();
+    break;
+
+  case "policy-config-check":
+    policyConfigCheck();
     break;
 
   case "set":
@@ -244,23 +438,10 @@ switch (command) {
     break;
 
   case "bump":
-    if (!argument) {
-      fail(
-        "Usage: node scripts/version.mjs bump major|minor|patch",
-      );
-    }
-
-    bumpVersion(argument);
+    bumpVersion(argument ?? DEFAULT_BUMP);
     break;
 
   default:
-    console.log(`
-LightAlbum version manager
-
-Usage:
-  node scripts/version.mjs check
-  node scripts/version.mjs set X.Y.Z
-  node scripts/version.mjs bump major|minor|patch
-`);
+    printUsage();
     process.exit(command ? 1 : 0);
 }

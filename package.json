@@ -16,6 +16,8 @@
     "test:e2e:ui": "playwright test --ui",
     "test:e2e:ci": "CI=true playwright test",
     "version:check": "node scripts/version.mjs check",
+    "version:policy:check": "node scripts/version.mjs policy-check",
+    "version:policy:config-check": "node scripts/version.mjs policy-config-check",
     "version:set": "node scripts/version.mjs set",
     "version:bump": "node scripts/version.mjs bump",
     "release:preflight": "node scripts/release.mjs preflight",
