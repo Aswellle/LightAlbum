@@ -44,7 +44,7 @@ LightAlbum 把你已有的文件夹当作图库本体。它递归索引目录、
 | **本地优先** | 无账号、无遥测；只有你主动检查更新时才访问 GitHub Releases；SQLite 与缩略图全部在应用数据目录 |
 | **原图不动** | 数据库只记录路径；删除先是软删除，只有回收站到期清理或手动永久删除才触碰磁盘 |
 | **为规模设计** | 只渲染视口附近的行；keyset 游标分页；缩略图按优先级在后台补齐 |
-| **失败可恢复** | 30 天回收站、单步撤销、迁移前自动备份、令牌失效自动重锁 |
+| **失败可恢复** | 可调回收站（默认 30 天）、单步撤销、迁移前自动备份、令牌失效自动重锁 |
 
 ### 功能
 
@@ -54,12 +54,12 @@ LightAlbum 把你已有的文件夹当作图库本体。它递归索引目录、
 - **实时同步**：文件系统监听带 500ms 合并窗口，新增 / 修改 / 删除都会反映到当前视图。
 - **格式覆盖**：`JPEG` `PNG` `WebP` `AVIF` `TIFF` `BMP` `HEIC` `HEIF`，以及 `CR2` `CR3` `NEF` `ARW` `DNG` `ORF` `RW2` `RAF`。
 - **增量扫描**：路径 + 修改时间 + 文件大小做初筛，只对候选文件计算 xxHash64 确认内容；哈希未变的文件只刷新大小/时间，不重新索引。指纹同时用于缩略图寻址，内容相同的文件共用同一组缩略图。
-- **缺失可恢复**：扫描时暂时找不到的文件标记为缺失，重新出现会自动回到图库；只有用户主动删除的照片才进入 30 天回收站清理。文件内容变化后会清空旧缩略图并重新生成。
+- **缺失可恢复**：扫描时暂时找不到的文件标记为缺失，重新出现会自动回到图库；只有用户主动删除的照片才进入回收站（默认 30 天）。文件内容变化后会清空旧缩略图并重新生成。
 - **方向纠正**：原生图片与相机 RAW 内嵌预览都会应用 EXIF Orientation，手机竖拍照片的缩略图不再横躺。
 
 #### 浏览与预览
 
-- **两套虚拟化布局**：固定网格对行做二分查找，瀑布流用贪心最短列并按 y 轴切片；两者都只挂载视口附近的内容。
+- **两套虚拟化布局**：固定网格对行做二分查找，瀑布流用贪心最短列并按 y 轴切片；两者都只挂载视口附近的内容。工具栏按钮或 `Ctrl+1` / `Ctrl+2` 随时切换。
 - **四档密度**：紧凑 / 标准 / 宽松 / 超大，`Ctrl+滚轮` 逐级切换。
 - **全屏预览**：从被点中的格子飞入（共享元素过渡），滚轮或双指缩放至 4×，方向键切换，胶片条浏览，`I` 开关 EXIF。
 - **EXIF 面板**：机身、镜头、焦距、光圈、快门、ISO、GPS 坐标；截图等没有相机信息的图片也有完整的回退展示。
@@ -78,25 +78,36 @@ LightAlbum 把你已有的文件夹当作图库本体。它递归索引目录、
 
 - 密码以 **bcrypt**（cost 12）哈希存储，磁盘上没有明文。
 - 解锁后颁发 **HMAC-SHA256** 签名、绑定相册、有效期 1 小时的会话令牌。
-- 后端在照片列表、按 ID 读取、缩略图、标签与修改操作上校验令牌；离开相册即丢弃，令牌过期自动重新上锁。
+- 后端在照片列表、按 ID 读取、缩略图、标签、修改与撤销操作上校验令牌；离开相册即丢弃，令牌过期自动重新上锁。
 - 未解锁时不返回描述、封面与照片数量；全局搜索、搜索建议、统计数字、文件夹计数与公开相册查询都会排除私密照片。
 - 在网格右键菜单把照片加入私密相册时直接弹出密码框；会话过期会回到密码步骤，不需要先切换到批量操作栏。
-- 连续失败 3 次后按指数退避锁定，最长 5 分钟。
+- 连续失败 3 次后按指数退避锁定，最长 5 分钟；锁定状态跨重启保留，不会因为关闭应用而清零。
 
 #### 安全与隐私
 
 - **生产内容安全策略** —— 正式版限制脚本、样式、图片与连接来源，降低脚本注入风险。
-- **asset 协议按图库授权** —— 启动时只授权缩略图目录、监听中的图库根目录与照片所在文件夹；图库外的文件由协议直接拒绝，不再允许读取整块磁盘。
+- **照片地址里没有磁盘路径** —— 照片与缩略图通过带随机令牌的地址加载，真实路径只在应用内部解析；私密照片每次请求都重新校验会话，界面层无法直接读取磁盘。
+- **导入需要你亲手选择** —— 新增图库文件夹由系统对话框选择并签发一次性凭证，其他来源的路径无法被扫描。
 
 #### 可恢复性
 
-- **回收站**：删除是软删除，30 天内可恢复；到期由后台任务清理数据库记录、原图与缩略图。
+- **回收站**：删除是软删除，默认保留 30 天（可在设置中选择 7 / 14 / 30 / 60 / 90 天）；到期由后台任务清理数据库记录、原图与缩略图。
 - **撤销**：`Ctrl+Z` 覆盖删除、收藏、加入相册；批量操作只产生一条记录，一次还原。
-- **数据库迁移**：幂等迁移 v1→v6，升级前自动备份为 `library.db.bak.{version}`。
+- **数据库迁移**：幂等迁移 v1→v7，升级前自动备份为 `library.db.bak.{version}`。
+
+#### 设置
+
+- **通用**：默认排序、双击进入大图预览、预览界面自动隐藏、移入回收站前确认。
+- **外观**：主题、默认布局、四档密度与侧边栏宽度，修改立即生效并在重启后保持。
+- **导入**：已索引文件夹的列表、重新扫描与移除，以及实时文件监听的开关（重新开启立即生效）。
+- **性能**：缩略图工作线程数、滚动预加载、启动时补全缩略图；线程数与补全策略在下次启动生效。
+- **存储**：回收站保留期与缩略图缓存上限；调低上限后立即按 LRU 清理。
+- 设置修改按顺序保存，快速连续调整不会互相覆盖。
 
 #### 应用内更新
 
 - **检查与下载**：关于页调用 Tauri Updater，从 GitHub Releases 读取签名清单，实时显示下载进度；没有 Content-Length 时只显示已下载大小，不伪造百分比。
+- **中断自动重试**：网络抖动导致下载中断时自动重试两次；更新源明确拒绝、签名校验失败或安装失败时不重试，避免无效等待。
 - **签名验证**：更新包必须通过清单中的签名与内置 minisign 公钥校验，失败即拒绝安装；HTTPS 是唯一允许的传输方式。
 - **数据不受影响**：更新只替换程序文件，照片、数据库、缩略图与设置原样保留。
 - **平台边界**：Windows（NSIS 安装版）、macOS（Apple Silicon）与 Linux（AppImage）支持应用内更新；通过 `.msi` / `.deb` / `.rpm` 安装的用户请从 Releases 手动下载新版本。
@@ -135,8 +146,8 @@ LightAlbum 分三层：React 负责界面与交互，Rust 负责索引、缩略�
 | XL | 2560 px | 放大查看不支持原图的格式，按需生成 |
 
 - 三档优先级（High 视口中心 / Normal overscan / Low 后台补齐），各自独立队列（500 / 2000 / 10000），同一张照片不会重复入队。
-- rayon 工作线程数为 `min(CPU/2, 4)`，避免与 UI、扫描抢核。
-- 文件名由 xxHash64 前两位分片：`thumbnails/a3/a3f7….s.webp`，磁盘缓存 5 GB LRU。
+- rayon 工作线程数默认 `min(CPU/2, 4)`，可在设置中选 1 / 2 / 3 / 4 / 6 / 8 或交给自动，避免与 UI、扫描抢核。
+- 文件名由 xxHash64 前两位分片：`thumbnails/a3/a3f7….s.webp`，磁盘缓存默认 5 GB LRU，可在设置中选 1 / 2 / 5 / 10 / 20 GB，调低上限后立即按 LRU 清理。
 - HEIC/HEIF/AVIF 交给 sidecar：首次请求时懒启动，空闲 30 秒退出，崩溃后下次请求自动重启；内部信号量限制并发（缩略图 3 / 原图解码 1 / 元数据 8）。
 - RAW 在 Rust 侧用 rawler 提取内嵌预览；rawler 失败时扫描容器内的 JPEG 预览作为兜底。预览不使用 WebView 无法解码的 RAW 原图，而是使用 L 缩略图。
 
@@ -145,11 +156,13 @@ LightAlbum 分三层：React 负责界面与交互，Rust 负责索引、缩略�
 ```
 src/
 ├─ app/            应用根、Provider、视图路由
-├─ components/     按功能分组的 UI（grid / preview / album / layout / settings / trash）
+├─ components/     按功能分组的 UI（grid / preview / album / layout / settings / trash / common / ui）
+├─ features/       V2 视图层：网格 / 瀑布流 / 预览与布局引擎
 ├─ hooks/          数据协调、虚拟化布局、缩略图、键盘快捷键
 ├─ stores/         Zustand：实体、集合、选择、布局、私密会话、UI
 ├─ services/       IPC 封装、事件总线、缩略图调度
 ├─ data/           查询键工厂、事件路由器
+├─ domain/         照片领域类型
 ├─ types/          IPC 契约、事件表、筛选与布局类型
 └─ styles/         设计令牌（--la-*）与 Tailwind v4 主题桥
 
@@ -160,7 +173,7 @@ src-tauri/
 ├─ src/thumbnail/  优先级队列、编码、缓存、sidecar 句柄
 └─ src/query/      筛选与排序 SQL 构建
 
-sidecar/           Sharp worker（HEIC/RAW 解码）
+sidecar/           Sharp worker（HEIC / HEIF / AVIF 解码）
 tests/e2e/         Playwright 规格
 ```
 
@@ -269,7 +282,7 @@ It fills the gap between two unsatisfying options: a file manager that doesn't u
 | **Local-first** | No account, no telemetry; GitHub Releases is contacted only for user-initiated update checks; SQLite and thumbnails live in the app data directory |
 | **Originals untouched** | The database stores paths only; deletes are soft, and only trash expiry or an explicit permanent delete touches disk |
 | **Built for scale** | Only rows near the viewport are mounted; keyset pagination; thumbnails backfill by priority |
-| **Recoverable by default** | 30-day trash, single-step undo, pre-migration backup, automatic re-lock on token expiry |
+| **Recoverable by default** | Adjustable trash (30 days by default), single-step undo, pre-migration backup, automatic re-lock on token expiry |
 
 ### Features
 
@@ -279,12 +292,12 @@ It fills the gap between two unsatisfying options: a file manager that doesn't u
 - **Live sync** — a file watcher with a 500 ms coalescing window reflects adds, edits, and deletes in the current view.
 - **Format coverage** — `JPEG` `PNG` `WebP` `AVIF` `TIFF` `BMP` `HEIC` `HEIF`, plus `CR2` `CR3` `NEF` `ARW` `DNG` `ORF` `RW2` `RAF`.
 - **Incremental scans** — path + mtime + size shortlist candidates, and an xxHash64 check confirms whether the bytes really changed; unchanged files only get refreshed stat columns. The same fingerprint addresses thumbnails, so byte-identical files share one set.
-- **Missing files recover** — a file that is temporarily absent is marked missing and returns automatically when it reappears; only user-deleted photos enter the 30-day trash purge. A content change clears the old thumbnails and regenerates them.
+- **Missing files recover** — a file that is temporarily absent is marked missing and returns automatically when it reappears; only user-deleted photos enter the trash (30 days by default). A content change clears the old thumbnails and regenerates them.
 - **Orientation correction** — native images and embedded RAW previews apply EXIF Orientation, so portrait phone photos no longer show sideways thumbnails.
 
 #### Browsing & preview
 
-- **Two virtualized layouts** — the fixed grid binary-searches rows; the waterfall packs the shortest column and slices on the y-axis. Both mount only what is near the viewport.
+- **Two virtualized layouts** — the fixed grid binary-searches rows; the waterfall packs the shortest column and slices on the y-axis. Both mount only what is near the viewport, and a toolbar button or `Ctrl+1` / `Ctrl+2` switches between them at any time.
 - **Four density presets** — compact / standard / spacious / extra-large, stepped with `Ctrl+wheel`.
 - **Full-screen preview** — flies in from the clicked cell (shared-element transition), zooms to 4× with wheel or pinch, arrow-key navigation, filmstrip browsing, `I` toggles EXIF.
 - **EXIF panel** — body, lens, focal length, aperture, shutter, ISO, GPS coordinates; screenshots and other camera-less images still get a complete fallback layout.
@@ -303,25 +316,36 @@ It fills the gap between two unsatisfying options: a file manager that doesn't u
 
 - Passwords are stored as **bcrypt** hashes (cost 12) — no plaintext on disk.
 - Unlocking issues an **HMAC-SHA256** signed session token, bound to that album, valid for one hour.
-- The backend validates the token on photo lists, by-ID reads, thumbnails, tags, and mutations; the token is dropped on leaving the album, and expiry re-locks the UI.
+- The backend validates the token on photo lists, by-ID reads, thumbnails, tags, mutations, and undo; the token is dropped on leaving the album, and expiry re-locks the UI.
 - While locked, description, cover, and photo count are withheld; global search, suggestions, stats, folder counts, and public-album queries all exclude private photos.
 - Adding photos to a private album from the grid context menu opens a password dialog directly; an expired session returns to the password step without a detour through the batch bar.
-- Three consecutive failures trigger exponential backoff, capped at five minutes.
+- Three consecutive failures trigger exponential backoff, capped at five minutes; the lockout survives restarts instead of resetting when the app closes.
 
 #### Security & privacy
 
 - **Production content security policy** — the release build restricts script, style, image, and connection sources to reduce script-injection paths.
-- **Asset protocol scoped to the library** — on startup only the thumbnail cache, watched library roots, and photo parent folders are granted; files outside the library are rejected by the protocol instead of exposing the whole disk.
+- **No disk paths in photo URLs** — photos and thumbnails load through URLs carrying a random capability token; real paths are resolved only inside the app, and private photos re-check the session on every request, so the UI layer cannot read the disk directly.
+- **Imports require an explicit choice** — new library folders are picked through the system dialog and get a one-time grant; paths from any other source cannot be scanned.
 
 #### Recoverability
 
-- **Trash** — deletes are soft and restorable for 30 days; a background job then removes the row, the original file, and its thumbnails.
+- **Trash** — deletes are soft and restorable for 30 days by default (pick 7 / 14 / 30 / 60 / 90 days in Settings); a background job then removes the row, the original file, and its thumbnails.
 - **Undo** — `Ctrl+Z` covers delete, favorite, and add-to-album; a batch produces one log entry and reverts in a single step.
-- **Migrations** — idempotent v1→v6 migrations, with an automatic `library.db.bak.{version}` backup before upgrading.
+- **Migrations** — idempotent v1→v7 migrations, with an automatic `library.db.bak.{version}` backup before upgrading.
+
+#### Settings
+
+- **General** — default sort, double-click to open the preview, auto-hiding preview chrome, and confirm-before-delete.
+- **Appearance** — theme, default layout, the four density presets, and sidebar width; changes apply immediately and persist across restarts.
+- **Import** — the list of indexed folders with rescan and remove, plus the live file-watching toggle (re-enabling takes effect immediately).
+- **Performance** — thumbnail worker count, scroll preloading, and startup backfill; the worker count and backfill policy take effect on the next launch.
+- **Storage** — trash retention and the thumbnail cache cap; lowering the cap triggers an immediate LRU cleanup.
+- Settings are saved in order, so rapid consecutive changes never overwrite each other.
 
 #### In-app updates
 
 - **Check and download** — the About page uses Tauri Updater to read a signed manifest from GitHub Releases and shows real download progress; without a Content-Length it reports bytes downloaded instead of inventing a percentage.
+- **Retry on interruption** — an interrupted download retries twice automatically; an explicit rejection from the update source, a signature mismatch, or a failed install is not retried.
 - **Signature verification** — the installer must match the signature published in the manifest, checked against the bundled minisign public key; a mismatch aborts the install. HTTPS is the only accepted transport.
 - **Your data stays put** — an update replaces application files only; photos, the database, thumbnails, and settings are untouched.
 - **Platform support** — in-app updates cover Windows (NSIS installer), macOS (Apple Silicon), and Linux (AppImage). If you installed via `.msi`, `.deb`, or `.rpm`, download the new version from Releases.
@@ -360,8 +384,8 @@ LightAlbum is three layers: React owns the interface and interaction, Rust owns 
 | XL | 2560 px | Zoomed view for formats without a usable original, generated on demand |
 
 - Three priority levels (High for the viewport center, Normal for overscan, Low for background backfill), each with its own bounded queue (500 / 2,000 / 10,000) and per-photo deduplication.
-- rayon runs `min(CPU/2, 4)` workers so thumbnailing doesn't starve the UI or the scanner.
-- Files are sharded by the first two xxHash64 characters — `thumbnails/a3/a3f7….s.webp` — behind a 5 GB LRU disk cache.
+- rayon runs `min(CPU/2, 4)` workers by default (pick 1 / 2 / 3 / 4 / 6 / 8, or leave it on auto, in Settings) so thumbnailing doesn't starve the UI or the scanner.
+- Files are sharded by the first two xxHash64 characters — `thumbnails/a3/a3f7….s.webp` — behind a 5 GB LRU disk cache by default (pick 1 / 2 / 5 / 10 / 20 GB in Settings; lowering the cap triggers an immediate LRU cleanup).
 - HEIC/HEIF/AVIF go to the sidecar: spawned lazily on first request, terminated after 30 idle seconds, restarted automatically after a crash. Internal semaphores cap concurrency (thumbnails 3 / full decode 1 / metadata 8).
 - RAW previews are extracted in Rust with rawler; when rawler rejects a container, an embedded-JPEG scan is used as a fallback. Preview avoids the RAW original (undecodable by WebView) and uses the L thumbnail.
 
@@ -370,11 +394,13 @@ LightAlbum is three layers: React owns the interface and interaction, Rust owns 
 ```
 src/
 ├─ app/            App root, providers, view routing
-├─ components/     UI grouped by feature (grid / preview / album / layout / settings / trash)
+├─ components/     UI grouped by feature (grid / preview / album / layout / settings / trash / common / ui)
+├─ features/       V2 view layer: grid, waterfall, preview and layout engines
 ├─ hooks/          Data coordination, virtualization, thumbnails, keyboard
 ├─ stores/         Zustand: entities, collections, selection, layout, private session, UI
 ├─ services/       IPC wrappers, event bus, thumbnail scheduler
 ├─ data/           Query key factories, event router
+├─ domain/         Photo domain types
 ├─ types/          IPC contract, event map, filter and layout types
 └─ styles/         Design tokens (--la-*) and the Tailwind v4 theme bridge
 
@@ -385,7 +411,7 @@ src-tauri/
 ├─ src/thumbnail/  Priority queue, encoder, cache, sidecar handle
 └─ src/query/      Filter and sort SQL builders
 
-sidecar/           Sharp worker (HEIC/RAW decoding)
+sidecar/           Sharp worker (HEIC / HEIF / AVIF decoding)
 tests/e2e/         Playwright specs
 ```
 
