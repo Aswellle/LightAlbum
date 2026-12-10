@@ -44,18 +44,18 @@ export function rewriteManifestUrls(manifest, { assets, repo, tag }) {
     }
 
     const asset = assetsById.get(Number(match[1]))
-    if (!asset) {
+    if (!asset?.name) {
       throw new Error(
         `latest.json ${key} points at unknown release asset ${match[1]}`,
       )
     }
-    if (!asset.browser_download_url) {
-      throw new Error(
-        `release asset ${asset.name} has no browser_download_url`,
-      )
-    }
 
-    platforms[key] = { ...entry, url: asset.browser_download_url }
+    // 自己构造稳定下载地址，不依赖 API 返回的 browser_download_url：
+    // Draft 阶段的该字段可能不是最终 tag 形式，构造结果则由 repo/tag 决定。
+    platforms[key] = {
+      ...entry,
+      url: `https://github.com/${repo}/releases/download/${tag}/${encodeURIComponent(asset.name)}`,
+    }
   }
 
   return { ...manifest, platforms }
