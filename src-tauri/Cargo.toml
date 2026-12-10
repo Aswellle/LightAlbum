@@ -54,7 +54,7 @@ webp  = "0.3"
 rawler = "0.8"
 
 # EXIF 解析
-kamadak-exif = "0.5"
+kamadak-exif = "0.6"
 
 # 文件系统监听
 notify               = "8"
