@@ -256,18 +256,62 @@ describe('downloadAndInstall', () => {
     expect(getUpdaterState().error?.kind).toBe('unknown')
   })
 
-  it('下载中断归类为 download', async () => {
+  it('下载中断会自动重试，重试仍失败后归类为 download', async () => {
     const update = makeUpdate()
     update.downloadAndInstall.mockRejectedValue(
       new Error('download interrupted by server'),
     )
 
     mocks.check.mockResolvedValue(update)
+
+    vi.useFakeTimers()
+    await checkForUpdate()
+
+    const installing = downloadAndInstall()
+    await vi.advanceTimersByTimeAsync(2_000)
+    await vi.advanceTimersByTimeAsync(5_000)
+    await installing
+
+    expect(update.downloadAndInstall).toHaveBeenCalledTimes(3)
+    expect(getUpdaterState().status).toBe('error')
+    expect(getUpdaterState().error?.kind).toBe('download')
+  })
+
+  it('下载中断后重试成功则进入 restart-required', async () => {
+    const update = makeUpdate()
+    update.downloadAndInstall
+      .mockRejectedValueOnce(new Error('connection reset by peer'))
+      .mockImplementationOnce((callback: (event: DownloadEvent) => void) => {
+        callback({ event: 'Finished' })
+        return Promise.resolve()
+      })
+
+    mocks.check.mockResolvedValue(update)
+
+    vi.useFakeTimers()
+    await checkForUpdate()
+
+    const installing = downloadAndInstall()
+    await vi.advanceTimersByTimeAsync(2_000)
+    await installing
+
+    expect(update.downloadAndInstall).toHaveBeenCalledTimes(2)
+    expect(getUpdaterState().status).toBe('restart-required')
+  })
+
+  it('限流（403）归类为 source，且不重试', async () => {
+    const update = makeUpdate()
+    update.downloadAndInstall.mockRejectedValue(
+      new Error('Download request failed with status: 403 Forbidden'),
+    )
+
+    mocks.check.mockResolvedValue(update)
     await checkForUpdate()
     await downloadAndInstall()
 
+    expect(update.downloadAndInstall).toHaveBeenCalledTimes(1)
     expect(getUpdaterState().status).toBe('error')
-    expect(getUpdaterState().error?.kind).toBe('download')
+    expect(getUpdaterState().error?.kind).toBe('source')
   })
 
   it('安装失败归类为 install，且不报告成功', async () => {
