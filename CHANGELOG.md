@@ -5,6 +5,13 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### 应用内更新
+
+#### Fixed
+
+- **更新包下载反复失败** —— `latest.json` 的平台下载地址原先指向 `api.github.com` 的资产端点，该端点对未认证请求按 IP 限流（60 次/小时）；更新客户端不带令牌，重试几次后只能收到 403，界面显示「下载失败」。现在发布前把清单改写为 `https://github.com/<repo>/releases/download/<tag>/<file>` 的稳定下载地址并回写 Draft，客户端不再经过 API 端点。`scripts/updater-manifest.mjs`、`.github/workflows/release.yml`
+- **下载中断后只能手动重试** —— 下载阶段因网络中断失败时自动重试两次（间隔 2s / 5s）；403 / 429 归类为更新源不可用，不做无效重试。`src/services/updater.ts`
+
 ## [0.7.2] — 2026-12-09
 
 ### 安全与访问控制
