@@ -167,7 +167,8 @@ function classifyError(
   ) {
     return 'manifest'
   }
-  if (/404|not found|no release|status code|bad status/.test(text)) {
+  // 403 / 429 是更新源的限流或拒绝：重试在短时间内不会恢复，按「源不可用」处理。
+  if (/404|403|429|not found|no release|status code|bad status|rate limit/.test(text)) {
     return 'source'
   }
   if (
@@ -305,6 +306,21 @@ export function formatBytes(bytes: number): string {
 }
 
 /**
+ * 下载阶段失败后的自动重试间隔。网络抖动、连接被重置或 CDN 限流都可能让
+ * 一次 30–130 MB 的下载中途失败；插件不支持断点续传，重试会从头开始。
+ * 只重试下载阶段：签名、清单与安装错误重试也不会变好。
+ */
+const DOWNLOAD_RETRY_DELAYS_MS = [2_000, 5_000]
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function isRetryableDownloadError(kind: UpdaterErrorKind): boolean {
+  return kind === 'download' || kind === 'network'
+}
+
+/**
  * 下载并安装已检查到的更新。
  *
  * 必须在 checkForUpdate() 进入 available 后调用；下载进度来自插件真实事件。
@@ -323,60 +339,78 @@ export async function downloadAndInstall(): Promise<void> {
   }
 
   const update = pendingUpdate
-  let downloaded = 0
-  let total: number | null = null
-  let lastEmit = 0
-  let downloadFinished = false
+  let lastError: UpdaterError | null = null
 
-  setState({
-    status: 'downloading',
-    progress: computeProgress(0, null),
-    error: null,
-  })
+  for (let attempt = 0; ; attempt += 1) {
+    let downloaded = 0
+    let total: number | null = null
+    let lastEmit = 0
+    let downloadFinished = false
 
-  const emitProgress = (force: boolean): void => {
-    const now = Date.now()
-    if (!force && now - lastEmit < PROGRESS_INTERVAL_MS) return
-    lastEmit = now
-    setState({ progress: computeProgress(downloaded, total) })
-  }
-
-  try {
-    await update.downloadAndInstall((event) => {
-      switch (event.event) {
-        case 'Started':
-          total = event.data.contentLength ?? null
-          emitProgress(true)
-          break
-
-        case 'Progress':
-          downloaded += event.data.chunkLength
-          emitProgress(false)
-          break
-
-        case 'Finished':
-          downloadFinished = true
-          // 下载结束、安装开始。Content-Length 已知时把进度钉在 100%。
-          if (total !== null) downloaded = Math.max(downloaded, total)
-          setState({
-            status: 'installing',
-            progress: computeProgress(downloaded, total),
-          })
-          break
-      }
-    })
-
-    pendingUpdate = null
-    setState({ status: 'restart-required', progress: null })
-  } catch (error) {
-    pendingUpdate = null
-    // 安装失败后句柄可能已失效，关闭失败不影响错误上报。
-    void update.close().catch(() => {})
     setState({
-      status: 'error',
-      error: toUpdaterError(error, downloadFinished ? 'install' : 'download'),
+      status: 'downloading',
+      progress: computeProgress(0, null),
+      error: null,
     })
+
+    if (attempt > 0) {
+      await delay(DOWNLOAD_RETRY_DELAYS_MS[attempt - 1])
+    }
+
+    const emitProgress = (force: boolean): void => {
+      const now = Date.now()
+      if (!force && now - lastEmit < PROGRESS_INTERVAL_MS) return
+      lastEmit = now
+      setState({ progress: computeProgress(downloaded, total) })
+    }
+
+    try {
+      await update.downloadAndInstall((event) => {
+        switch (event.event) {
+          case 'Started':
+            total = event.data.contentLength ?? null
+            emitProgress(true)
+            break
+
+          case 'Progress':
+            downloaded += event.data.chunkLength
+            emitProgress(false)
+            break
+
+          case 'Finished':
+            downloadFinished = true
+            // 下载结束、安装开始。Content-Length 已知时把进度钉在 100%。
+            if (total !== null) downloaded = Math.max(downloaded, total)
+            setState({
+              status: 'installing',
+              progress: computeProgress(downloaded, total),
+            })
+            break
+        }
+      })
+
+      pendingUpdate = null
+      setState({ status: 'restart-required', progress: null })
+      return
+    } catch (error) {
+      lastError = toUpdaterError(error, downloadFinished ? 'install' : 'download')
+
+      const canRetry =
+        !downloadFinished &&
+        isRetryableDownloadError(lastError.kind) &&
+        attempt < DOWNLOAD_RETRY_DELAYS_MS.length
+
+      if (!canRetry) break
+    }
   }
+
+  pendingUpdate = null
+  // 安装失败后句柄可能已失效，关闭失败不影响错误上报。
+  void update.close().catch(() => {})
+  setState({
+    status: 'error',
+    error: lastError ?? { kind: 'unknown', message: 'Update failed' },
+  })
 }
 
 /** 「稍后提醒」：关闭更新句柄，回到正常状态。 */
