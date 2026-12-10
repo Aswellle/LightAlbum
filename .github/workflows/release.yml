@@ -355,6 +355,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7.0.1
 
+      - name: Setup Node
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 20
+
       - name: Verify draft and assets
         env:
           GH_TOKEN: ${{ github.token }}
@@ -442,6 +447,21 @@ jobs:
             exit 1
           fi
 
+          # tauri-action 把平台下载地址写成 api.github.com 的资产端点。该端点
+          # 对未认证请求按 IP 限流（60 次/小时），更新客户端不带令牌，重试几次
+          # 就会收到 403，界面上只能显示「下载失败」。发布前改写为 github.com
+          # 的稳定下载地址，并回写 Draft，客户端拿到的就是最终版本。
+          ASSETS_FILE="$DOWNLOAD_DIR/assets.json"
+          jq '.' <<< "$ASSETS_JSON" > "$ASSETS_FILE"
+
+          node scripts/updater-manifest.mjs rewrite \
+            "$MANIFEST" "$ASSETS_FILE" "$GITHUB_REPOSITORY" "$TAG"
+
+          gh release upload "$TAG" "$MANIFEST" --clobber
+
+          # 重新下载 Draft 上的清单，后续校验针对客户端真正会拿到的内容。
+          gh release download "$TAG" --pattern latest.json --dir "$DOWNLOAD_DIR" --clobber
+
           check_platform() {
             local key="$1"
             local label="$2"
@@ -460,24 +480,20 @@ jobs:
               exit 1
             fi
 
-            # URL 必须指向本次 Draft 中真实存在的资产，而不是拼接出来的文件名。
-            local url asset_id
+            # URL 必须是本仓库本次发行的稳定下载地址，且指向真实存在的资产。
+            local url prefix asset_name
             url="$(jq -r --arg key "$key" '.platforms[$key].url' "$MANIFEST")"
-            asset_id="$(sed -n 's#.*/releases/assets/\([0-9][0-9]*\).*#\1#p' <<< "$url")"
+            prefix="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/"
 
-            if [[ -z "$asset_id" ]]; then
-              echo "latest.json $label url is not a release asset URL: $url"
+            if [[ "$url" != "$prefix"* ]]; then
+              echo "latest.json $label url is not a stable release download URL: $url"
               exit 1
             fi
 
-            local asset_name
-            asset_name="$(
-              jq -r --argjson id "$asset_id" \
-                '.[] | select(.id == $id) | .name' <<< "$ASSETS_JSON"
-            )"
+            asset_name="${url#"$prefix"}"
 
-            if [[ -z "$asset_name" ]]; then
-              echo "latest.json $label url points to a missing release asset: $url"
+            if ! grep -qxF -- "$asset_name" <<< "$ASSET_NAMES"; then
+              echo "latest.json $label url points to a missing release asset: $asset_name"
               exit 1
             fi
 

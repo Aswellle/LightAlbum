@@ -303,11 +303,17 @@ Distributing outside the Mac App Store requires notarization:
 
 - `version` 必须与 tag 去掉 `v` 后完全一致；
 - `platforms` 至少包含 `windows-x86_64`、`darwin-aarch64`、`linux-x86_64`；
-- 每个平台的 `url` 必须指向本次 Release 中真实存在的资产，`signature` 必须是 `.sig` 文件的完整文本（不是 URL）。
+- 每个平台的 `url` 必须是 `https://github.com/<repo>/releases/download/<tag>/<file>`，`signature` 必须是 `.sig` 文件的完整文本（不是 URL）。
+
+tauri-action 默认把 `url` 写成 `https://api.github.com/repos/<owner>/<repo>/releases/assets/<id>`。
+该端点对未认证请求按 IP 限流（60 次/小时），而更新客户端不带令牌：重试几次就会
+收到 403，界面上只能显示「更新包下载失败」。因此 `verify` 作业在发布前用
+`scripts/updater-manifest.mjs` 把清单改写成上面的稳定下载地址并回写 Draft，
+再重新下载校验——客户端拿到的必须是改写后的版本。
 
 `verify` 作业会下载 `latest.json` 并逐项校验上述条件；任一平台缺少更新包、签名或
-清单条目都会阻止发布。Windows 使用 `installMode: passive`，并设置
-`updaterJsonPreferNsis: true`，确保清单选中 NSIS 而不是 MSI。
+清单条目、或 URL 仍指向 API 资产端点，都会阻止发布。Windows 使用 `installMode: passive`，
+并设置 `updaterJsonPreferNsis: true`，确保清单选中 NSIS 而不是 MSI。
 
 ### 密钥丢失 / 轮换
 
