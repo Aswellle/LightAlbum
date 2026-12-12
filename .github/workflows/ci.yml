@@ -70,7 +70,7 @@ jobs:
       # pkg 首次运行会下载对应平台的预编译 Node 运行时（约 40MB），
       # 放进缓存避免每次 CI 都重新下载。
       - name: Cache pkg runtime
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.pkg-cache
           key: pkg-${{ runner.os }}-${{ hashFiles('sidecar/package-lock.json') }}
