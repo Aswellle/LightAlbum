@@ -74,6 +74,13 @@ LightAlbum 把你已有的文件夹当作图库本体。它递归索引目录、
 - **智能视图**：全部照片 / 收藏 / 最近导入 / 回收站；网格按月分组，组头可一键全选本组。
 - **批量操作**：框选、`Shift` 范围选择、`Ctrl` 多选、`Ctrl+A` 全选；收藏、加入相册、删除均支持批量。
 
+#### 图片文字搜索
+
+- **本地 OCR**：使用 PP-OCRv6 small（ONNX Runtime，CPU）识别照片中真实可见的文字；默认关闭，首次启用时可选择是否为已有照片建立索引。
+- **搜索范围**：搜索框可在「全部 / 文件信息 / 图片文字」之间切换；命中时显示受长度限制的文字片段。
+- **隐私**：图片、路径与识别结果都不出本机；私密相册中的照片不会进入全局文字索引，所有文字搜索都复用私密照片排除规则。
+- **后台索引**：DB 驱动的低优先级队列，默认一次处理一张；可在设置中暂停、重试失败任务、重建或清除索引。
+
 #### 私密相册
 
 - 密码以 **bcrypt**（cost 12）哈希存储，磁盘上没有明文。
@@ -102,6 +109,7 @@ LightAlbum 把你已有的文件夹当作图库本体。它递归索引目录、
 - **导入**：已索引文件夹的列表、重新扫描与移除，以及实时文件监听的开关（重新开启立即生效）。
 - **性能**：缩略图工作线程数、滚动预加载、启动时补全缩略图；线程数与补全策略在下次启动生效。
 - **存储**：回收站保留期与缩略图缓存上限；调低上限后立即按 LRU 清理。
+- **文字**：启用图片文字搜索、下载模型、识别精度、索引进度与暂停 / 重试 / 重建 / 清除。
 - 设置修改按顺序保存，快速连续调整不会互相覆盖。
 
 #### 应用内更新
@@ -312,6 +320,13 @@ It fills the gap between two unsatisfying options: a file manager that doesn't u
 - **Smart views** — All Photos / Favorites / Recently Imported / Trash; the grid groups by month, and each group header can select its whole group.
 - **Batch operations** — rubber-band select, `Shift` range select, `Ctrl` multi-select, `Ctrl+A`; favorite, add to album, and delete all work in bulk.
 
+#### Image-text search
+
+- **Local OCR** — PP-OCRv6 small on ONNX Runtime (CPU) recognizes text that is actually visible in a photo. Off by default; the first enable asks whether to index the existing library.
+- **Search scope** — switch the search box between All / File info / Image text; hits show a length-limited text snippet.
+- **Private by design** — images, paths, and recognized text never leave the machine. Photos in private albums are never added to the global text index, and every text search reuses the private-photo exclusion.
+- **Background indexing** — a DB-backed, low-priority queue with one worker by default; pause, retry failures, rebuild, or clear it from Settings.
+
 #### Private albums
 
 - Passwords are stored as **bcrypt** hashes (cost 12) — no plaintext on disk.
@@ -340,6 +355,7 @@ It fills the gap between two unsatisfying options: a file manager that doesn't u
 - **Import** — the list of indexed folders with rescan and remove, plus the live file-watching toggle (re-enabling takes effect immediately).
 - **Performance** — thumbnail worker count, scroll preloading, and startup backfill; the worker count and backfill policy take effect on the next launch.
 - **Storage** — trash retention and the thumbnail cache cap; lowering the cap triggers an immediate LRU cleanup.
+- **Image text** — enable local OCR, download the model, pick the recognition resolution, and see index progress with pause / retry / rebuild / clear.
 - Settings are saved in order, so rapid consecutive changes never overwrite each other.
 
 #### In-app updates
