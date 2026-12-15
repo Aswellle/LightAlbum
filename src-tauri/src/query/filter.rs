@@ -27,6 +27,9 @@ pub struct PhotoFilter {
     /// 文件名/相机/标签的文本搜索（search_text 索引列，回退 file_name）。
     pub text: Option<String>,
 
+    /// 图片文字检索：只在 OCR 结果中匹配（与 `text` 互斥使用）。
+    pub ocr_text: Option<String>,
+
     /// 拍摄时间范围（ISO 8601 字符串）
     pub date_from: Option<String>,
     pub date_to: Option<String>,

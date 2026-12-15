@@ -31,6 +31,10 @@ struct SettingsEffects {
     cache_limit_bytes: Option<u64>,
     /// 文件监听开关的新值；只在开关变化时出现
     watcher_enabled: Option<bool>,
+    /// OCR 启用开关的新值
+    ocr_enabled: Option<bool>,
+    /// OCR 输入最长边的新值
+    ocr_max_image_side: Option<u32>,
 }
 
 /// 把 JSON patch 合并进 `current`，返回需要应用到运行时的副作用。
@@ -104,6 +108,19 @@ fn apply_settings_patch(current: &mut AppSettings, patch: &serde_json::Value) ->
     {
         current.thumbnail_backfill_on_startup = v;
     }
+    if let Some(v) = obj.get("ocrEnabled").and_then(|v| v.as_bool()) {
+        if v != current.ocr_enabled {
+            current.ocr_enabled = v;
+            effects.ocr_enabled = Some(v);
+        }
+    }
+    if let Some(v) = obj.get("ocrMaxImageSide").and_then(|v| v.as_u64()) {
+        let side = (v as u32).clamp(1024, 4096);
+        if side != current.ocr_max_image_side {
+            current.ocr_max_image_side = side;
+            effects.ocr_max_image_side = Some(side);
+        }
+    }
 
     effects
 }
@@ -139,6 +156,13 @@ pub async fn settings_update(
         } else {
             state.stop_watcher();
         }
+    }
+
+    if let Some(enabled) = effects.ocr_enabled {
+        state.ocr.set_enabled(enabled);
+    }
+    if let Some(side) = effects.ocr_max_image_side {
+        state.ocr.set_max_image_side(side);
     }
 
     if let Some(bytes) = effects.cache_limit_bytes {

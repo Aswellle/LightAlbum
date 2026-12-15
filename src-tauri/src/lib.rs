@@ -25,6 +25,7 @@ pub mod db;
 pub mod error;
 pub mod folder_grant;
 pub mod metadata;
+pub mod ocr;
 pub mod photo_asset;
 pub mod query;
 pub mod scanner;
@@ -107,6 +108,16 @@ pub fn run() {
             commands::tag::photo_tags_get,
             commands::tag::photo_tags_add,
             commands::tag::photo_tags_remove,
+            // ── OCR 图片文字搜索 ──────────────────────────
+            commands::ocr::ocr_status,
+            commands::ocr::ocr_set_enabled,
+            commands::ocr::ocr_pause,
+            commands::ocr::ocr_download_model,
+            commands::ocr::ocr_retry_failed,
+            commands::ocr::ocr_rebuild_index,
+            commands::ocr::ocr_clear_index,
+            commands::ocr::ocr_suggestions,
+            commands::ocr::ocr_search_snippets,
             // ── 设置 ──────────────────────────────────────
             commands::settings::settings_get,
             commands::settings::settings_update,
@@ -146,6 +157,19 @@ pub fn run() {
             if startup_settings.file_watcher_enabled {
                 state_arc.start_watcher(app.handle().clone());
             }
+
+            // OCR 后台调度器：常驻线程，仅在用户启用且有模型时工作。
+            // 上次进程中断留下的 processing 行由 start_scheduler 恢复。
+            state_arc
+                .ocr
+                .set_max_image_side(startup_settings.ocr_max_image_side);
+            crate::ocr::scheduler::start_scheduler(
+                std::sync::Arc::clone(&state_arc.ocr),
+                app.handle().clone(),
+                state_arc.db.clone(),
+                state_arc.data_dir.clone(),
+                std::sync::Arc::clone(&state_arc.sidecar),
+            );
 
             {
                 let cache = std::sync::Arc::clone(&state_arc.cache);

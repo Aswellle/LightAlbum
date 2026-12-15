@@ -748,15 +748,35 @@ pub fn query_paged(
         conds.push(format!("p.format = ?{}", bind.len()));
     }
 
+    // 文本与 OCR 可以单独使用，也可以组合为 OR（搜索范围 = 全部）。
+    let mut text_clause: Option<String> = None;
     if let Some(ref text) = filter.text {
         let trimmed = text.trim();
         if !trimmed.is_empty() {
             bind.push(Box::new(format!("%{}%", escape_like(trimmed))));
-            conds.push(format!(
+            text_clause = Some(format!(
                 "COALESCE(p.search_text, p.file_name) LIKE ?{} ESCAPE '\\'",
                 bind.len()
             ));
         }
+    }
+
+    // OCR 图片文字检索：短查询/无 FTS 时自动回退 instr()。
+    let mut ocr_clause: Option<String> = None;
+    if let Some(ref ocr_text) = filter.ocr_text {
+        if let Some((clause, value)) =
+            crate::ocr::search::build_condition(conn, ocr_text, bind.len() + 1)
+        {
+            bind.push(value);
+            ocr_clause = Some(clause);
+        }
+    }
+
+    match (text_clause, ocr_clause) {
+        (Some(t), Some(o)) => conds.push(format!("({t} OR {o})")),
+        (Some(t), None) => conds.push(t),
+        (None, Some(o)) => conds.push(o),
+        (None, None) => {}
     }
 
     if let Some(ref from) = filter.date_from {

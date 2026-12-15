@@ -46,7 +46,7 @@ pub fn is_native_format(path: &Path) -> bool {
 ///
 /// `image` 0.25 的 `ImageReader::decode()` 不会自动旋转/翻转像素；
 /// 手机竖拍照片（Orientation 5–8）如果不处理，缩略图会横躺。
-fn open_image(source: &Path) -> Result<DynamicImage> {
+pub(crate) fn open_image(source: &Path) -> Result<DynamicImage> {
     let reader = ImageReader::open(source)
         .map_err(|e| crate::error::AppError::Image(image::ImageError::IoError(e)))?
         .with_guessed_format()

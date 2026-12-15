@@ -226,6 +226,7 @@ pub async fn import_scan(
     let pipeline = state.pipeline.lock().unwrap().clone();
     let scan_status = Arc::clone(&state.scan_status);
     let revision = Arc::clone(&state.revision);
+    let ocr = Arc::clone(&state.ocr);
     let app_clone = app.clone();
     let path_clone = path.clone();
     let task_clone = task_id.clone();
@@ -240,6 +241,7 @@ pub async fn import_scan(
             db.clone(),
             scan_status,
             revision,
+            ocr,
             app_clone,
             path_clone,
             task_clone,
@@ -260,6 +262,7 @@ fn run_scan(
     db: DbPool,
     scan_status: Arc<std::sync::Mutex<ScanStatus>>,
     revision: Arc<AtomicU64>,
+    ocr: Arc<crate::ocr::scheduler::OcrRuntime>,
     app: AppHandle,
     path: String,
     task_id: String,
@@ -688,6 +691,17 @@ fn run_scan(
             "revision":     revision,
         }),
     );
+
+    // OCR：仅为本次扫描新增/内容变化的照片入队（启用时）。
+    if ocr.is_enabled() && (!added_paths.is_empty() || !modified_paths.is_empty()) {
+        let mut paths = added_paths.clone();
+        paths.extend(modified_paths.iter().cloned());
+        if let Ok(conn) = db.get() {
+            if let Err(e) = crate::ocr::queue::enqueue_paths(&conn, &paths) {
+                tracing::warn!("[Scan] OCR enqueue failed: {e}");
+            }
+        }
+    }
 
     // Phase-A：library:changed 统一使用数组格式（与 watcher 保持一致）
     // 消除 eventBus.ts 中 `any` workaround 的必要性

@@ -45,7 +45,7 @@ const PRIVATE_EXCLUSION: &str = "NOT EXISTS (\
 /// 60–90 ms；而绝大多数图库根本没有私密相册，此时它的结果恒为真。
 /// 先用一条走索引的 `EXISTS` 判断（实测 0.0 ms），没有私密相册就直接
 /// 省掉这个条件。
-fn private_exclusion(conn: &Connection) -> &'static str {
+pub fn private_exclusion(conn: &Connection) -> &'static str {
     let has_private = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM albums WHERE COALESCE(is_private, 0) = 1)",

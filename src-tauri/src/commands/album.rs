@@ -236,9 +236,28 @@ pub async fn album_set_private(
     } else {
         None // 取消私密时清除密码
     };
-    state
+    let album = state
         .albums
-        .set_private(&id, is_private, password_hash.as_deref())
+        .set_private(&id, is_private, password_hash.as_deref())?;
+
+    // OCR 隐私边界：照片转入私密后，清理不再公开可见的文字索引；
+    // 转回公开后重新入队（若 OCR 已启用）。
+    if state.ocr.is_enabled() {
+        if let Ok(conn) = state.conn() {
+            if is_private {
+                let _ = crate::ocr::queue::prune_private(&conn);
+            } else {
+                let mut stmt =
+                    conn.prepare("SELECT photo_id FROM album_photos WHERE album_id = ?1")?;
+                let ids: Vec<String> = stmt
+                    .query_map(rusqlite::params![id], |row| row.get(0))?
+                    .filter_map(|r| r.ok())
+                    .collect();
+                let _ = crate::ocr::queue::enqueue_photo_ids(&conn, &ids);
+            }
+        }
+    }
+    Ok(album)
 }
 
 /// 验证私密相册密码，成功返回 HMAC 会话 token，失败返回 null。
@@ -483,6 +502,11 @@ pub async fn album_photos_add(
     .to_string();
     let _ = state.undo.record("album_photos_add", &payload);
 
+    // 加入私密相册后，清理不再公开可见的 OCR 数据。
+    if state.ocr.is_enabled() && crate::auth::access::is_private_album(&conn, &album_id) {
+        let _ = crate::ocr::queue::prune_private(&conn);
+    }
+
     Ok(())
 }
 
@@ -504,7 +528,15 @@ pub async fn album_photos_remove(
             session_token.as_deref(),
         )?;
     }
-    state.albums.remove_photos(&album_id, &photo_ids)
+    state.albums.remove_photos(&album_id, &photo_ids)?;
+
+    // 移出私密相册后照片可能重新公开：重新入队（内容未变时为空操作）。
+    if state.ocr.is_enabled() {
+        if let Ok(conn) = state.conn() {
+            let _ = crate::ocr::queue::enqueue_photo_ids(&conn, &photo_ids);
+        }
+    }
+    Ok(())
 }
 
 /// Persist a new display order for photos in an album. `ordered_photo_ids` must contain
