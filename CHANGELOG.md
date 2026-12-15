@@ -5,6 +5,15 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### 图片文字搜索
+
+#### Added
+
+- **本地 OCR 图片文字搜索** —— 新增基于 PP-OCRv6 small（ONNX Runtime，CPU）的本地文字识别：照片文字在后台索引后可直接搜索，搜索框支持「全部 / 文件信息 / 图片文字」范围切换并显示命中片段；OCR 默认关闭，首次启用可选择是否回填已有图库。`src-tauri/src/ocr/`、`src-tauri/src/commands/ocr.rs`、`src/components/common/SearchBox.tsx`、`src/components/settings/sections/OcrSection.tsx`
+- **SQLite v8 与 FTS5 trigram** —— 新增 `photo_ocr` 状态表和 `photo_ocr_fts` 索引；3 个字符及以上的查询走 FTS，1–2 个字符回退 `instr()`，FTS 不可用时应用仍可启动。私密相册照片不会入队，所有 OCR 搜索复用既有的私密照片排除规则。`src-tauri/src/db/schema.rs`、`src-tauri/src/ocr/search.rs`
+- **可恢复的后台索引队列** —— DB 驱动的低优先级队列（默认 1 个 worker），支持暂停/恢复、失败重试、重建与清除；相同 `file_hash` 的照片只识别一次，写回前重新校验内容哈希。`src-tauri/src/ocr/queue.rs`、`src-tauri/src/ocr/scheduler.rs`
+- **模型下载与校验** —— 在内置清单中固定 Hugging Face 官方模型 revision 与 SHA-256，支持断点续传、原子安装与失败回滚；不接受任意模型地址。`src-tauri/src/ocr/models.rs`
+
 ## [0.7.3] — 2026-12-10
 
 ### 应用内更新
