@@ -39,10 +39,15 @@ import {
   memo,
 } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
-import { useUiStore, selectIsSearchOpen, selectSearchQuery } from '@/stores/uiStore'
+import {
+  useUiStore,
+  selectIsSearchOpen,
+  selectSearchQuery,
+  selectSearchScope,
+} from '@/stores/uiStore'
 import { Icon } from '@/components/common/Icon'
 import { api } from '@/services/tauriIpc'
-import type { TagSuggestion } from '@/types/ipc'
+import type { TagSuggestion, OcrSnippet, SearchScope } from '@/types/ipc'
 
 // ─────────────────────────────────────────────────────────
 //  搜索历史工具
@@ -205,14 +210,17 @@ interface SuggestionsDropdownProps {
   fileNames:  string[]
   cameras:    string[]
   tags:       TagSuggestion[]
+  ocr:        OcrSnippet[]
+  ocrQuery:   string
   onSelect:   (q: string) => void
   visible:    boolean
 }
 
 const SuggestionsDropdown = memo(function SuggestionsDropdown({
-  fileNames, cameras, tags, onSelect, visible,
+  fileNames, cameras, tags, ocr, ocrQuery, onSelect, visible,
 }: SuggestionsDropdownProps) {
-  const hasAny = fileNames.length > 0 || cameras.length > 0 || tags.length > 0
+  const hasAny =
+    fileNames.length > 0 || cameras.length > 0 || tags.length > 0 || ocr.length > 0
   if (!visible || !hasAny) return null
 
   return (
@@ -237,6 +245,20 @@ const SuggestionsDropdown = memo(function SuggestionsDropdown({
         overflowY:       'auto',
       }}
     >
+      {/* 图片文字建议 */}
+      {ocr.length > 0 && (
+        <SuggSection
+          label="图片文字"
+          items={ocr.map((o) => ({
+            key:   o.photoId,
+            text:  `${o.fileName} — ${o.snippet}`,
+            icon:  <Icon name="search" size={14} color="var(--la-text-secondary)" />,
+            query: ocrQuery,
+          }))}
+          onSelect={onSelect}
+        />
+      )}
+
       {/* 标签建议 */}
       {tags.length > 0 && (
         <SuggSection
@@ -366,9 +388,11 @@ function SuggSection({ label, items, onSelect }: {
 export const SearchBox = memo(function SearchBox() {
   const isOpen      = useUiStore(selectIsSearchOpen)
   const query       = useUiStore(selectSearchQuery)
+  const scope       = useUiStore(selectSearchScope)
   const setOpen     = useUiStore((s) => s.setSearchOpen)
   const setQuery    = useUiStore((s) => s.setSearchQuery)
   const setView     = useUiStore((s) => s.setView)
+  const setScope    = useUiStore((s) => s.setSearchScope)
 
   const inputRef    = useRef<HTMLInputElement>(null)
   const wrapperRef  = useRef<HTMLDivElement>(null)
@@ -382,10 +406,35 @@ export const SearchBox = memo(function SearchBox() {
     tags:      TagSuggestion[]
   }>({ fileNames: [], cameras: [], tags: [] })
   const [showSuggestions, setShowSuggestions] = useState(false)
+  const [ocrSuggestions, setOcrSuggestions] = useState<OcrSnippet[]>([])
 
   const debouncedQuery = useDebounce(query, 200)
   // Phase-C：建议请求使用 300ms debounce（略长于搜索触发，避免竞争）
   const debouncedSuggQuery = useDebounce(query, 300)
+
+  // ── 搜索范围切换 ──────────────────────────────────────
+  const cycleScope = useCallback(() => {
+    const order: SearchScope[] = ['all', 'file', 'image_text']
+    const next = order[(order.indexOf(scope) + 1) % order.length]
+    setScope(next)
+  }, [scope, setScope])
+
+  // ── OCR 图片文字建议（仅在范围包含图片文字时请求）────────
+  useEffect(() => {
+    const q = debouncedSuggQuery.trim()
+    if (scope === 'file' || q.length < 2) {
+      setOcrSuggestions([])
+      return
+    }
+    let cancelled = false
+    api.ocr
+      .suggestions(q, 3)
+      .then((res) => {
+        if (!cancelled) setOcrSuggestions(res)
+      })
+      .catch(() => { /* OCR 未启用/无结果时静默 */ })
+    return () => { cancelled = true }
+  }, [debouncedSuggQuery, scope])
 
   // ── debounce 后触发视图切换 ──────────────────────────
   useEffect(() => {
@@ -405,7 +454,8 @@ export const SearchBox = memo(function SearchBox() {
     let cancelled = false
     api.search.suggestions(q, 5).then((res) => {
       if (cancelled) return
-      const hasAny = res.fileNames.length > 0 || res.cameras.length > 0 || res.tags.length > 0
+      const hasAny =
+        res.fileNames.length > 0 || res.cameras.length > 0 || res.tags.length > 0
       setSuggestions({ fileNames: res.fileNames, cameras: res.cameras, tags: res.tags })
       setShowSuggestions(hasAny)
       // 有建议时隐藏历史
@@ -545,6 +595,27 @@ export const SearchBox = memo(function SearchBox() {
           color={isOpen ? 'var(--la-text-primary)' : 'var(--la-text-secondary)'}
         />
 
+        {/* 搜索范围 */}
+        <button
+          onClick={cycleScope}
+          title="切换搜索范围：全部 / 文件信息 / 图片文字"
+          aria-label={`搜索范围：${scope === 'all' ? '全部' : scope === 'file' ? '文件信息' : '图片文字'}`}
+          style={{
+            flexShrink:      0,
+            fontSize:        'var(--la-text-xs)',
+            fontWeight:      'var(--la-weight-medium)',
+            color:           'var(--la-text-secondary)',
+            backgroundColor: 'var(--la-bg-overlay)',
+            border:          '1px solid var(--la-border)',
+            borderRadius:    'var(--la-radius-sm)',
+            padding:         '1px 6px',
+            cursor:          'default',
+            letterSpacing:   '0.01em',
+          }}
+        >
+          {scope === 'all' ? '全部' : scope === 'file' ? '文件' : '文字'}
+        </button>
+
         {/* 输入框 */}
         <input
           ref={inputRef}
@@ -637,6 +708,8 @@ export const SearchBox = memo(function SearchBox() {
             fileNames={suggestions.fileNames}
             cameras={suggestions.cameras}
             tags={suggestions.tags}
+            ocr={ocrSuggestions}
+            ocrQuery={query}
             onSelect={handleSuggestionSelect}
             visible={showSuggestions}
           />

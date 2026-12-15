@@ -22,6 +22,7 @@ import { AppearanceSection }  from './sections/AppearanceSection'
 import { ImportSection }      from './sections/ImportSection'
 import { PerformanceSection } from './sections/PerformanceSection'
 import { StorageSection }     from './sections/StorageSection'
+import { OcrSection }         from './sections/OcrSection'
 import { AboutSection }       from './sections/AboutSection'
 import { api } from '@/services/tauriIpc'
 import type { AppSettings } from '@/types/ipc'
@@ -37,6 +38,7 @@ export type SettingsSection =
   | 'import'
   | 'performance'
   | 'storage'
+  | 'ocr'
   | 'about'
 
 interface SectionConfig {
@@ -51,6 +53,7 @@ const SECTIONS: SectionConfig[] = [
   { id: 'import',      label: '导入',   icon: 'download-cloud' },
   { id: 'performance', label: '性能',   icon: 'cpu'            },
   { id: 'storage',     label: '存储',   icon: 'database'       },
+  { id: 'ocr',         label: '文字',   icon: 'search'         },
   { id: 'about',       label: '关于',   icon: 'about'          },
 ]
 
@@ -233,6 +236,7 @@ export function SettingsPage({ onClose }: SettingsPageProps) {
       case 'import':      return <ImportSection      {...props} queryClient={queryClient} />
       case 'performance': return <PerformanceSection {...props} />
       case 'storage':     return <StorageSection     {...props} />
+      case 'ocr':         return <OcrSection         {...props} />
       case 'about':       return <AboutSection />
       default:            return null
     }

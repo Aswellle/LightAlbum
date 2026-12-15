@@ -12,6 +12,8 @@ export interface PhotoFilter {
   format?: string
   /** 文件名/相机/标签文本搜索 */
   text?: string
+  /** 图片文字检索（OCR）；与 text 互斥使用 */
+  ocrText?: string
   dateFrom?: string
   dateTo?: string
   hasGps?: boolean
@@ -77,6 +79,10 @@ export interface AppSettings {
   preloadThumbnails: boolean
   /** 启动时是否补全缺失缩略图 */
   thumbnailBackfillOnStartup: boolean
+  /** 是否启用本地 OCR 图片文字搜索 */
+  ocrEnabled: boolean
+  /** OCR 输入的最长边（px） */
+  ocrMaxImageSide: number
 }
 
 export interface StorageInfo {

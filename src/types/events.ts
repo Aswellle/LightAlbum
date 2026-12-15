@@ -5,6 +5,7 @@
 
 import type { ScanProgress } from './photo'
 import type { Photo } from './photo'
+import type { OcrStatusPayload } from './ocr'
 
 export interface ScanStartedPayload   { folder: string; taskId: string }
 export type ScanProgressPayload       = ScanProgress
@@ -45,6 +46,7 @@ export interface AlbumUpdatedPayload  { albumId: string; action: 'created' | 'de
 export interface ExportProgressPayload { done: number; total: number; current: string }
 
 export interface TauriEventMap {
+  'ocr:status':      OcrStatusPayload
   'scan:started':    ScanStartedPayload
   'scan:progress':   ScanProgressPayload
   'scan:completed':  ScanCompletedPayload
@@ -60,6 +62,7 @@ export interface TauriEventMap {
 
 /** CQ-L1: Typed constants for all Tauri event names — avoids stringly-typed event subscriptions. */
 export const TAURI_EVENTS = {
+  OCR_STATUS:      'ocr:status',
   SCAN_STARTED:    'scan:started',
   SCAN_PROGRESS:   'scan:progress',
   SCAN_COMPLETED:  'scan:completed',

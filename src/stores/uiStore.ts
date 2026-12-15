@@ -23,6 +23,7 @@ import { subscribeWithSelector } from 'zustand/middleware'
 import type { ViewState } from '@/types/layout'
 import type { ScanProgress } from '@/types/photo'
 import type { AppTheme } from '@/types/ipc'
+import type { SearchScope } from '@/types/ocr'
 import { readPersistedTheme } from '@/services/themePreference'
 
 /**
@@ -144,6 +145,9 @@ interface UiStore {
   /** 当前搜索关键词（实时输入值） */
   searchQuery: string
 
+  /** 搜索范围：文件信息 / 图片文字 / 全部 */
+  searchScope: SearchScope
+
   // ── 写操作：侧边栏 ──
 
   setSidebarWidth: (width: number) => void
@@ -202,6 +206,9 @@ interface UiStore {
 
   setSearchOpen: (v: boolean) => void
   setSearchQuery: (q: string) => void
+
+  /** 切换搜索范围（文件信息 / 图片文字 / 全部） */
+  setSearchScope: (scope: SearchScope) => void
 }
 
 // ─────────────────────────────────────────────────────────
@@ -253,6 +260,7 @@ export const useUiStore = create<UiStore>()(
 
     isSearchOpen: false,
     searchQuery:  '',
+    searchScope:  'all',
 
     // 默认值与 Rust 侧 AppSettings 一致（auto_hide=true / double_click=false）
     previewOnDoubleClick: false,
@@ -335,6 +343,7 @@ export const useUiStore = create<UiStore>()(
     // ── 搜索 ──
     setSearchOpen: (isSearchOpen) => set({ isSearchOpen }),
     setSearchQuery: (searchQuery) => set({ searchQuery }),
+    setSearchScope: (searchScope) => set({ searchScope }),
 
     setPreviewOnDoubleClick: (previewOnDoubleClick) => set({ previewOnDoubleClick }),
     setAutoHidePreviewUi:    (autoHidePreviewUi)    => set({ autoHidePreviewUi }),
@@ -360,6 +369,7 @@ export const selectTheme            = (s: UiStore) => s.theme
 export const selectResolvedTheme    = (s: UiStore) => s.resolvedTheme
 export const selectIsSearchOpen     = (s: UiStore) => s.isSearchOpen
 export const selectSearchQuery      = (s: UiStore) => s.searchQuery
+export const selectSearchScope      = (s: UiStore) => s.searchScope
 export const selectPreviewOnDoubleClick = (s: UiStore) => s.previewOnDoubleClick
 export const selectAutoHidePreviewUi    = (s: UiStore) => s.autoHidePreviewUi
 export const selectConfirmBeforeDelete  = (s: UiStore) => s.confirmBeforeDelete
