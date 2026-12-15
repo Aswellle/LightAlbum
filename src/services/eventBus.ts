@@ -178,6 +178,13 @@ export function useEventBus(): void {
         })
       }),
 
+      // ── ocr:status ────────────────────────────────────────
+      // OCR 是独立的后台任务，不参与照片集合的 revision 协议；
+      // 直接把状态写进查询缓存，设置页/搜索框订阅同一份数据。
+      listenTyped('ocr:status', (status) => {
+        queryClient.setQueryData(['ocr', 'status'], status)
+      }),
+
       // ── album:updated ─────────────────────────────────────
       listenTyped('album:updated', ({ albumId, action }) => {
         console.debug(`[Album] Updated: ${albumId} action=${action}`)

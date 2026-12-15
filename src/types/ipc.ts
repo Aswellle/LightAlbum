@@ -11,3 +11,4 @@
 export * from './filters'
 export * from './events'
 export * from './commands'
+export * from './ocr'

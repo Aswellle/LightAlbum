@@ -207,6 +207,19 @@ export const api = {
     stats:       () => ipc('search_stats'),
   },
 
+  ocr: {
+    status:        () => ipc('ocr_status'),
+    setEnabled:    (enabled: boolean, backfill: boolean) => ipc('ocr_set_enabled', { enabled, backfill }),
+    pause:         (paused: boolean) => ipc('ocr_pause', { paused }),
+    downloadModel: () => ipc('ocr_download_model', undefined, { errorMessage: '模型下载失败，请稍后重试' }),
+    retryFailed:   () => ipc('ocr_retry_failed'),
+    rebuildIndex:  () => ipc('ocr_rebuild_index'),
+    clearIndex:    () => ipc('ocr_clear_index'),
+    suggestions:   (query: string, limit = 5) => ipc('ocr_suggestions', { query, limit }, { silent: true }),
+    snippets:      (query: string, photoIds: string[], limit = 5) =>
+      ipc('ocr_search_snippets', { query, photoIds, limit }, { silent: true }),
+  },
+
   thumbnails: {
     /**
      * 返回可直接用于 `<img src>` 的 `la-photo://` 资源能力 URL。

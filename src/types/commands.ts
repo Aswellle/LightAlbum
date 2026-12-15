@@ -15,6 +15,7 @@ import type {
   Tag,
   SearchSuggestions,
 } from './filters'
+import type { OcrSnippet, OcrStatus } from './ocr'
 
 // ── CQ-H5: Typed album update params (replaces Record<string, unknown> spread) ──
 
@@ -118,6 +119,17 @@ export interface IpcCommands {
   album_verify_password:(args: { id: string; password: string }) => string | null
   /** SEC-H3 新增：检查 token 是否仍有效（未过期且绑定相册匹配）*/
   album_check_token:    (args: { id: string; token: string }) => boolean
+
+  // ── OCR 图片文字搜索 ──
+  ocr_status:           () => OcrStatus
+  ocr_set_enabled:      (args: { enabled: boolean; backfill: boolean }) => OcrStatus
+  ocr_pause:            (args: { paused: boolean }) => OcrStatus
+  ocr_download_model:   () => OcrStatus
+  ocr_retry_failed:     () => OcrStatus
+  ocr_rebuild_index:    () => OcrStatus
+  ocr_clear_index:      () => OcrStatus
+  ocr_suggestions:      (args: { query: string; limit?: number }) => OcrSnippet[]
+  ocr_search_snippets:  (args: { query: string; photoIds: string[]; limit?: number }) => OcrSnippet[]
 
   // ── 设置 ──
   settings_get:       () => AppSettings

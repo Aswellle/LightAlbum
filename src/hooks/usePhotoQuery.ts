@@ -21,7 +21,7 @@
  */
 
 import { useContext, useEffect, useMemo, useRef } from 'react'
-import { useUiStore, selectCurrentView } from '@/stores/uiStore'
+import { useUiStore, selectCurrentView, selectSearchScope } from '@/stores/uiStore'
 import { useLayoutStore, selectSortBy, selectSortAsc } from '@/stores/layoutStore'
 import { useSelectionStore } from '@/stores/selectionStore'
 import { viewStateToFilter } from '@/types/layout'
@@ -53,6 +53,7 @@ export interface UsePhotoQueryOptions {
 export function usePhotoQuery(options?: UsePhotoQueryOptions): UsePhotoQueryResult {
   const enabled        = (options?.enabled ?? true)
   const currentView    = useUiStore(selectCurrentView)
+  const searchScope    = useUiStore(selectSearchScope)
   const sortBy         = useLayoutStore(selectSortBy)
   const sortAsc        = useLayoutStore(selectSortAsc)
   const resetSelection = useSelectionStore((s) => s.reset)
@@ -71,13 +72,22 @@ export function usePhotoQuery(options?: UsePhotoQueryOptions): UsePhotoQueryResu
   const filter = useMemo((): PhotoFilter => {
     if (isTagSearch) return { isDeleted: false }
     const base = viewStateToFilter(currentView)
+    // 搜索范围：图片文字 / 全部时附加 OCR 条件；文件信息维持原文本条件。
+    if (currentView.type === 'search') {
+      if (searchScope === 'image_text') {
+        base.text = undefined
+        base.ocrText = currentView.query
+      } else if (searchScope === 'all') {
+        base.ocrText = currentView.query
+      }
+    }
     return {
       sortBy,
       sortAsc,
       ...base,
       ...(sessionToken != null ? { sessionToken } : {}),
     }
-  }, [currentView, sortBy, sortAsc, isTagSearch, sessionToken])
+  }, [currentView, sortBy, sortAsc, isTagSearch, sessionToken, searchScope])
 
   // 视图切换时清空选中（防止对已不在视图中的照片执行批量操作）
   const prevFilterRef = useRef<string>('')

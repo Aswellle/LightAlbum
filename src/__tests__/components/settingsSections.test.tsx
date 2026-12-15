@@ -39,6 +39,8 @@ const baseSettings: AppSettings = {
   fileWatcherEnabled: true,
   preloadThumbnails: true,
   thumbnailBackfillOnStartup: true,
+  ocrEnabled: false,
+  ocrMaxImageSide: 2048,
 }
 
 beforeEach(() => {
