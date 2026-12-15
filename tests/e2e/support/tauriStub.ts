@@ -188,6 +188,18 @@ export async function installTauriStub(page: Page, options: StubOptions = {}): P
       // T-01：私密相册的会话状态（仅存在于页面内，模拟后端 token 生命周期）
       let issuedToken: string | null = null
       let failedAttempts = 0
+      // OCR 状态：E2E 默认已启用且模型已安装，避免测试依赖真实下载。
+      let ocrStatus = {
+        enabled: true,
+        paused: false,
+        model: { state: 'installed' },
+        counts: {
+          pending: 1, processing: 0, done: 1, empty: 0,
+          unsupported: 0, failed: 0, totalPhotos: 0,
+        },
+        engine: 'ppocrv6_small.ort.1',
+        maxImageSide: 2048,
+      }
       const maxAttempts = privateAlbum?.maxAttempts ?? 3
       const photos = photoCount != null
         ? Array.from({ length: photoCount }, (_, i) => ({
@@ -306,6 +318,8 @@ export async function installTauriStub(page: Page, options: StubOptions = {}): P
                 fileWatcherEnabled: true,
                 preloadThumbnails: true,
                 thumbnailBackfillOnStartup: true,
+                ocrEnabled: true,
+                ocrMaxImageSide: 2048,
                 ...settings,
               }
             case 'photos_list': {
@@ -313,6 +327,8 @@ export async function installTauriStub(page: Page, options: StubOptions = {}): P
               const filter = args?.filter as Record<string, unknown> | undefined
               if (filter?.favoritesOnly === true) return page1(favorites)
               if (filter?.isDeleted === true) return page1([])
+              // OCR 范围：只返回第一张“命中”的照片，验证筛选链路
+              if (typeof filter?.ocrText === 'string') return page1(photos.slice(0, 1))
               return page1(photos)
             }
             case 'photos_get':
@@ -326,6 +342,36 @@ export async function installTauriStub(page: Page, options: StubOptions = {}): P
               return photos
             case 'search_photos':
               return page1(tagged)
+            case 'ocr_status':
+              return {
+                ...ocrStatus,
+                counts: { ...ocrStatus.counts, totalPhotos: photos.length },
+              }
+            case 'ocr_set_enabled': {
+              ocrStatus = { ...ocrStatus, enabled: Boolean(args?.enabled) }
+              return ocrStatus
+            }
+            case 'ocr_pause': {
+              ocrStatus = { ...ocrStatus, paused: Boolean(args?.paused) }
+              return ocrStatus
+            }
+            case 'ocr_download_model':
+            case 'ocr_retry_failed':
+            case 'ocr_rebuild_index':
+            case 'ocr_clear_index':
+              return ocrStatus
+            case 'ocr_suggestions':
+              return [{
+                photoId: photos[0]?.id ?? 'p-0',
+                fileName: photos[0]?.fileName ?? 'p-0.jpg',
+                snippet: '发票 12345 元',
+              }]
+            case 'ocr_search_snippets':
+              return [{
+                photoId: photos[0]?.id ?? 'p-0',
+                fileName: photos[0]?.fileName ?? 'p-0.jpg',
+                snippet: '发票 12345 元',
+              }]
             case 'thumbnail_get_path':
             // S-01：缩略图与原图都改为后端签发的资源能力 URL；测试里直接
             // 复用 data URL，让 <img> 能立即加载完成。
