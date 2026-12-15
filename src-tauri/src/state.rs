@@ -163,6 +163,9 @@ pub struct AppState {
 
     /// P-01：图库统计按 revision 缓存（全表聚合，同一 revision 只算一次）。
     pub stats_cache: crate::db::stats_cache::StatsCache,
+
+    /// 本地 OCR 运行时：模型状态、引擎与后台调度器开关。
+    pub ocr: Arc<crate::ocr::scheduler::OcrRuntime>,
 }
 
 impl AppState {
@@ -252,6 +255,13 @@ impl AppState {
             photo_assets: crate::photo_asset::CapabilityStore::new(),
             folder_grants: crate::folder_grant::FolderGrants::new(),
             stats_cache: crate::db::stats_cache::StatsCache::new(),
+            ocr: {
+                let runtime = Arc::new(crate::ocr::scheduler::OcrRuntime::new(
+                    startup_settings.ocr_enabled,
+                ));
+                runtime.set_max_image_side(startup_settings.ocr_max_image_side);
+                runtime
+            },
         })
     }
 
@@ -826,6 +836,20 @@ fn handle_watch_events(
             }
         }
 
+        // OCR：启用时为新增/内容变化的照片入队（与扫描路径同一份队列逻辑）。
+        if !added_paths.is_empty() || !modified_paths.is_empty() {
+            use tauri::Manager;
+            if app.state::<AppState>().ocr.is_enabled() {
+                let mut paths = added_paths.clone();
+                paths.extend(modified_paths.iter().cloned());
+                if let Ok(conn) = db.get() {
+                    if let Err(e) = crate::ocr::queue::enqueue_paths(&conn, &paths) {
+                        tracing::warn!("Watcher: OCR enqueue failed: {e}");
+                    }
+                }
+            }
+        }
+
         // ── 批次结束：一次性通知前端刷新（避免多次 invalidate）──
         if !added_paths.is_empty() || !modified_paths.is_empty() || !removed_paths.is_empty() {
             let revision = revision.fetch_add(1, Ordering::SeqCst) + 1;
@@ -958,6 +982,10 @@ pub struct AppSettings {
     pub preload_thumbnails: bool,
     /// 启动时是否为缺失缩略图排队补全
     pub thumbnail_backfill_on_startup: bool,
+    /// 是否启用本地 OCR 图片文字搜索（默认关闭）
+    pub ocr_enabled: bool,
+    /// OCR 输入的最长边（px）
+    pub ocr_max_image_side: u32,
 }
 
 /// 读取 `data_dir/settings.json`；文件缺失或解析失败时返回默认值。
@@ -1000,6 +1028,8 @@ impl Default for AppSettings {
             file_watcher_enabled: true,
             preload_thumbnails: true,
             thumbnail_backfill_on_startup: true,
+            ocr_enabled: false,
+            ocr_max_image_side: 2048,
         }
     }
 }

@@ -151,7 +151,7 @@ fn test_v7_creates_file_name_sort_index_and_lockout_table() {
     let version: i32 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, schema::LATEST_VERSION);
 
     let index_sql: String = conn
         .query_row(
@@ -223,7 +223,7 @@ fn test_v7_upgrades_a_v6_database_without_losing_data() {
     let version: i32 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, schema::LATEST_VERSION);
 
     let count: i64 = conn
         .query_row(
@@ -249,5 +249,5 @@ fn test_v7_migration_is_idempotent() {
     let version: i32 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, schema::LATEST_VERSION);
 }

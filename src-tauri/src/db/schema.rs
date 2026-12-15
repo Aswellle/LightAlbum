@@ -40,7 +40,7 @@ use std::path::Path;
 
 /// 当前最新 schema 版本号。迁移备份逻辑使用此常量判断是否需要备份，
 /// 新增迁移版本时只需更新此处，无需修改 run_migrations 中的判断条件。
-const LATEST_VERSION: i32 = 7;
+pub const LATEST_VERSION: i32 = 8;
 
 /// 应用启动时调用，确保数据库 Schema 是最新状态
 ///
@@ -135,6 +135,14 @@ pub fn run_migrations(conn: &Connection, db_path: &Path) -> Result<()> {
         apply_v7(conn)?;
         conn.execute_batch("PRAGMA user_version = 7;")?;
         tracing::info!("Migration v7 applied successfully");
+    }
+
+    // V8：OCR 结果表 + FTS5 trigram（能力可用时）
+    if version < 8 {
+        tracing::info!("Applying DB migration v8: OCR results and FTS5 index");
+        apply_v8(conn)?;
+        conn.execute_batch("PRAGMA user_version = 8;")?;
+        tracing::info!("Migration v8 applied successfully");
     }
 
     tracing::info!("Database schema is up to date (version {})", {
@@ -503,6 +511,95 @@ fn apply_v7(conn: &Connection) -> Result<()> {
     )?;
 
     tracing::debug!("V7 sort index and lockout table ready");
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────
+//  V8：OCR 结果表 + FTS5 trigram
+// ─────────────────────────────────────────────────────────
+
+/// V8 迁移：OCR 状态/结果表与全文索引。
+///
+/// FTS5 或 trigram tokenizer 不可用时（极旧的系统 SQLite），迁移仍然成功，
+/// 只是不建 FTS 表；检索会自动回退到 `instr()`（见 `ocr::search`），
+/// 应用照常启动。
+///
+/// `photo_ocr.id` 是稳定的 INTEGER PRIMARY KEY —— FTS 以 rowid 关联它。
+/// 不能用隐式 rowid：VACUUM 可能重排无 INTEGER PRIMARY KEY 的表的 rowid，
+/// 会让 FTS 与内容表错位。
+fn apply_v8(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS photo_ocr (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            photo_id        TEXT    NOT NULL UNIQUE
+                            REFERENCES photos(id) ON DELETE CASCADE,
+            file_hash       TEXT    NOT NULL,
+            status          TEXT    NOT NULL DEFAULT 'pending',
+            text            TEXT,
+            text_len        INTEGER NOT NULL DEFAULT 0,
+            line_count      INTEGER NOT NULL DEFAULT 0,
+            mean_conf       REAL,
+            engine          TEXT    NOT NULL DEFAULT '',
+            attempts        INTEGER NOT NULL DEFAULT 0,
+            last_error      TEXT,
+            next_attempt_at INTEGER,
+            queued_at       TEXT    NOT NULL
+                            DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+            updated_at      TEXT    NOT NULL
+                            DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+            indexed_at      TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_photo_ocr_status
+            ON photo_ocr(status);
+        CREATE INDEX IF NOT EXISTS idx_photo_ocr_hash
+            ON photo_ocr(file_hash);
+        "#,
+    )?;
+
+    // FTS5 trigram：可用则建表并挂触发器；不可用则跳过，检索走 instr()。
+    let fts = conn.execute_batch(
+        r#"
+        CREATE VIRTUAL TABLE IF NOT EXISTS photo_ocr_fts USING fts5(
+            text,
+            photo_id UNINDEXED,
+            tokenize = 'trigram'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS trg_photo_ocr_ai
+        AFTER INSERT ON photo_ocr
+        WHEN NEW.status = 'done' AND NEW.text IS NOT NULL
+        BEGIN
+            INSERT INTO photo_ocr_fts(rowid, text, photo_id)
+            VALUES (NEW.id, NEW.text, NEW.photo_id);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_photo_ocr_au
+        AFTER UPDATE ON photo_ocr
+        BEGIN
+            DELETE FROM photo_ocr_fts WHERE rowid = OLD.id;
+            INSERT INTO photo_ocr_fts(rowid, text, photo_id)
+            SELECT NEW.id, NEW.text, NEW.photo_id
+            WHERE NEW.status = 'done' AND NEW.text IS NOT NULL;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_photo_ocr_ad
+        AFTER DELETE ON photo_ocr
+        BEGIN
+            DELETE FROM photo_ocr_fts WHERE rowid = OLD.id;
+        END;
+        "#,
+    );
+
+    match fts {
+        Ok(()) => tracing::info!("V8 OCR FTS5 trigram index ready"),
+        Err(e) => tracing::warn!(
+            "V8 OCR FTS5 unavailable ({e}); OCR search will use the instr() fallback"
+        ),
+    }
+
+    tracing::debug!("V8 OCR tables ready");
     Ok(())
 }
 
