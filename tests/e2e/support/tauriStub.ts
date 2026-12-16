@@ -95,6 +95,8 @@ export interface StubOptions {
   }>
   /** 列表类命令的响应延迟（毫秒）——用于人为放大启动/加载窗口 */
   delayMs?:   number
+  /** OCR 初始启用状态（默认 true；设为 false 以验证「启用」流程） */
+  ocrEnabled?: boolean
   /** 覆盖 settings_get 的部分字段（如两个预览行为开关） */
   settings?:  {
     theme?:                string
@@ -180,17 +182,18 @@ export async function installTauriStub(page: Page, options: StubOptions = {}): P
     },
   ]
   const delayMs   = options.delayMs   ?? 0
+  const ocrEnabled = options.ocrEnabled ?? true
   const settings  = options.settings  ?? {}
   const thumb     = THUMB_DATA_URL
 
   await page.addInitScript(
-    ({ photos: basePhotos, photoCount, favorites, tagged, tags, delayMs, settings, thumb, privateAlbum }) => {
+    ({ photos: basePhotos, photoCount, favorites, tagged, tags, delayMs, ocrEnabled, settings, thumb, privateAlbum }) => {
       // T-01：私密相册的会话状态（仅存在于页面内，模拟后端 token 生命周期）
       let issuedToken: string | null = null
       let failedAttempts = 0
       // OCR 状态：E2E 默认已启用且模型已安装，避免测试依赖真实下载。
       let ocrStatus = {
-        enabled: true,
+        enabled: ocrEnabled,
         paused: false,
         model: { state: 'installed' },
         counts: {
@@ -318,7 +321,7 @@ export async function installTauriStub(page: Page, options: StubOptions = {}): P
                 fileWatcherEnabled: true,
                 preloadThumbnails: true,
                 thumbnailBackfillOnStartup: true,
-                ocrEnabled: true,
+                ocrEnabled,
                 ocrMaxImageSide: 2048,
                 ...settings,
               }
@@ -538,7 +541,7 @@ export async function installTauriStub(page: Page, options: StubOptions = {}): P
       })
       window.setInterval(sample, 50)
     },
-    { photos, photoCount: options.photoCount, favorites, tagged, tags, delayMs, settings, thumb, privateAlbum: options.privateAlbum },
+    { photos, photoCount: options.photoCount, favorites, tagged, tags, delayMs, ocrEnabled, settings, thumb, privateAlbum: options.privateAlbum },
   )
 }
 

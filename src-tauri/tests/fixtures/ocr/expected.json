@@ -1,0 +1,44 @@
+[
+  {
+    "file": "fixture_text.png",
+    "lines": [
+      "LightAlbum OCR TEST 12345",
+      "本地照片文字搜索",
+      "invoice-2026-0042"
+    ]
+  },
+  {
+    "file": "fixture_receipt.png",
+    "lines": [
+      "发票号码 0042",
+      "合计 128.00 元",
+      "日期 2026-06-01"
+    ]
+  },
+  {
+    "file": "fixture_mixed.png",
+    "lines": [
+      "Flight CA1831 Gate B12",
+      "Seat 23A Board 08:40",
+      "Beijing Capital T3"
+    ]
+  },
+  {
+    "file": "fixture_dense.png",
+    "lines": [
+      "Serial No: AB12345678",
+      "Model: LightAlbum Pro",
+      "Warranty: 24 months",
+      "Support: local-only",
+      "Made in China"
+    ]
+  },
+  {
+    "file": "fixture_street.png",
+    "lines": [
+      "咖啡 COFFEE 28 元",
+      "OPEN 08:00-22:00",
+      "谢谢光临 THANK YOU"
+    ]
+  }
+]

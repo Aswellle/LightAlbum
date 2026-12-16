@@ -8,7 +8,7 @@
  */
 
 import { test, expect } from '@playwright/test'
-import { installTauriStub, waitForGridItems } from './support/tauriStub'
+import { installTauriStub, readInvokes, waitForGridItems } from './support/tauriStub'
 
 test.describe('图片文字搜索', () => {
   test('切换范围、按图片文字筛选并打开照片', async ({ page }) => {
@@ -39,5 +39,33 @@ test.describe('图片文字搜索', () => {
         .locator('[data-testid="preview-root"]')
         .first(),
     ).toBeVisible({ timeout: 10_000 })
+  })
+
+  test('从设置页启用 OCR 并回填已有照片', async ({ page }) => {
+    await installTauriStub(page, { photoCount: 4, ocrEnabled: false })
+    await page.goto('/')
+    await waitForGridItems(page, 1)
+
+    await page.getByRole('button', { name: '设置' }).click()
+    const dialog = page.getByRole('dialog', { name: '设置' })
+    await expect(dialog).toBeVisible()
+
+    await page.getByLabel('设置分类').getByRole('button', { name: '文字' }).click()
+    const enableSwitch = page.getByRole('switch', { name: '启用本地文字识别' })
+    await expect(enableSwitch).toBeVisible()
+    await expect(enableSwitch).toHaveAttribute('aria-checked', 'false')
+
+    // 默认勾选「索引已有照片」，打开开关即携带 backfill: true
+    await enableSwitch.click()
+    await expect(enableSwitch).toHaveAttribute('aria-checked', 'true')
+
+    await expect
+      .poll(async () => {
+        const calls = (await readInvokes(page)).filter((i) => i.cmd === 'ocr_set_enabled')
+        return calls.length
+      })
+      .toBeGreaterThan(0)
+    const call = (await readInvokes(page)).find((i) => i.cmd === 'ocr_set_enabled')
+    expect(call?.args).toMatchObject({ enabled: true, backfill: true })
   })
 })
