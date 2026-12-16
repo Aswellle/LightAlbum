@@ -30,6 +30,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 #### Fixed
 
 - **识别字典来源未校验** —— 模型下载只校验两个 ONNX 文件，识别字典来源 `inference.yml` 未做 SHA-256/大小校验；现在三个文件都按内置清单校验。`src-tauri/src/ocr/models.rs`
+- **移除非维护的 YAML 依赖** —— 用纯 Rust 的 `yaml-rust2` 替换 `serde_yaml_ng`，消除 `unsafe-libyaml`（RUSTSEC-2024-0449）告警；字典解析兼容字符串、整数、实数与布尔标量。`src-tauri/Cargo.toml`、`src-tauri/src/ocr/models.rs`
 
 ## [0.7.3] — 2026-12-10
 
