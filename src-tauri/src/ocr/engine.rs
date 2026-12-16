@@ -30,6 +30,13 @@ pub struct OcrImageResult {
     pub boxes: Vec<BoxRect>,
 }
 
+/// OCR 引擎抽象。调度器只依赖这个 trait，便于替换引擎或在测试中注入假实现。
+pub trait OcrEngine: Send + Sync {
+    /// 对一张已解码、已纠正方向、已限制最长边的 RGB 图片做 OCR。
+    fn recognize(&self, img: &RgbImage) -> Result<OcrImageResult>;
+    fn dict_len(&self) -> usize;
+}
+
 pub struct PpOcrV6OnnxEngine {
     det: Mutex<Session>,
     rec: Mutex<Session>,
@@ -40,22 +47,50 @@ pub struct PpOcrV6OnnxEngine {
     dict: Vec<String>,
 }
 
+impl OcrEngine for PpOcrV6OnnxEngine {
+    fn recognize(&self, img: &RgbImage) -> Result<OcrImageResult> {
+        PpOcrV6OnnxEngine::recognize(self, img)
+    }
+
+    fn dict_len(&self) -> usize {
+        self.dict.len()
+    }
+}
+
 impl PpOcrV6OnnxEngine {
+    /// 从已校验的 `data_dir/models/ppocrv6_small/` 加载。
     pub fn load(data_dir: &Path) -> Result<Self> {
         if !crate::ocr::models::verify_installed(data_dir) {
             return Err(AppError::Other("OCR_MODEL_MISSING".into()));
         }
+        Self::load_files(
+            &det_path(data_dir),
+            &rec_path(data_dir),
+            &dict_path(data_dir),
+        )
+    }
+
+    /// 直接从三个模型文件加载（供 golden 测试指定模型目录）。
+    pub fn load_from_dir(model_dir: &Path) -> Result<Self> {
+        Self::load_files(
+            &model_dir.join("det.onnx"),
+            &model_dir.join("rec.onnx"),
+            &model_dir.join("rec_dict.json"),
+        )
+    }
+
+    fn load_files(det_path: &Path, rec_path: &Path, dict_path: &Path) -> Result<Self> {
         let env = ort_environment()?;
 
         let det = Session::builder(env)
-            .and_then(|mut b| b.commit_from_file(det_path(data_dir)))
+            .and_then(|mut b| b.commit_from_file(det_path))
             .map_err(ort_err)?;
         let rec = Session::builder(env)
-            .and_then(|mut b| b.commit_from_file(rec_path(data_dir)))
+            .and_then(|mut b| b.commit_from_file(rec_path))
             .map_err(ort_err)?;
 
         let dict: Vec<String> = serde_json::from_str(
-            &std::fs::read_to_string(dict_path(data_dir))
+            &std::fs::read_to_string(dict_path)
                 .map_err(|e| AppError::Other(format!("OCR_MODEL_INVALID: dictionary: {e}")))?,
         )
         .map_err(|e| AppError::Other(format!("OCR_MODEL_INVALID: dictionary: {e}")))?;

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::ocr::engine::PpOcrV6OnnxEngine;
+use crate::ocr::engine::{OcrEngine, PpOcrV6OnnxEngine};
 use crate::ocr::image_source;
 use crate::ocr::models;
 use crate::ocr::queue::{self, OcrCounts, OcrJob};
@@ -48,7 +48,7 @@ pub struct OcrRuntime {
     paused: AtomicBool,
     max_image_side: std::sync::atomic::AtomicU32,
     model: Mutex<ModelState>,
-    engine: Mutex<Option<Arc<PpOcrV6OnnxEngine>>>,
+    engine: Mutex<Option<Arc<dyn OcrEngine>>>,
     wake: (Mutex<bool>, Condvar),
 }
 
@@ -105,14 +105,14 @@ impl OcrRuntime {
         self.wake();
     }
 
-    pub fn engine(&self) -> Option<Arc<PpOcrV6OnnxEngine>> {
+    pub fn engine(&self) -> Option<Arc<dyn OcrEngine>> {
         self.engine
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
     }
 
-    fn set_engine(&self, engine: Arc<PpOcrV6OnnxEngine>) {
+    fn set_engine(&self, engine: Arc<dyn OcrEngine>) {
         *self.engine.lock().unwrap_or_else(|p| p.into_inner()) = Some(engine);
     }
 
@@ -168,7 +168,8 @@ pub fn start_scheduler(
                     if models::verify_installed(&data_dir) {
                         match PpOcrV6OnnxEngine::load(&data_dir) {
                             Ok(engine) => {
-                                runtime.set_engine(Arc::new(engine));
+                                let engine: Arc<dyn OcrEngine> = Arc::new(engine);
+                                runtime.set_engine(engine);
                                 runtime.set_model_state(ModelState::Installed);
                             }
                             Err(e) => {
