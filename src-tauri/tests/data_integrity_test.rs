@@ -167,7 +167,7 @@ fn purge_refuses_photos_that_are_not_in_the_trash() {
     .unwrap();
     let id = id_of(&conn, &live.to_string_lossy());
 
-    let removed = photo::purge(&conn, &[id.clone()]).unwrap();
+    let removed = photo::purge(&conn, std::slice::from_ref(&id)).unwrap();
     assert!(removed.is_empty(), "未进入回收站的照片不能被永久删除");
     assert!(
         photo::get_by_id(&conn, &id).unwrap().is_some(),
@@ -189,9 +189,9 @@ fn purge_deletes_trashed_rows_and_reports_them() {
     )
     .unwrap();
     let id = id_of(&conn, &trashed.to_string_lossy());
-    photo::soft_delete(&conn, &[id.clone()]).unwrap();
+    photo::soft_delete(&conn, std::slice::from_ref(&id)).unwrap();
 
-    let removed = photo::purge(&conn, &[id.clone()]).unwrap();
+    let removed = photo::purge(&conn, std::slice::from_ref(&id)).unwrap();
     assert_eq!(removed.len(), 1);
     assert_eq!(removed[0].0, id);
     assert!(photo::get_by_id(&conn, &id).unwrap().is_none());
@@ -215,7 +215,7 @@ fn purge_with_mixed_ids_only_removes_the_trashed_ones() {
     .unwrap();
     let live_id = id_of(&conn, &live.to_string_lossy());
     let trashed_id = id_of(&conn, &trashed.to_string_lossy());
-    photo::soft_delete(&conn, &[trashed_id.clone()]).unwrap();
+    photo::soft_delete(&conn, std::slice::from_ref(&trashed_id)).unwrap();
 
     let removed = photo::purge(&conn, &[live_id.clone(), trashed_id.clone()]).unwrap();
     assert_eq!(removed.len(), 1, "只有回收站里的那张被删除");
@@ -239,7 +239,7 @@ fn purge_skips_watcher_missing_rows_without_deleted_at() {
     // watcher 标记缺失：is_deleted = 1 但 deleted_at 为 NULL
     photo::mark_missing(&conn, &offline.to_string_lossy()).unwrap();
 
-    let removed = photo::purge(&conn, &[id.clone()]).unwrap();
+    let removed = photo::purge(&conn, std::slice::from_ref(&id)).unwrap();
     assert!(removed.is_empty(), "暂时离线的文件不能被当作回收站内容删除");
     assert!(photo::get_by_id(&conn, &id).unwrap().is_some());
 }
@@ -265,7 +265,7 @@ fn trash_list_excludes_watcher_missing_rows() {
     )
     .unwrap();
     let user_id = id_of(&conn, &user_deleted.to_string_lossy());
-    photo::soft_delete(&conn, &[user_id.clone()]).unwrap();
+    photo::soft_delete(&conn, std::slice::from_ref(&user_id)).unwrap();
     photo::mark_missing(&conn, &offline.to_string_lossy()).unwrap();
 
     let filter = PhotoFilter {

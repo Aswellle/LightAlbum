@@ -170,7 +170,7 @@ fn test_reappeared_missing_file_is_reactivated_but_user_delete_is_not() {
         // watcher 因文件暂时消失标记缺失（deleted_at = NULL）
         photo::mark_missing(&conn, "/photos/reappear.jpg").unwrap();
         // 用户主动删除（deleted_at 非 NULL）
-        repo.soft_delete(&[deleted.clone()]).unwrap();
+        repo.soft_delete(std::slice::from_ref(&deleted)).unwrap();
         (reappear, deleted)
     };
 
