@@ -54,7 +54,7 @@ webp  = "0.3"
 rawler = "0.8"
 
 # EXIF 解析
-kamadak-exif = "0.5"
+kamadak-exif = "0.6"
 
 # OCR（本地图片文字搜索）：ONNX Runtime 绑定、模型下载与字典解析
 # ort 固定 2.0.0-rc.15：绑定 ONNX Runtime 1.31.0，CPU EP 为默认路径。
