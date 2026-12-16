@@ -419,7 +419,12 @@ pub async fn albums_delete(
             session_token.as_deref(),
         )?;
     }
-    state.albums.delete(&id)?;
+    {
+        let conn = state.conn()?;
+        state.albums.delete(&id)?;
+        // 删除私密相册后清理它的失败/锁定记录，避免残留行。
+        let _ = crate::auth::lockout::clear(&conn, &id);
+    }
     // 删除私密相册后作废已签发的资源能力。
     state.photo_assets.revoke_album(&id);
     Ok(())

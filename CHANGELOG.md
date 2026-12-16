@@ -10,6 +10,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 #### Fixed
 
 - **资源能力未随隐私归属失效** —— `la-photo` 能力 URL 在签发时记录相册归属；照片之后被加入私密相册时，先前签发的公开能力在有效期内仍可读取。现在协议处理器在每次请求时按**当前**相册归属重新判断：照片属于私密相册时，能力必须绑定该相册且会话令牌仍有效；修改私密状态/密码、删除相册或前端离开/锁定私密相册时，该相册已签发的全部能力立即作废。`src-tauri/src/photo_asset.rs`、`src-tauri/src/commands/album.rs`、`src/components/album/PrivateAlbum.tsx`
+- **删除相册残留锁定记录** —— 删除私密相册时同步清理 `private_album_lockout` 中的失败计数与锁定时间。`src-tauri/src/commands/album.rs`
 
 ### 缩略图
 
