@@ -5,6 +5,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### 缩略图
+
+#### Fixed
+
+- **同内容照片并发写缩略图冲突** —— 原子写入的临时文件名只含进程 ID；两份字节相同的照片（同 `file_hash`）被并行 worker 同时写入同一路径时会共用临时文件，可能导致缩略图损坏。现在临时文件名对每次写入唯一。`src-tauri/src/thumbnail/pipeline.rs`
+
 ### 图片文字搜索
 
 #### Added
