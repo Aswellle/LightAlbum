@@ -330,21 +330,32 @@ fn sha256_file(path: &Path) -> Result<String> {
 }
 
 /// 从模型仓库的 inference.yml 提取 `PostProcess.character_dict`。
+///
+/// 使用纯 Rust 的 `yaml-rust2`：旧依赖 `serde_yaml_ng` 会引入已停止维护的
+/// `unsafe-libyaml`（RUSTSEC-2024-0449）。
 fn parse_character_dict(yml_path: &Path) -> Result<Vec<String>> {
+    use yaml_rust2::{Yaml, YamlLoader};
+
     let raw = std::fs::read_to_string(yml_path)?;
-    let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(&raw)
+    let docs = YamlLoader::load_from_str(&raw)
         .map_err(|e| AppError::Other(format!("OCR_MODEL_INVALID: {e}")))?;
-    let seq = value
-        .get("PostProcess")
-        .and_then(|v| v.get("character_dict"))
-        .and_then(|v| v.as_sequence())
+    let seq = docs
+        .first()
+        .and_then(|doc| doc["PostProcess"]["character_dict"].as_vec())
         .ok_or_else(|| AppError::Other("OCR_MODEL_INVALID: character_dict missing".into()))?;
     let mut dict = Vec::with_capacity(seq.len());
     for item in seq {
-        let s = item.as_str().ok_or_else(|| {
-            AppError::Other("OCR_MODEL_INVALID: character_dict entry is not a string".into())
-        })?;
-        dict.push(s.to_string());
+        match item {
+            Yaml::String(s) => dict.push(s.clone()),
+            Yaml::Integer(i) => dict.push(i.to_string()),
+            Yaml::Real(s) => dict.push(s.clone()),
+            Yaml::Boolean(b) => dict.push(b.to_string()),
+            _ => {
+                return Err(AppError::Other(
+                    "OCR_MODEL_INVALID: character_dict entry is not a scalar string".into(),
+                ))
+            }
+        }
     }
     Ok(dict)
 }
@@ -364,6 +375,19 @@ mod tests {
         .unwrap();
         let dict = parse_character_dict(&yml).unwrap();
         assert_eq!(dict, vec!["a", "中", "b"]);
+    }
+
+    #[test]
+    fn parse_character_dict_handles_quoted_and_plain_scalars() {
+        let dir = tempfile::tempdir().unwrap();
+        let yml = dir.path().join("inference.yml");
+        std::fs::write(
+            &yml,
+            "PostProcess:\n  name: CTCLabelDecode\n  character_dict:\n  - '!'\n  - $\n  - ''''\n  - '\\'\n  - 🚲\n  - 中\nOther:\n  - ignored\n",
+        )
+        .unwrap();
+        let dict = parse_character_dict(&yml).unwrap();
+        assert_eq!(dict, vec!["!", "$", "'", "\\", "🚲", "中"]);
     }
 
     #[test]
