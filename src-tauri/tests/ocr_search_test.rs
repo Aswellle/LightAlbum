@@ -205,3 +205,181 @@ fn failed_jobs_retry_then_stop_at_the_cap() {
         .unwrap();
     assert_eq!(status, "failed");
 }
+
+#[test]
+fn recover_stale_requeues_only_expired_processing_jobs() {
+    let (_dir, conn) = migrated_conn();
+    insert_photo(&conn, "p1", "/photos/a.jpg", "h1");
+    insert_photo(&conn, "p2", "/photos/b.jpg", "h2");
+    queue::enqueue_paths(
+        &conn,
+        &["/photos/a.jpg".to_string(), "/photos/b.jpg".to_string()],
+    )
+    .unwrap();
+
+    let first = queue::claim_next(&conn).unwrap().unwrap();
+    // 模拟进程崩溃：第一条任务停留在 processing 且已超时
+    conn.execute(
+        "UPDATE photo_ocr SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-20 minutes')
+         WHERE photo_id = ?1",
+        params![first.photo_id],
+    )
+    .unwrap();
+
+    // 第二条任务是刚认领的，不应被恢复
+    let second = queue::claim_next(&conn).unwrap().unwrap();
+    assert_ne!(first.photo_id, second.photo_id);
+
+    let recovered = queue::recover_stale(&conn).unwrap();
+    assert_eq!(recovered, 1);
+
+    let status_first: String = conn
+        .query_row(
+            "SELECT status FROM photo_ocr WHERE photo_id = ?1",
+            params![first.photo_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let status_second: String = conn
+        .query_row(
+            "SELECT status FROM photo_ocr WHERE photo_id = ?1",
+            params![second.photo_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(status_first, "pending");
+    assert_eq!(status_second, "processing");
+
+    let reclaimed = queue::claim_next(&conn).unwrap().unwrap();
+    assert_eq!(reclaimed.photo_id, first.photo_id);
+}
+
+#[test]
+fn duplicate_hash_result_is_reused_without_reinference() {
+    let (_dir, conn) = migrated_conn();
+    insert_photo(&conn, "p1", "/photos/a.jpg", "same-hash");
+    insert_photo(&conn, "p2", "/photos/b.jpg", "same-hash");
+    mark_ocr_done(&conn, "p1", "same-hash", "共享的文本 12345");
+
+    queue::enqueue_paths(&conn, &["/photos/b.jpg".to_string()]).unwrap();
+    let job = queue::claim_next(&conn).unwrap().unwrap();
+    assert_eq!(job.photo_id, "p2");
+
+    let shared = queue::find_shared_result(&conn, &job.file_hash, &job.photo_id)
+        .unwrap()
+        .expect("shared OCR result for identical hash");
+    assert_eq!(shared.status, "done");
+    assert_eq!(shared.text.as_deref(), Some("共享的文本 12345"));
+
+    assert!(queue::finish(
+        &conn,
+        &job,
+        &shared.status,
+        shared.text.as_deref(),
+        shared.line_count,
+        shared.mean_conf.unwrap_or(0.0) as f32
+    )
+    .unwrap());
+
+    let mut ids = ocr_page(&conn, "共享的文本");
+    ids.sort();
+    assert_eq!(ids, vec!["p1".to_string(), "p2".to_string()]);
+}
+
+#[test]
+fn retry_failed_and_clear_index_reset_queue_state() {
+    let (_dir, conn) = migrated_conn();
+    insert_photo(&conn, "p1", "/photos/a.jpg", "h1");
+    insert_photo(&conn, "p2", "/photos/b.jpg", "h2");
+    queue::enqueue_paths(
+        &conn,
+        &["/photos/a.jpg".to_string(), "/photos/b.jpg".to_string()],
+    )
+    .unwrap();
+
+    // 一条失败到终态，一条正常完成
+    conn.execute(
+        "UPDATE photo_ocr SET status = 'failed', attempts = 3, last_error = 'x' WHERE photo_id = 'p1'",
+        [],
+    )
+    .unwrap();
+    let job2 = {
+        let job = queue::claim_next(&conn).unwrap().unwrap();
+        job
+    };
+    assert_eq!(job2.photo_id, "p2");
+    queue::finish(&conn, &job2, "done", Some("保留文本"), 1, 0.9).unwrap();
+
+    let counts = queue::counts(&conn).unwrap();
+    assert_eq!(counts.failed, 1);
+    assert_eq!(counts.done, 1);
+
+    let retried = queue::retry_failed(&conn).unwrap();
+    assert_eq!(retried, 1);
+    let attempts: i64 = conn
+        .query_row(
+            "SELECT attempts FROM photo_ocr WHERE photo_id = 'p1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(attempts, 0);
+
+    let removed = queue::clear(&conn).unwrap();
+    assert_eq!(removed, 2);
+    let counts = queue::counts(&conn).unwrap();
+    assert_eq!(counts.done + counts.pending + counts.failed, 0);
+    // FTS 触发器同步删除：旧文本不再命中
+    assert!(ocr_page(&conn, "保留文本").is_empty());
+}
+
+#[test]
+fn prune_private_removes_only_unshared_ocr_rows() {
+    let (_dir, conn) = migrated_conn();
+    insert_photo(&conn, "solo", "/photos/solo.jpg", "h-solo");
+    insert_photo(&conn, "priv", "/photos/priv.jpg", "h-shared");
+    insert_photo(&conn, "pub", "/photos/pub.jpg", "h-shared");
+    mark_ocr_done(&conn, "solo", "h-solo", "独特文本 独有");
+    mark_ocr_done(&conn, "priv", "h-shared", "共享文本 发票");
+    mark_ocr_done(&conn, "pub", "h-shared", "共享文本 发票");
+
+    conn.execute(
+        "INSERT INTO albums (id, name, is_private) VALUES ('a1', 'Private', 1)",
+        [],
+    )
+    .unwrap();
+    for id in ["solo", "priv"] {
+        conn.execute(
+            "INSERT INTO album_photos (album_id, photo_id) VALUES ('a1', ?1)",
+            params![id],
+        )
+        .unwrap();
+    }
+
+    // solo 的 hash 没有其他公开照片引用 → 删除；
+    // priv 的 hash 仍被 pub 引用 → 保留（但全局检索已排除 priv）。
+    let deleted = queue::prune_private(&conn).unwrap();
+    assert_eq!(deleted, 1);
+
+    let solo_rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM photo_ocr WHERE photo_id = 'solo'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let priv_rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM photo_ocr WHERE photo_id = 'priv'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(solo_rows, 0);
+    assert_eq!(priv_rows, 1);
+
+    assert_eq!(ocr_page(&conn, "共享文本 发票"), vec!["pub".to_string()]);
+    let counts = queue::counts(&conn).unwrap();
+    assert_eq!(counts.done, 1, "counts must exclude private photos");
+    assert_eq!(counts.total_photos, 1);
+}

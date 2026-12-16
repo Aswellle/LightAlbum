@@ -72,24 +72,28 @@ fn measure(conn: &Connection, query: &str, reps: usize) -> (f64, usize) {
 #[ignore = "builds a 100k-row corpus; run manually"]
 fn ocr_search_throughput_100k() {
     let dir = tempdir().unwrap();
-    let db_path = dir.path().join("bench.db");
-    let mut conn = Connection::open(&db_path).unwrap();
-    schema::run_migrations(&conn, &db_path).unwrap();
 
-    let build = Instant::now();
-    build_corpus(&mut conn, 100_000);
-    println!("corpus built in {:.1} s", build.elapsed().as_secs_f64());
+    for &n in &[10_000usize, 50_000, 100_000] {
+        let db_path = dir.path().join(format!("bench-{n}.db"));
+        let mut conn = Connection::open(&db_path).unwrap();
+        schema::run_migrations(&conn, &db_path).unwrap();
 
-    let (fts_ms, fts_hits) = measure(&conn, "发票号码", 5);
-    println!("FTS trigram query: {fts_ms:.2} ms/query, total={fts_hits}");
+        let build = Instant::now();
+        build_corpus(&mut conn, n);
+        let build_s = build.elapsed().as_secs_f64();
 
-    let (short_ms, short_hits) = measure(&conn, "发票", 5);
-    println!("instr() short query: {short_ms:.2} ms/query, total={short_hits}");
+        // 预热一次，避免首次 prepare/缓存冷启动混入平均值。
+        let _ = measure(&conn, "发票号码", 1);
+        let (fts_ms, fts_hits) = measure(&conn, "发票号码", 5);
+        let (short_ms, short_hits) = measure(&conn, "发票", 5);
+        let (miss_ms, miss_hits) = measure(&conn, "完全不存在的词", 3);
 
-    let (miss_ms, miss_hits) = measure(&conn, "完全不存在的词", 3);
-    println!("no-match query: {miss_ms:.2} ms/query, total={miss_hits}");
-
-    assert_eq!(fts_hits, 2_000);
-    assert_eq!(short_hits, 2_000);
-    assert_eq!(miss_hits, 0);
+        let expected = n / 50;
+        println!(
+            "n={n}: build={build_s:.1}s  FTS={fts_ms:.2}ms ({fts_hits})  instr={short_ms:.2}ms ({short_hits})  miss={miss_ms:.2}ms ({miss_hits})"
+        );
+        assert_eq!(fts_hits, expected);
+        assert_eq!(short_hits, expected);
+        assert_eq!(miss_hits, 0);
+    }
 }
