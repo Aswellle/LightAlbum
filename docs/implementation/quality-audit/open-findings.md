@@ -1,6 +1,7 @@
 # Open Findings
 
 > 更新：2026-12-17（首轮全仓审计结束）。修复记录见 `audit-2026-12-17.md`。
+> LA-ASSET-02（协议未限制 HTTP 方法）已在后续提交修复，不再列为 open。
 
 | ID | 等级 | 状态 | 模块 | 摘要 |
 |---|---|---|---|---|
@@ -9,7 +10,6 @@
 | LA-FS-02 | P3 | Open | 永久删除 | `photos_purge` 先删 DB 行、后 best-effort 删原文件；文件删除失败时记录已消失、原文件成为无跟踪孤儿且无重试入口 |
 | LA-CI-01 | P2 | Open | CI / 供应链 | 依赖审计 workflow 未覆盖 `sidecar/`（Sharp）依赖；注释引用的 `.github/audit-allowlist.md` 不存在；现实存在 LA-DEP-01 高危公告未被门禁发现 |
 | LA-DEP-02 | P3 | Open | 前端 dev 依赖 | `semver`（`@vitejs/plugin-react > @babel/core > semver`）moderate 公告（GHSA-rfgr-cjwv-66j6），仅构建期 |
-| LA-ASSET-02 | P3 | Open | `la-photo` 协议 | 协议处理器未限制 HTTP 方法（GET/HEAD）；任意方法均返回文件字节 |
 | LA-DEP-04 | Info | Open（已记录） | Rust 依赖 | `chrono 0.4.45` unmaintained（RUSTSEC-2026-0543），来自 `rawler 0.8`；`SECURITY.md` 已登记为允许项 |
 
 ## 修复建议
@@ -36,6 +36,3 @@
 
 - 通过升级 `@vitejs/plugin-react` / `@babel/core` 或 pnpm override 将 `semver` 提升到 `>=6.3.2`，并重跑 lint/typecheck/build/e2e。
 
-### LA-ASSET-02：HTTP 方法
-
-- 在 `photo_asset::handle_request` 开头对非 `GET`/`HEAD` 返回 405。

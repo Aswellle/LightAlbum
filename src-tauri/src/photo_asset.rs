@@ -47,7 +47,7 @@ use crate::state::AppState;
 use crate::thumbnail::ThumbSize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use tauri::http::{header, Request, Response, StatusCode};
+use tauri::http::{header, Method, Request, Response, StatusCode};
 use tauri::{Manager, UriSchemeContext, Wry};
 
 /// 自定义协议名（不叫 `asset`，与 Tauri 内置的静态资源协议区分开）。
@@ -202,6 +202,11 @@ pub fn register(builder: tauri::Builder<Wry>) -> tauri::Builder<Wry> {
 }
 
 fn handle_request(ctx: UriSchemeContext<'_, Wry>, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
+    // 能力 URL 是只读资源：只接受 GET/HEAD，其它方法一律拒绝，避免协议语义被误用。
+    if !method_allowed(request.method()) {
+        return error_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+
     let path = request.uri().path();
     // 只接受 `/v1/<token>`，其它路径一律拒绝，不做任何文件系统猜测。
     let token = match path.strip_prefix("/v1/") {
@@ -316,6 +321,11 @@ fn error_response(status: StatusCode, message: &str) -> Response<Vec<u8>> {
         .header(header::CACHE_CONTROL, "no-store")
         .body(message.as_bytes().to_vec())
         .expect("static response builds")
+}
+
+/// 能力 URL 是只读资源，只接受 GET/HEAD。
+fn method_allowed(method: &Method) -> bool {
+    matches!(*method, Method::GET | Method::HEAD)
 }
 
 /// 当前仍属于私密相册的全部 album_id。
@@ -472,6 +482,21 @@ mod tests {
         )
         .unwrap();
         assert!(current_private_albums(&conn, "p1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn asset_protocol_only_accepts_read_methods() {
+        assert!(method_allowed(&Method::GET));
+        assert!(method_allowed(&Method::HEAD));
+        for method in [
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ] {
+            assert!(!method_allowed(&method), "{method} must be rejected");
+        }
     }
 
     #[test]
