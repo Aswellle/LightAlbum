@@ -75,7 +75,12 @@ fn write_thumbnail_atomic(path: &std::path::Path, bytes: Vec<u8>) -> Result<()> 
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "thumb.webp".into());
-    let tmp = parent.join(format!(".{file_name}.{}.tmp", std::process::id()));
+    // 临时文件名必须对每次写入唯一：缩略图按 file_hash 命名，两份字节完全相同
+    // 的照片（不同 photo_id）可能在同一时刻由不同 worker 写入同一最终路径；
+    // 只用 pid 会使两个线程共用同一个临时文件（交错写入/互相删除/rename 失败）。
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = parent.join(format!(".{file_name}.{}.{}.tmp", std::process::id(), seq));
     std::fs::write(&tmp, bytes)?;
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
@@ -942,6 +947,35 @@ mod tests {
             leftovers.is_empty(),
             "temp files left behind: {leftovers:?}"
         );
+    }
+
+    #[test]
+    fn atomic_write_is_safe_for_concurrent_writers_to_the_same_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ab").join("ab12.s.webp");
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let p = path.clone();
+                std::thread::spawn(move || {
+                    write_thumbnail_atomic(&p, vec![i as u8; 4096]).unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes.len(), 4096, "final thumbnail must be complete");
+        assert!(
+            bytes.iter().all(|b| *b == bytes[0]),
+            "concurrent writers must not interleave bytes"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp files should remain");
     }
 
     #[test]
