@@ -215,18 +215,25 @@ fn handle_request(ctx: UriSchemeContext<'_, Wry>, request: Request<Vec<u8>>) -> 
         return error_response(StatusCode::FORBIDDEN, "expired or unknown capability");
     };
 
-    // 私密照片：每次请求都重新校验会话。会话过期、被撤销或应用重启后，
-    // 即使令牌还在有效期内也无法继续读取。
-    if let Some(ref album_id) = cap.required_album {
-        let allowed = cap
-            .session_token
-            .as_deref()
-            .map(|value| {
-                crate::auth::session::verify_token(state.hmac_secret.as_slice(), value, album_id)
-            })
-            .unwrap_or(false);
-        if !allowed {
-            return error_response(StatusCode::FORBIDDEN, "session expired");
+    // 私密照片：每次请求都按**当前**相册归属重新判断。这既能拦截会话过期，
+    // 也能拦截「照片公开时签发的能力在照片转入私密相册后仍可用」的越权。
+    let authorized = match state.conn() {
+        Ok(conn) => current_private_albums(&conn, &cap.photo_id).map(|albums| {
+            capability_authorized(
+                state.hmac_secret.as_slice(),
+                cap.required_album.as_deref(),
+                cap.session_token.as_deref(),
+                &albums,
+            )
+        }),
+        Err(e) => Err(e),
+    };
+    match authorized {
+        Ok(true) => {}
+        Ok(false) => return error_response(StatusCode::FORBIDDEN, "session expired"),
+        Err(e) => {
+            tracing::warn!("photo asset authorization lookup failed: {e}");
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "lookup failed");
         }
     }
 
@@ -311,6 +318,43 @@ fn error_response(status: StatusCode, message: &str) -> Response<Vec<u8>> {
         .expect("static response builds")
 }
 
+/// 当前仍属于私密相册的全部 album_id。
+///
+/// 协议处理器在每次请求时查询它，而不是只看签发时记录的状态，这样
+/// 「公开时签发的 URL」在照片之后被加入私密相册时也会立即被拒绝。
+fn current_private_albums(conn: &rusqlite::Connection, photo_id: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT ap.album_id FROM album_photos ap \
+         INNER JOIN albums a ON a.id = ap.album_id \
+         WHERE ap.photo_id = ?1 AND COALESCE(a.is_private, 0) = 1",
+    )?;
+    let rows = stmt.query_map([photo_id], |row| row.get::<_, String>(0))?;
+    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
+/// 判断一条能力在当前相册归属下是否仍然可用。
+///
+/// - 照片当前不属于任何私密相册：允许；
+/// - 照片当前属于私密相册：能力必须在签发时绑定到其中一个相册，并且
+///   随能力保存的会话令牌对该相册仍有效（签名、相册绑定、未过期）。
+fn capability_authorized(
+    secret: &[u8],
+    cap_required_album: Option<&str>,
+    cap_session_token: Option<&str>,
+    current_private_albums: &[String],
+) -> bool {
+    if current_private_albums.is_empty() {
+        return true;
+    }
+    let (Some(bound_album), Some(token)) = (cap_required_album, cap_session_token) else {
+        return false;
+    };
+    current_private_albums
+        .iter()
+        .any(|album| album == bound_album)
+        && crate::auth::session::verify_token(secret, token, bound_album)
+}
+
 /// 为一张照片签发能力 URL。调用方必须已经完成鉴权。
 pub fn issue_url(
     state: &AppState,
@@ -346,4 +390,114 @@ pub type SharedCapabilities = Arc<CapabilityStore>;
 /// 统一的「未授权」错误，与既有 TOKEN_REQUIRED 契约保持一致。
 pub fn token_required() -> AppError {
     AppError::Other("TOKEN_REQUIRED".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::session::generate_token;
+
+    const SECRET: &[u8] = b"asset-unit-test-secret";
+
+    #[test]
+    fn public_capability_is_rejected_once_photo_becomes_private() {
+        // 公开时签发：无绑定相册、无会话令牌
+        assert!(capability_authorized(SECRET, None, None, &[]));
+        // 照片之后进入私密相册：旧能力立即失效
+        let albums = vec!["album-a".to_string()];
+        assert!(!capability_authorized(SECRET, None, None, &albums));
+    }
+
+    #[test]
+    fn private_capability_requires_matching_album_and_valid_token() {
+        let token = generate_token(SECRET, "album-a");
+        let albums = vec!["album-a".to_string()];
+        assert!(capability_authorized(
+            SECRET,
+            Some("album-a"),
+            Some(&token),
+            &albums
+        ));
+        // 令牌绑定的相册与当前私密相册不匹配
+        assert!(!capability_authorized(
+            SECRET,
+            Some("album-b"),
+            Some(&token),
+            &albums
+        ));
+        // 令牌属于另一个相册
+        assert!(!capability_authorized(
+            SECRET,
+            Some("album-a"),
+            Some("forged-token"),
+            &albums
+        ));
+        // 缺少会话令牌
+        assert!(!capability_authorized(
+            SECRET,
+            Some("album-a"),
+            None,
+            &albums
+        ));
+    }
+
+    #[test]
+    fn current_private_albums_tracks_privacy_transitions() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE albums (id TEXT PRIMARY KEY, is_private INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE album_photos (album_id TEXT NOT NULL, photo_id TEXT NOT NULL);",
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO albums (id, is_private) VALUES ('a1', 1);
+             INSERT INTO albums (id, is_private) VALUES ('a2', 0);
+             INSERT INTO album_photos (album_id, photo_id) VALUES ('a1', 'p1');
+             INSERT INTO album_photos (album_id, photo_id) VALUES ('a2', 'p1');",
+        )
+        .unwrap();
+
+        // 只有私密相册计入
+        assert_eq!(current_private_albums(&conn, "p1").unwrap(), vec!["a1"]);
+        // 相册取消私密后不再计入
+        conn.execute("UPDATE albums SET is_private = 0 WHERE id = 'a1'", [])
+            .unwrap();
+        assert!(current_private_albums(&conn, "p1").unwrap().is_empty());
+        // 移出私密相册后不再计入
+        conn.execute("UPDATE albums SET is_private = 1 WHERE id = 'a2'", [])
+            .unwrap();
+        conn.execute(
+            "DELETE FROM album_photos WHERE album_id = 'a2' AND photo_id = 'p1'",
+            [],
+        )
+        .unwrap();
+        assert!(current_private_albums(&conn, "p1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn capability_revocation_invalidates_album_and_all() {
+        let store = CapabilityStore::new();
+        let public = store.issue("p-public", AssetKind::ThumbS, None, None);
+        let private = store.issue(
+            "p-private",
+            AssetKind::Original,
+            Some("album-a".into()),
+            Some("token-a".into()),
+        );
+        let other = store.issue(
+            "p-other",
+            AssetKind::ThumbM,
+            Some("album-b".into()),
+            Some("token-b".into()),
+        );
+
+        store.revoke_album("album-a");
+        assert!(store.lookup(&public).is_some());
+        assert!(store.lookup(&private).is_none());
+        assert!(store.lookup(&other).is_some());
+
+        store.revoke_all();
+        assert!(store.lookup(&public).is_none());
+        assert!(store.lookup(&other).is_none());
+    }
 }

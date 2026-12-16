@@ -462,6 +462,9 @@ export async function installTauriStub(page: Page, options: StubOptions = {}): P
               return null
             }
 
+            case 'album_lock_session':
+              return null
+
             case 'album_check_token':
               return (
                 issuedToken != null &&

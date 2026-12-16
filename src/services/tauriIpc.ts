@@ -263,6 +263,9 @@ export const api = {
     /** SEC-H3 新增：检查已有 token 是否仍有效 */
     checkToken:      (id: string, token: string) =>
       ipc('album_check_token', { id, token }, { silent: true }),
+    /** 离开或锁定私密相册：后端立即作废该相册的资源能力 URL。 */
+    lockSession:     (albumId: string) =>
+      ipc('album_lock_session', { albumId }, { silent: true }),
   },
 
   /** Phase-B M-12：标签系统 */

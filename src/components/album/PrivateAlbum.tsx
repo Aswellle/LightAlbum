@@ -380,6 +380,7 @@ export function PrivateAlbumView({ albumId, albumName, hasPassword }: PrivateAlb
     usePreviewController.getState().close()
     setSessionToken(null)
     usePrivateSessionStore.getState().clearSession(albumId)
+    void api.albums.lockSession(albumId).catch(() => {})
     setUnlocked(false)
     setPrivateAlbumUnlocked(false)
     queryClient.invalidateQueries({ queryKey: ['album', albumId] })
@@ -387,7 +388,10 @@ export function PrivateAlbumView({ albumId, albumName, hasPassword }: PrivateAlb
 
   // 组件卸载（导航到非相册视图等）时同样丢弃会话 token。
   useEffect(() => {
-    return () => usePrivateSessionStore.getState().clearSession(albumId)
+    return () => {
+      usePrivateSessionStore.getState().clearSession(albumId)
+      void api.albums.lockSession(albumId).catch(() => {})
+    }
   }, [albumId])
 
   // 离开该相册时立即上锁：只要当前视图不再是本相册，重置 unlocked 为 false
@@ -400,6 +404,7 @@ export function PrivateAlbumView({ albumId, albumName, hasPassword }: PrivateAlb
       setUnlocked(false)
       setSessionToken(null)  // SEC-H3: discard token when leaving the album
       usePrivateSessionStore.getState().clearSession(albumId)
+      void api.albums.lockSession(albumId).catch(() => {})
       setPrivateAlbumUnlocked(false)
       queryClient.invalidateQueries({ queryKey: ['album', albumId] })
     }
