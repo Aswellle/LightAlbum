@@ -20,6 +20,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **可恢复的后台索引队列** —— DB 驱动的低优先级队列（默认 1 个 worker），支持暂停/恢复、失败重试、重建与清除；相同 `file_hash` 的照片只识别一次，写回前重新校验内容哈希。`src-tauri/src/ocr/queue.rs`、`src-tauri/src/ocr/scheduler.rs`
 - **模型下载与校验** —— 在内置清单中固定 Hugging Face 官方模型 revision 与 SHA-256，支持断点续传、原子安装与失败回滚；不接受任意模型地址。`src-tauri/src/ocr/models.rs`
 
+#### Fixed
+
+- **识别字典来源未校验** —— 模型下载只校验两个 ONNX 文件，识别字典来源 `inference.yml` 未做 SHA-256/大小校验；现在三个文件都按内置清单校验。`src-tauri/src/ocr/models.rs`
+
 ## [0.7.3] — 2026-12-10
 
 ### 应用内更新

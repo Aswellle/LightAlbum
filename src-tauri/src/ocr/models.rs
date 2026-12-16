@@ -22,15 +22,18 @@ pub const MODEL_DIR_NAME: &str = "ppocrv6_small";
 
 const DET_SIZE: u64 = 9_880_512;
 const REC_SIZE: u64 = 21_159_378;
+const REC_YML_SIZE: u64 = 150_579;
 
 const DET_SHA256: &str = "d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e";
 const REC_SHA256: &str = "5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634";
+/// 识别字典来源 `inference.yml` 的 SHA-256。字典决定识别输出，同样必须校验。
+const REC_YML_SHA256: &str = "ab078671bb49f06228eadccd34f1bb501e157f7a047095ffb943ba81512c77d1";
 
 const DET_URL: &str = "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/28fe5895c24fd108c19eb3e8479f4ab385fbfc62/inference.onnx";
 const REC_URL: &str = "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/b8f84f0b80c529de40b4fbb3544b84fa7233a513/inference.onnx";
 const REC_YML_URL: &str = "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/b8f84f0b80c529de40b4fbb3544b84fa7233a513/inference.yml";
 
-pub const TOTAL_DOWNLOAD_BYTES: u64 = DET_SIZE + REC_SIZE;
+pub const TOTAL_DOWNLOAD_BYTES: u64 = DET_SIZE + REC_SIZE + REC_YML_SIZE;
 
 /// 安装后的清单，用于快速判断模型是否完整、是否与当前引擎匹配。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,8 +123,12 @@ pub fn download_and_install(
             progress(downloaded, TOTAL_DOWNLOAD_BYTES);
         })?;
 
-        // 字典来自模型仓库自带的 inference.yml；下载后解析，不单独信任外部文件。
-        download_plain(REC_YML_URL, &yml)?;
+        // 字典来自模型仓库自带的 inference.yml；同样按固定的 SHA-256 与大小校验，
+        // 校验通过后才解析出识别字典。
+        download_verified(REC_YML_URL, &yml, REC_YML_SHA256, REC_YML_SIZE, &mut |n| {
+            downloaded += n;
+            progress(downloaded, TOTAL_DOWNLOAD_BYTES);
+        })?;
         let dict = parse_character_dict(&yml)?;
         if dict.len() < 1000 {
             return Err(AppError::Other(
@@ -190,11 +197,6 @@ fn download_verified(
             "OCR_MODEL_INVALID: sha256 mismatch for {url}"
         )));
     }
-    Ok(())
-}
-
-fn download_plain(url: &str, dest: &Path) -> Result<()> {
-    download_to_file(url, dest, None, &mut |_| {})?;
     Ok(())
 }
 
