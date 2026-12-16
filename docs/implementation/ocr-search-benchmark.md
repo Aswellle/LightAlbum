@@ -15,6 +15,7 @@
 | `fixture_receipt.png` | 1200×360 | 中文发票 3 行 | 合成 |
 | `fixture_mixed.png` | 1200×360 | 英文登机牌 3 行 | 合成 |
 | `fixture_dense.png` | 1200×520 | 英文铭牌 5 行（含长序列号） | 合成 |
+| `fixture_street.png` | 1200×360 | 中英混排 3 行（咖啡招牌 / 营业时间 / 欢迎语） | 合成 |
 | `docs/images/screenshot-library.png` | 约 2000×1300 | 真实应用截图 | 小字号 UI 文本，仅作压力样本，无逐字 ground truth |
 
 ## 2. 识别准确率（字符错误率 CER）
@@ -27,8 +28,10 @@
 | `fixture_receipt` | 3 | 3 | **0%** |
 | `fixture_mixed` | 3 | 3 | **0%** |
 | `fixture_dense` | 5 | 5 | **0%** |
+| `fixture_street` | 3 | 3 | **0%** |
 
-- 检测框全部命中，识别置信度 0.935–1.000。
+- 检测框全部命中，识别置信度 0.969–0.999。
+- 以上 5 张 fixture 已固化为 `src-tauri/tests/fixtures/ocr/` 与自动化测试 `src-tauri/tests/ocr_golden_test.rs`（默认 `#[ignore]`，需要真实模型目录）；测试输出 `overall CER = 0.00% (0 edits / 250 chars)`，逐图耗时（debug 构建）1.7–4.0 s。
 - 真实 UI 截图上，字号较大的文本（“设置”“全选本组”“9张照片 网格”“Ctrl+滚轮”）识别正确；大量 10–14 px 的界面小字出现低置信度误识别。该样本不作为产品准确率指标，只说明 OCR 对小字号文本的边界。
 
 ## 3. 速度
@@ -47,7 +50,7 @@
 - 首次测量时后台同时运行 cargo 编译，det 曾出现 1.4–2.0 s 的偏高值；上表
   为编译结束、机器空闲后的三次测量（705.5 / 705.8 / 705.2 ms，rec 59.9 /
   54.2 / 63.4 ms），波动小于 3%。
-- 4 个合成样本的 warm 合计（空闲前测量）为 2.22 / 2.21 / 2.12 / 1.75 s；
+- 5 个合成样本的 warm 合计为 0.82 / 0.86 / 1.12 / 0.66 / 0.84 s（测量时后台在编译，存在噪声）；
   det 成本主要随输入像素数变化。
 - 以单 worker 计，本机吞吐约 **1.3 张/秒**（约 **78 张/分钟**）。
   10 万张图库的首次全量索引约需 **21 小时**，属于后台低优先级任务；
@@ -71,24 +74,31 @@
 
 ## 5. 检索质量（Query Recall@K / Precision@K）
 
-当前没有带标注的真实图库语料，**尚未测量** Recall@K / Precision@K。已完成
-的是检索正确性集成测试（`src-tauri/tests/ocr_search_test.rs`）与 10 万行
-规模基准（`src-tauri/tests/ocr_search_bench.rs`，debug 构建）：
+**真实图库语料上的 Recall@K / Precision@K 尚未测量**（没有带标注的真实图库）。
+已完成两层替代验证：
 
-| 查询 | 命中总数 | 首页耗时（5 次平均） |
-|---|---|---|
-| `发票号码`（FTS5 trigram） | 2,000 | **99.5 ms** |
-| `发票`（2 字符，`instr()` 回退） | 2,000 | **264.7 ms** |
-| `完全不存在的词`（FTS，无命中） | 0 | **38.5 ms** |
+1. **微型语料（5 张合成图）**：`ocr_golden_test.rs` 把 5 张图的真实识别结果写入
+   SQLite v8 的 FTS5 索引，每张图用第一行文本作为查询词（5 条查询均唯一命中）：
+   **Recall@1 = 1.00，Precision@1 = 1.00**（5/5）。语料规模很小，只证明检索
+   链路与 OCR 输出正确连接，不能代表真实图库质量。
+2. **规模基准**（`src-tauri/tests/ocr_search_bench.rs`，debug 构建，含 FTS 触发器）：
 
-10 万行语料构建耗时 18.6 s（含 FTS 触发器）。短查询回退仍是一次 10 万行的
-`instr()` 扫描，这是 1–2 字符查询的成本上限；长查询走 FTS 索引。两点均
-满足「不加载全部结果、keyset 分页」的约束。
+| 语料规模 | 构建耗时 | FTS trigram 长查询 | `instr()` 2 字符短查询 | 无命中查询 |
+|---|---|---|---|---|
+| 10,000 | 3.5 s | **18.0 ms**（命中 200） | **47.9 ms**（命中 200） | 13.9 ms |
+| 50,000 | 17.9 s | **85.8 ms**（命中 1,000） | **169.5 ms**（命中 1,000） | 39.6 ms |
+| 100,000 | 50.3 s | **109.8 ms**（命中 2,000） | **334.4 ms**（命中 2,000） | 47.6 ms |
 
-已完成的功能性验证：
+短查询回退仍是一次全表 `instr()` 扫描（10 万行约 334 ms），这是 1–2 字符查询的
+成本上限；长查询走 FTS 索引。两者都沿用 keyset 分页，不加载全部结果。
+
+3. **滚动性能回归**（`pnpm exec playwright test performance.spec.ts`，3/3 通过）：
+   10,000 / 50,000 / 100,000 张照片下 DOM 节点保持 23–26 个，无退化。
+
+功能正确性：
 
 - 长查询（≥3 字符）走 FTS5 trigram，短查询（1–2 字符）走 `instr()` 回退，
-  两者在 4 张合成样本的文本库上均返回正确照片；
+  两者在 5 张合成样本的文本库上均返回正确照片；
 - 私密相册照片不出现在全局结果中，也不进入队列；
 - 同一内容（`file_hash` 相同）只识别一次，结果可复用。
 
@@ -112,6 +122,11 @@ cd src-tauri
 cargo test --test ocr_search_test
 # 手动验证模型下载（约 31 MB）：
 cargo test --test ocr_model_download -- --ignored --nocapture
+# golden 图像推理 + 微型语料检索（需要模型目录）：
+LIGHTALBUM_OCR_MODEL_DIR=<含 det.onnx/rec.onnx/rec_dict.json 的目录> \
+  cargo test --test ocr_golden_test -- --ignored --nocapture
+# 10k/50k/100k 检索基准：
+cargo test --test ocr_search_bench -- --ignored --nocapture
 ```
 
 ## 7. 已知限制

@@ -206,8 +206,9 @@
 
 - 已固定 `ort = 2.0.0-rc.15`（`ort-sys` 同版本），在仓库外的 `_ocr_spike` 最小 crate 中完成依赖解析与编译准备。
 - 已从官方 HF 仓库下载两个 ONNX 模型与配置，记录字节数与 SHA-256（见上表）；已用 Python 从 `rec/inference.yml` 导出识别字典（18,708 项）供 Rust 解码。
-- 已按官方 PaddleX 代码实现 det resize/normalize/DB 后处理（轴对齐近似）与 rec resize/normalize/CTC greedy decode，并在 release 构建上跑通 4 张合成 golden fixture：
-  - 4 张样本的全部文本行识别正确（CER 0%），置信度 0.935–1.000；
+- 已按官方 PaddleX 代码实现 det resize/normalize/DB 后处理（轴对齐近似）与 rec resize/normalize/CTC greedy decode，并在 release 构建上跑通 5 张合成 golden fixture（已固化到 `src-tauri/tests/fixtures/ocr/` 与 `ocr_golden_test.rs`）：
+  - 5 张样本的全部文本行识别正确（CER 0%，250 字符 0 编辑），置信度 0.969–0.999；
+  - 5 张图的真实识别结果写入 v8 FTS 索引后，5 条唯一查询 Recall@1 = Precision@1 = 1.00；
   - 单张 warm 总耗时约 1.1–2.2 s（det ≈1.0–2.0 s，rec ≈0.1–0.2 s）；
   - 峰值工作集 620.9 MB，cold+warm 两次推理 CPU 时间 1.75 s；
   - 详细数据与复现步骤见 `docs/implementation/ocr-search-benchmark.md`。
