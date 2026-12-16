@@ -55,7 +55,7 @@ DirectML 可用。
 
 ## 4. 分发与合规检查清单
 
-- [ ] 发布包内保留本文件与 Apache-2.0 许可文本（模型下载页面同时提供）。
+- [ ] 发布包内保留本文件与 Apache-2.0 许可全文（`docs/implementation/LICENSE-APACHE-2.0.txt`，模型下载页面同时提供）。
 - [ ] 模型下载地址固定为 Hugging Face 官方仓库的固定 revision；不得改为
       镜像或用户可配置地址。
 - [ ] 不把 PaddleOCR/PaddlePaddle 商标用作 LightAlbum 的名称、图标或背书暗示。
