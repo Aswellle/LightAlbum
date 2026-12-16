@@ -119,6 +119,8 @@ export interface IpcCommands {
   album_verify_password:(args: { id: string; password: string }) => string | null
   /** SEC-H3 新增：检查 token 是否仍有效（未过期且绑定相册匹配）*/
   album_check_token:    (args: { id: string; token: string }) => boolean
+  /** 离开/锁定私密相册时立即作废该相册已签发的资源能力 URL */
+  album_lock_session:   (args: { albumId: string }) => void
 
   // ── OCR 图片文字搜索 ──
   ocr_status:           () => OcrStatus

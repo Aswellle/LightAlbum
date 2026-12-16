@@ -240,6 +240,9 @@ pub async fn album_set_private(
         .albums
         .set_private(&id, is_private, password_hash.as_deref())?;
 
+    // 对隐私状态或密码的修改做废该相册已签发的全部能力 URL。
+    state.photo_assets.revoke_album(&id);
+
     // OCR 隐私边界：照片转入私密后，清理不再公开可见的文字索引；
     // 转回公开后重新入队（若 OCR 已启用）。
     if state.ocr.is_enabled() {
@@ -416,7 +419,22 @@ pub async fn albums_delete(
             session_token.as_deref(),
         )?;
     }
-    state.albums.delete(&id)
+    state.albums.delete(&id)?;
+    // 删除私密相册后作废已签发的资源能力。
+    state.photo_assets.revoke_album(&id);
+    Ok(())
+}
+
+/// 前端离开/锁定私密相册时调用：立即作废该相册已签发的 la-photo 能力 URL。
+///
+/// 恢复（revoke）是安全兜底动作，不需要鉴权；即使被拒绝也不会泄露任何数据。
+#[tauri::command]
+pub async fn album_lock_session(
+    album_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    state.photo_assets.revoke_album(&album_id);
+    Ok(())
 }
 
 /// List photos belonging to an album, paginated by cursor. `limit` defaults to 100, max 500.

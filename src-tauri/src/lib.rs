@@ -101,6 +101,7 @@ pub fn run() {
             commands::album::album_set_private,     // v2 新增
             commands::album::album_verify_password, // v2 新增；SEC-H3：返回 HMAC token
             commands::album::album_check_token,     // SEC-H3 新增：验证 token 是否有效
+            commands::album::album_lock_session,    // 离开/锁定私密相册时作废资源能力 URL
             // ── 标签（Phase-B M-12）──────────────────────
             commands::tag::tags_list,
             commands::tag::tags_create,
