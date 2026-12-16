@@ -250,7 +250,7 @@ fn test_soft_delete_and_restore() {
     let id = page.items[0].id.clone();
 
     // 软删除
-    photo::soft_delete(&conn, &[id.clone()]).unwrap();
+    photo::soft_delete(&conn, std::slice::from_ref(&id)).unwrap();
 
     let normal_page = photo::query_paged(&conn, &PhotoFilter::default(), None, 10).unwrap();
     assert_eq!(
@@ -266,7 +266,7 @@ fn test_soft_delete_and_restore() {
     assert_eq!(trash_page.total, 1, "Deleted photo should appear in trash");
 
     // 恢复
-    photo::restore(&conn, &[id.clone()]).unwrap();
+    photo::restore(&conn, std::slice::from_ref(&id)).unwrap();
     let restored_page = photo::query_paged(&conn, &PhotoFilter::default(), None, 10).unwrap();
     assert_eq!(
         restored_page.total, 1,
@@ -415,7 +415,7 @@ fn test_tags_add_to_photo_usage_count() {
     assert_eq!(tag.usage_count, 0);
 
     // 添加标签
-    tag::add_photo_tags(&conn, photo_id, &[tag.id.clone()]).unwrap();
+    tag::add_photo_tags(&conn, photo_id, std::slice::from_ref(&tag.id)).unwrap();
 
     let updated_tags = tag::list_tags(&conn).unwrap();
     let updated = updated_tags.iter().find(|t| t.id == tag.id).unwrap();
@@ -425,7 +425,7 @@ fn test_tags_add_to_photo_usage_count() {
     );
 
     // 移除标签
-    tag::remove_photo_tags(&conn, photo_id, &[tag.id.clone()]).unwrap();
+    tag::remove_photo_tags(&conn, photo_id, std::slice::from_ref(&tag.id)).unwrap();
     let after_remove = tag::list_tags(&conn).unwrap();
     let after = after_remove.iter().find(|t| t.id == tag.id).unwrap();
     assert_eq!(after.usage_count, 0, "Trigger should decrement usage_count");

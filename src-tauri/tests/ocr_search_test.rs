@@ -303,10 +303,7 @@ fn retry_failed_and_clear_index_reset_queue_state() {
         [],
     )
     .unwrap();
-    let job2 = {
-        let job = queue::claim_next(&conn).unwrap().unwrap();
-        job
-    };
+    let job2 = queue::claim_next(&conn).unwrap().unwrap();
     assert_eq!(job2.photo_id, "p2");
     queue::finish(&conn, &job2, "done", Some("保留文本"), 1, 0.9).unwrap();
 
