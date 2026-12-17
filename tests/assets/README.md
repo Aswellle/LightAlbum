@@ -98,6 +98,9 @@ cargo test --test ocr_real_images_test -- --ignored --nocapture --test-threads=1
 
 `ocr_image_source_test` 覆盖三条解码分支：常规格式、HEIC/HEIF/AVIF（Sharp
 sidecar，需要 `src-tauri/binaries/sharp-worker-*`）、相机 RAW（rawler 内嵌预览）。
+其中「扩展名与内容不符」的用例会同时扫描 `LIGHTALBUM_TEST_ASSETS` 与
+`LIGHTALBUM_TEST_IMAGES`（后者可选）。两个目录都只从环境变量读取，
+测试代码里不硬编码任何本机路径。
 `ocr_real_images_test` 对真实截图断言可验证的客观事实（能识别出文本、无控制
 字符、耗时上限、写入后可被检索），不硬编码具体文案。
 
