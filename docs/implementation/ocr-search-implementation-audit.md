@@ -2,7 +2,7 @@
 
 > 阶段：Phase 1（仓库审计）+ Phase 2 计划
 > 执行日期：2026-12-15
-> 仓库：`D:/workspace/Programs/lightablum/LightAlbum`
+> 仓库：本地工作副本（路径略）
 
 ## 0. 执行时的真实仓库状态
 

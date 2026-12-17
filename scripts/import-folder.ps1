@@ -1,5 +1,5 @@
 # Drive LightAlbum's native folder picker deterministically.
-# Usage: powershell -NoProfile -File scripts\import-folder.ps1 -Path "D:\...\testing-images"
+# Usage: powershell -NoProfile -File scripts\import-folder.ps1 -Path "<folder-to-import>"
 param([Parameter(Mandatory = $true)][string]$Path)
 
 $ErrorActionPreference = 'Stop'
