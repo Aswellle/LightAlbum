@@ -454,15 +454,27 @@ export const SearchBox = memo(function SearchBox() {
     let cancelled = false
     api.search.suggestions(q, 5).then((res) => {
       if (cancelled) return
-      const hasAny =
-        res.fileNames.length > 0 || res.cameras.length > 0 || res.tags.length > 0
       setSuggestions({ fileNames: res.fileNames, cameras: res.cameras, tags: res.tags })
-      setShowSuggestions(hasAny)
-      // 有建议时隐藏历史
-      if (hasAny) setShowHistory(false)
     }).catch(() => { /* 建议失败静默 */ })
     return () => { cancelled = true }
   }, [debouncedSuggQuery])
+
+  // ── 下拉可见性：四路建议（含 OCR）任一有结果就显示 ──
+  // OCR 建议与文件名/相机/标签建议来自两个独立请求，任一先返回都可能
+  // 决定下拉是否出现；集中在这里派生，避免两边互相覆盖可见性状态。
+  useEffect(() => {
+    if (query.trim().length === 0) {
+      setShowSuggestions(false)
+      return
+    }
+    const hasAny =
+      suggestions.fileNames.length > 0 ||
+      suggestions.cameras.length > 0 ||
+      suggestions.tags.length > 0 ||
+      ocrSuggestions.length > 0
+    setShowSuggestions(hasAny)
+    if (hasAny) setShowHistory(false)
+  }, [suggestions, ocrSuggestions, query])
 
   // ── Ctrl+F 全局聚焦 ──────────────────────────────────
   useEffect(() => {
@@ -520,6 +532,7 @@ export const SearchBox = memo(function SearchBox() {
     setShowHistory(false)
     setShowSuggestions(false)
     setSuggestions({ fileNames: [], cameras: [], tags: [] })
+    setOcrSuggestions([])
     setView({ type: 'all_photos' })
   }, [setQuery, setOpen, setView])
 
