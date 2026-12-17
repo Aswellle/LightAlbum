@@ -34,6 +34,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **移除非维护的 YAML 依赖** —— 用纯 Rust 的 `yaml-rust2` 替换 `serde_yaml_ng`，消除 `unsafe-libyaml`（RUSTSEC-2024-0449）告警；字典解析兼容字符串、整数、实数与布尔标量。`src-tauri/Cargo.toml`、`src-tauri/src/ocr/models.rs`
 - **图片文字建议不显示** —— 搜索下拉的可见性原先只看文件名/相机/标签三路建议，OCR 命中片段单独有结果时下拉不会出现；现在任一路有结果就显示，清除搜索时一并丢弃已加载的 OCR 建议。`src/components/common/SearchBox.tsx`
 
+### 测试与工具
+
+#### Added
+
+- **OCR 实机验证脚本** —— `scripts/deskdive-*.py`、`scripts/ui-*.ps1` 用 DeskDive 与本机窗口 API 驱动真实应用：导入文件夹、搜索、预览、私密排除。产物写入 `out/`（已忽略）。
+
 ## [0.7.3] — 2026-12-10
 
 ### 应用内更新

@@ -9,6 +9,8 @@
 // 需要准备测试图片：
 //   test/fixtures/sample.jpg   — 任意 JPEG（必需，由脚本自动生成）
 //   test/fixtures/sample.heic  — 可选，测试 HEIC 路径（无则跳过）
+//     来源：https://github.com/strukturag/libheif/blob/master/examples/example.heic
+//     许可 LGPL-3.0，不随仓库分发；本地验证时手动复制到 fixtures/。
 //
 // 测试项目：
 //   1. ping              — 进程存活

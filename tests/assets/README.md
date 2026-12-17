@@ -77,3 +77,37 @@ ffmpeg -f lavfi -i "testsrc2=size=1200x800:rate=1" -frames:v 1 -q:v 3 \
 ffmpeg -i tests/assets/images/sample.jpg -c:v libaom-av1 -still-picture 1 -crf 30 \
   tests/assets/images/sample.avif
 ```
+
+## OCR 实机测试
+
+`ocr_image_source_test.rs`、`ocr_pipeline_test.rs`、`ocr_real_images_test.rs` 默认
+`#[ignore]`，需要真实模型与图片：
+
+```bash
+# 模型目录（det.onnx / rec.onnx / rec_dict.json）
+export LIGHTALBUM_OCR_MODEL_DIR=/path/to/model-dir
+# 图片资产目录（sample.heic / sample.avif / raw/*）
+export LIGHTALBUM_TEST_ASSETS=$PWD/tests/assets/images
+# 真实截图目录（任意含文字的 jpg/png）
+export LIGHTALBUM_TEST_IMAGES=/path/to/real-images
+
+cargo test --test ocr_image_source_test -- --ignored --nocapture --test-threads=1
+cargo test --test ocr_pipeline_test    -- --ignored --nocapture
+cargo test --test ocr_real_images_test -- --ignored --nocapture --test-threads=1
+```
+
+`ocr_image_source_test` 覆盖三条解码分支：常规格式、HEIC/HEIF/AVIF（Sharp
+sidecar，需要 `src-tauri/binaries/sharp-worker-*`）、相机 RAW（rawler 内嵌预览）。
+`ocr_real_images_test` 对真实截图断言可验证的客观事实（能识别出文本、无控制
+字符、耗时上限、写入后可被检索），不硬编码具体文案。
+
+### sidecar 冒烟测试的 HEIC 夹具
+
+`sidecar/test/smoke.js` 的 HEIC 用例需要 `sidecar/test/fixtures/sample.heic`。
+该文件来自 libheif 示例（LGPL-3.0），**不随仓库分发**，本地验证时手动复制：
+
+```bash
+cp tests/assets/images/sample.heic sidecar/test/fixtures/sample.heic
+```
+
+没有该文件时冒烟测试会跳过 HEIC 用例并打印 `export HEIC skipped`。

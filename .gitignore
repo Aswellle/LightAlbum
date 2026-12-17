@@ -46,3 +46,10 @@ docs/superpowers/
 .full-review/
 .omc/
 src-tauri/.omc/
+
+# 实机验证产物与临时脚本输出
+/out/
+__pycache__/
+
+# sidecar 冒烟测试的可选夹具（HEIC 来自 libheif 示例，LGPL-3.0，不随仓库分发）
+sidecar/test/fixtures/sample.heic
