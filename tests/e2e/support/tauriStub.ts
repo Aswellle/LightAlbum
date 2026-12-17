@@ -97,6 +97,15 @@ export interface StubOptions {
   delayMs?:   number
   /** OCR 初始启用状态（默认 true；设为 false 以验证「启用」流程） */
   ocrEnabled?: boolean
+  /** OCR 模型状态（默认 installed）；'missing' 用于验证下载按钮 */
+  ocrModel?:  'missing' | 'downloading' | 'installed' | 'error'
+  /** OCR 索引计数（默认 pending 1 / done 1）；覆盖以验证进度文案 */
+  ocrCounts?: Partial<{
+    pending: number; processing: number; done: number; empty: number
+    unsupported: number; failed: number
+  }>
+  /** OCR 建议片段（默认一条命中）；设为 [] 验证「无结果不显示下拉」 */
+  ocrSnippets?: Array<{ photoId: string; fileName: string; snippet: string }>
   /** 覆盖 settings_get 的部分字段（如两个预览行为开关） */
   settings?:  {
     theme?:                string
@@ -183,11 +192,14 @@ export async function installTauriStub(page: Page, options: StubOptions = {}): P
   ]
   const delayMs   = options.delayMs   ?? 0
   const ocrEnabled = options.ocrEnabled ?? true
+  const ocrModel  = options.ocrModel  ?? 'installed'
+  const ocrCounts = options.ocrCounts ?? {}
+  const ocrSnippets = options.ocrSnippets ?? null
   const settings  = options.settings  ?? {}
   const thumb     = THUMB_DATA_URL
 
   await page.addInitScript(
-    ({ photos: basePhotos, photoCount, favorites, tagged, tags, delayMs, ocrEnabled, settings, thumb, privateAlbum }) => {
+    ({ photos: basePhotos, photoCount, favorites, tagged, tags, delayMs, ocrEnabled, ocrModel, ocrCounts, ocrSnippets, settings, thumb, privateAlbum }) => {
       // T-01：私密相册的会话状态（仅存在于页面内，模拟后端 token 生命周期）
       let issuedToken: string | null = null
       let failedAttempts = 0
@@ -195,10 +207,11 @@ export async function installTauriStub(page: Page, options: StubOptions = {}): P
       let ocrStatus = {
         enabled: ocrEnabled,
         paused: false,
-        model: { state: 'installed' },
+        model: { state: ocrModel },
         counts: {
           pending: 1, processing: 0, done: 1, empty: 0,
           unsupported: 0, failed: 0, totalPhotos: 0,
+          ...ocrCounts,
         },
         engine: 'ppocrv6_small.ort.1',
         maxImageSide: 2048,
@@ -359,22 +372,21 @@ export async function installTauriStub(page: Page, options: StubOptions = {}): P
               return ocrStatus
             }
             case 'ocr_download_model':
+              ocrStatus = { ...ocrStatus, model: { state: 'installed' } }
+              return ocrStatus
             case 'ocr_retry_failed':
             case 'ocr_rebuild_index':
             case 'ocr_clear_index':
               return ocrStatus
             case 'ocr_suggestions':
+            case 'ocr_search_snippets': {
+              if (ocrSnippets) return ocrSnippets
               return [{
                 photoId: photos[0]?.id ?? 'p-0',
                 fileName: photos[0]?.fileName ?? 'p-0.jpg',
                 snippet: '发票 12345 元',
               }]
-            case 'ocr_search_snippets':
-              return [{
-                photoId: photos[0]?.id ?? 'p-0',
-                fileName: photos[0]?.fileName ?? 'p-0.jpg',
-                snippet: '发票 12345 元',
-              }]
+            }
             case 'thumbnail_get_path':
             // S-01：缩略图与原图都改为后端签发的资源能力 URL；测试里直接
             // 复用 data URL，让 <img> 能立即加载完成。
@@ -544,7 +556,7 @@ export async function installTauriStub(page: Page, options: StubOptions = {}): P
       })
       window.setInterval(sample, 50)
     },
-    { photos, photoCount: options.photoCount, favorites, tagged, tags, delayMs, ocrEnabled, settings, thumb, privateAlbum: options.privateAlbum },
+    { photos, photoCount: options.photoCount, favorites, tagged, tags, delayMs, ocrEnabled, ocrModel, ocrCounts, ocrSnippets, settings, thumb, privateAlbum: options.privateAlbum },
   )
 }
 
