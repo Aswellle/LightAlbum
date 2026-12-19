@@ -90,11 +90,11 @@ fn find_missing_sees_photos_in_nested_subdirectories() {
     .unwrap();
 
     // 一开始都在磁盘上 → 没有缺失
-    assert!(find_missing(&conn, &root_s).unwrap().is_empty());
+    assert!(find_missing(&conn, &root_s, &[]).unwrap().is_empty());
 
     // 删掉深层那张：父目录扫描必须发现它
     std::fs::remove_file(&deep_file).unwrap();
-    let missing = find_missing(&conn, &root_s).unwrap();
+    let missing = find_missing(&conn, &root_s, &[]).unwrap();
     assert_eq!(missing.len(), 1, "嵌套子目录中的缺失文件必须被识别");
     assert_eq!(missing[0], id_of(&conn, &deep_file.to_string_lossy()));
 }
@@ -123,7 +123,7 @@ fn find_missing_does_not_leak_into_sibling_directories() {
 
     // 删除兄弟目录里的文件：扫描 /Photos 不能把它算作缺失
     std::fs::remove_file(&theirs).unwrap();
-    let missing = find_missing(&conn, &photos.to_string_lossy()).unwrap();
+    let missing = find_missing(&conn, &photos.to_string_lossy(), &[]).unwrap();
     assert!(
         missing.is_empty(),
         "/Photos 不能匹配 /Photos2（前缀相同但是兄弟目录）"
@@ -143,7 +143,7 @@ fn find_missing_skips_rows_already_in_the_trash() {
     photo::soft_delete(&conn, &[id]).unwrap();
 
     assert!(
-        find_missing(&conn, &root_s).unwrap().is_empty(),
+        find_missing(&conn, &root_s, &[]).unwrap().is_empty(),
         "已在回收站的照片不参与缺失检测"
     );
 }

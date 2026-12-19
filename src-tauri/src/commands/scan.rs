@@ -413,6 +413,9 @@ pub async fn import_scan(
 //  run_scan — 同步扫描核心（在 spawn_blocking 线程中运行）
 // ─────────────────────────────────────────────────────────
 
+/// 一次扫描里最多记下多少个读不了的位置，供缺失检测跳过它们下面的行。
+const MAX_TRACKED_UNREADABLE: usize = 1000;
+
 /// 同步扫描核心。事件通过 `sink` 发出，不依赖 Tauri 运行时，可直接在基准与
 /// 集成测试中调用。
 pub fn run_scan(
@@ -433,6 +436,10 @@ pub fn run_scan(
     let mut total_indexed: u64 = 0;
     let mut total_discovered: u64 = 0;
     let mut last_emit = start; // 初始化为 start，首批 force_emit 判断用
+                               // 读不了的位置：报告给前端，并且不在它们之下判定“文件已消失”。
+                               // 只记下前一批；多到记不下时缺失检测整体跳过。
+    let mut unreadable: Vec<PathBuf> = Vec::new();
+    let mut unreadable_count: u64 = 0;
 
     // 本扫描造成的图库变化：明细有上限，数量完整（见 LibraryChange）。
     let mut change = LibraryChange::default();
@@ -446,8 +453,15 @@ pub fn run_scan(
         let entries = match batch_result {
             Ok(e) => e,
             Err(e) => {
-                tracing::error!("[Scan] Walk error: {e}");
-                sink.walk_error(&path, &e.to_string());
+                // 读不了的目录或文件。它之下的照片这次没被看到，不能当成已消失：
+                // 记下这个位置，缺失检测时跳过它下面的行。
+                let failed = e.path.clone().unwrap_or_else(|| folder.clone());
+                tracing::warn!("[Scan] Cannot read {}: {e}", failed.display());
+                unreadable_count += 1;
+                if unreadable.len() < MAX_TRACKED_UNREADABLE {
+                    unreadable.push(failed.clone());
+                }
+                sink.walk_error(&failed.to_string_lossy(), &e.message);
                 total_errors += 1;
                 continue;
             }
@@ -768,11 +782,21 @@ pub fn run_scan(
     }
 
     // ── 缺失文件检测 ──
-    let missing_ids = match db.get() {
-        Ok(conn) => differ::find_missing(&conn, &path).unwrap_or_default(),
-        Err(e) => {
-            tracing::error!("[Scan] DB pool during missing detection: {e}");
-            vec![]
+    //
+    // 扫描不完整时，没读到的位置之下的行不参与判定（见 find_missing）。读不了的
+    // 位置多到没有全部记下来时，无法知道哪些行该跳过，整体不做缺失判定。
+    let missing_ids = if unreadable_count as usize > MAX_TRACKED_UNREADABLE {
+        tracing::error!(
+            "[Scan] {path}: {unreadable_count} unreadable paths; skipping missing detection"
+        );
+        Vec::new()
+    } else {
+        match db.get() {
+            Ok(conn) => differ::find_missing(&conn, &path, &unreadable).unwrap_or_default(),
+            Err(e) => {
+                tracing::error!("[Scan] DB pool during missing detection: {e}");
+                vec![]
+            }
         }
     };
     if !missing_ids.is_empty() {
@@ -841,7 +865,7 @@ pub fn run_scan(
         folder: path.clone(),
         total_new,
         total_updated,
-        errors: total_errors,
+        errors: unreadable_count,
         duration_ms,
         cancelled: false,
     };
@@ -855,7 +879,133 @@ pub fn run_scan(
 
 #[cfg(test)]
 mod tests {
-    use super::{library_change_payload, LibraryChange, LIBRARY_EVENT_PATH_CAP};
+    use super::{
+        library_change_payload, run_scan, LibraryChange, ScanOutcome, ScanProgress, ScanSink,
+        ScanStatus, LIBRARY_EVENT_PATH_CAP,
+    };
+    use crate::db::schema;
+    use crate::ocr::scheduler::OcrRuntime;
+    use crate::state::DbPool;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::{Arc, Mutex};
+
+    /// 记录事件的内存出口。
+    #[derive(Default)]
+    struct RecordingSink {
+        outcomes: Mutex<Vec<ScanOutcome>>,
+        changes: Mutex<Vec<LibraryChange>>,
+        walk_errors: Mutex<Vec<(String, String)>>,
+    }
+
+    impl RecordingSink {
+        fn last_change(&self) -> LibraryChange {
+            self.changes
+                .lock()
+                .unwrap()
+                .last()
+                .cloned()
+                .expect("a library:changed event")
+        }
+    }
+
+    impl ScanSink for RecordingSink {
+        fn progress(&self, _progress: &ScanProgress) {}
+
+        fn walk_error(&self, path: &str, error: &str) {
+            self.walk_errors
+                .lock()
+                .unwrap()
+                .push((path.to_string(), error.to_string()));
+        }
+
+        fn completed(&self, outcome: &ScanOutcome, _revision: u64) {
+            self.outcomes.lock().unwrap().push(outcome.clone());
+        }
+
+        fn library_changed(&self, change: &LibraryChange, _revision: u64) {
+            self.changes.lock().unwrap().push(change.clone());
+        }
+    }
+
+    /// 一个临时图库。`library/` 是扫描根：根目录自己的名字不能以点开头。
+    struct Harness {
+        pool: DbPool,
+        /// 数据库文件的所在目录；必须比连接池活得久，所以由这里持有。
+        #[allow(dead_code)]
+        dir: tempfile::TempDir,
+        root: PathBuf,
+        sink: Arc<RecordingSink>,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("library.db");
+            let pool = r2d2::Pool::builder()
+                .max_size(2)
+                .build(r2d2_sqlite::SqliteConnectionManager::file(&db_path))
+                .unwrap();
+            schema::run_migrations(&pool.get().unwrap(), &db_path).unwrap();
+            let root = dir.path().join("library");
+            std::fs::create_dir(&root).unwrap();
+            Self {
+                pool,
+                dir,
+                root,
+                sink: Arc::new(RecordingSink::default()),
+            }
+        }
+
+        /// 写一个文件，返回它入库时使用的路径文本。
+        /// 写一个文件（相对路径用 `/` 分隔），返回它入库时使用的路径文本。
+        /// 逐段拼接，得到的是原生分隔符——扫描器入库用的就是这种写法。
+        fn write(&self, relative: &str, bytes: &[u8]) -> String {
+            let path = relative
+                .split('/')
+                .filter(|part| !part.is_empty())
+                .fold(self.root.clone(), |path, part| path.join(part));
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&path, bytes).unwrap();
+            path.to_string_lossy().into_owned()
+        }
+
+        fn root_text(&self) -> String {
+            self.root.to_string_lossy().into_owned()
+        }
+
+        fn scan(&self) -> ScanOutcome {
+            run_scan(
+                self.pool.clone(),
+                Arc::new(Mutex::new(ScanStatus::default())),
+                Arc::new(AtomicU64::new(0)),
+                Arc::new(OcrRuntime::new(false)),
+                self.sink.as_ref(),
+                self.root_text(),
+                "test-scan".into(),
+            );
+            self.outcomes().pop().expect("scan:completed")
+        }
+
+        fn outcomes(&self) -> Vec<ScanOutcome> {
+            self.sink.outcomes.lock().unwrap().clone()
+        }
+
+        /// 一行的 (是否可见, deleted_at)；没有这一行时为 None。
+        fn row(&self, file_path: &str) -> Option<(bool, Option<String>)> {
+            self.pool
+                .get()
+                .unwrap()
+                .query_row(
+                    "SELECT is_deleted, deleted_at FROM photos WHERE file_path = ?1",
+                    [file_path],
+                    |row| Ok((row.get::<_, i64>(0)? == 0, row.get(1)?)),
+                )
+                .ok()
+        }
+    }
 
     #[test]
     fn change_keeps_a_bounded_detail_and_exact_counts() {
@@ -894,6 +1044,59 @@ mod tests {
         assert_eq!(payload["modified"][0], "/photos/b.jpg");
         assert_eq!(payload["modifiedCount"], 1);
         assert!(LibraryChange::default().is_empty());
+    }
+
+    #[test]
+    fn rescan_marks_only_files_that_are_gone_and_reports_them() {
+        let h = Harness::new();
+        let a = h.write("a.jpg", b"a");
+        let b = h.write("b.jpg", b"b");
+        let nested = h.write("sub/c.jpg", b"c");
+
+        let first = h.scan();
+        assert_eq!(
+            (first.total_new, first.total_updated, first.errors),
+            (3, 0, 0)
+        );
+        assert_eq!(h.sink.last_change().added_total, 3);
+
+        std::fs::remove_file(&b).unwrap();
+        let second = h.scan();
+
+        assert_eq!(
+            (second.total_new, second.total_updated, second.errors),
+            (0, 0, 0)
+        );
+        let change = h.sink.last_change();
+        assert_eq!(change.removed, std::slice::from_ref(&b));
+        assert!(change.added.is_empty() && change.modified.is_empty());
+        // 缺失而不是进回收站：deleted_at 必须为空。其它行不受影响，
+        // 嵌套子目录里的也算在这次扫描之内。
+        assert_eq!(h.row(&b), Some((false, None)));
+        assert_eq!(h.row(&a), Some((true, None)));
+        assert_eq!(h.row(&nested), Some((true, None)));
+    }
+
+    #[test]
+    fn scan_of_an_unreachable_root_reports_it_and_keeps_every_row() {
+        let h = Harness::new();
+        let a = h.write("a.jpg", b"a");
+        let nested = h.write("sub/b.jpg", b"b");
+        h.scan();
+
+        // 扫描根本身读不到（卷离线、根目录权限）：相当于什么都没看到。
+        std::fs::remove_dir_all(&h.root).unwrap();
+        let outcome = h.scan();
+
+        assert_eq!(outcome.errors, 1);
+        let errors = h.sink.walk_errors.lock().unwrap().clone();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].0, h.root_text());
+        // 两行都保持可见；这次扫描没有产生任何图库变化事件。
+        assert_eq!(h.row(&a), Some((true, None)));
+        assert_eq!(h.row(&nested), Some((true, None)));
+        assert_eq!(h.sink.changes.lock().unwrap().len(), 1);
+        assert_eq!(h.outcomes().len(), 2);
     }
 }
 

@@ -712,7 +712,7 @@ fn mode_stages(args: &Args) -> BenchResult<()> {
 
     // 7) 缺失检测：无缺失，整棵取样树。
     let (missing, sweep) = measure(|| {
-        differ::find_missing(&conn, &root_text)
+        differ::find_missing(&conn, &root_text, &[])
             .map(|ids| ids.len())
             .unwrap_or(0)
     });
@@ -742,7 +742,7 @@ fn mode_stages(args: &Args) -> BenchResult<()> {
         fs::remove_file(miss_dir.join(format!("{i:05}.jpg"))).map_err(|e| e.to_string())?;
     }
     let (marked, mark) = measure(|| {
-        let ids = differ::find_missing(&miss_conn, &miss_root).unwrap_or_default();
+        let ids = differ::find_missing(&miss_conn, &miss_root, &[]).unwrap_or_default();
         ids.iter()
             .filter_map(|id| photo::get_by_id(&miss_conn, id).ok().flatten())
             .filter(|photo| photo::mark_missing(&miss_conn, &photo.file_path).is_ok())

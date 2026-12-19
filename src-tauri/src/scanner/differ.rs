@@ -154,8 +154,16 @@ fn path_component_eq(a: std::path::Component<'_>, b: std::path::Component<'_>) -
 /// 这里改为先按 `folder_path` 粗筛（走索引），再用路径组件比较确认该行确实
 /// 在本次扫描根之下，避免把兄弟目录的照片算进来。
 ///
+/// `skip_beneath` 是这次扫描没能读取的位置（权限、卷离线）：它们下面的行
+/// 不参与判定。文件很可能还在，只是这次没看到；把它们标成缺失，一次目录
+/// 权限变化就会让一整个目录的照片从图库里消失。
+///
 /// 只返回 `is_deleted = 0` 的行：已经进入回收站的记录不参与缺失判定。
-pub fn find_missing(conn: &Connection, folder_path: &str) -> Result<Vec<String>> {
+pub fn find_missing(
+    conn: &Connection,
+    folder_path: &str,
+    skip_beneath: &[std::path::PathBuf],
+) -> Result<Vec<String>> {
     let root = std::path::Path::new(folder_path);
     let mut missing = Vec::new();
 
@@ -210,6 +218,13 @@ pub fn find_missing(conn: &Connection, folder_path: &str) -> Result<Vec<String>>
     for (id, file_path) in candidates {
         let path = std::path::Path::new(&file_path);
         if !path_is_within(path, root) {
+            continue;
+        }
+        // 这次没读到的位置：下面行的存在与否无从判断，保持原样。
+        if skip_beneath
+            .iter()
+            .any(|unreadable| path.starts_with(unreadable))
+        {
             continue;
         }
         if !seen.insert(id.clone()) {
@@ -375,5 +390,42 @@ mod tests {
             diff.to_update[0].path,
             PathBuf::from("/photos/reappear.jpg")
         );
+    }
+
+    #[test]
+    fn rows_beneath_an_unreadable_directory_are_not_reported_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("test.db");
+        let conn = Connection::open(&db).unwrap();
+        schema::run_migrations(&conn, &db).unwrap();
+        insert_batch(
+            &conn,
+            &[
+                photo("/photos/locked/a.jpg", "2024-01-01T00:00:00Z"),
+                photo("/photos/open/b.jpg", "2024-01-01T00:00:00Z"),
+            ],
+        )
+        .unwrap();
+        let root = "/photos";
+
+        // 两个文件都不在磁盘上：全部读得到时两个都算缺失。
+        assert_eq!(find_missing(&conn, root, &[]).unwrap().len(), 2);
+
+        // locked 这次读不到：它下面的行保持原样，只有 open 的行被报告。
+        let partial = find_missing(&conn, root, &[PathBuf::from("/photos/locked")]).unwrap();
+        assert_eq!(partial.len(), 1);
+        let reported: String = conn
+            .query_row(
+                "SELECT file_path FROM photos WHERE id = ?1",
+                [&partial[0]],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(reported, "/photos/open/b.jpg");
+
+        // 扫描根本身读不到（卷离线、根目录权限）：等于什么都没看到。
+        assert!(find_missing(&conn, root, &[PathBuf::from(root)])
+            .unwrap()
+            .is_empty());
     }
 }
