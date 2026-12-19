@@ -1510,6 +1510,8 @@ fn mode_watch(args: &Args) -> BenchResult<()> {
 
     let total = started.elapsed();
     let after = metrics::ProcessCounters::capture();
+    // 场景跑完后监听是否还活着。必须先于 drop(watcher)：之后再也没有事件。
+    let (watch_alive, alive_wait) = probe_watch_alive(&pool, &watch_root, &spec);
     drop(watcher);
     let _ = consumer.join();
     let outcome = outcome?;
@@ -1520,6 +1522,8 @@ fn mode_watch(args: &Args) -> BenchResult<()> {
     report.add("achieved", outcome.achieved, outcome.achieved);
     report.rate("coverage_pct", coverage, "%");
     report.add("converged", outcome.converged, outcome.converged);
+    report.add("watch_alive_after_run", watch_alive, watch_alive);
+    report.secs("watch_alive_wait", alive_wait);
     report.secs("mutate", outcome.mutate);
     report.secs("converge", outcome.converge);
     if outcome.achieved > 0 {
@@ -1546,6 +1550,40 @@ fn mode_watch(args: &Args) -> BenchResult<()> {
     report.add_delta(&delta);
     report.print(args.json);
     Ok(())
+}
+
+/// 监听还是不是活的：往监听根里再写一个文件，等它入库。
+///
+/// notify 的 Windows 后端在通知缓冲区写满之后只打一条 log 就注销这个目录的
+/// 监听，不通知回调（`src/windows.rs` 的 `handle_event`）：之后的变化再也收不到
+/// 事件，只能靠重启或重新导入。基准里表现为覆盖率停在某个值再不上涨。
+/// 消费线程还在消化积压时这个探针要排在积压后面，所以等待上限给得比较宽。
+///
+/// 返回 (是否入库, 等了多久)。
+fn probe_watch_alive(
+    pool: &support::DbPool,
+    watch_root: &Path,
+    spec: &dataset::Spec,
+) -> (bool, Duration) {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path = watch_root.join(format!("ALIVE_{stamp}.jpg"));
+    if write_bytes(&path, &dataset::jpeg_bytes(spec, 1, 9)).is_err() {
+        return (false, Duration::ZERO);
+    }
+    let Ok(conn) = pool.get() else {
+        return (false, Duration::ZERO);
+    };
+    let path_text = path.to_string_lossy().into_owned();
+    let (_, alive, waited) = wait_until(
+        Duration::from_secs(30),
+        || u64::from(row_state(&conn, &path_text) == 0),
+        1,
+    );
+    let _ = fs::remove_file(&path);
+    (alive, waited)
 }
 
 /// 在 `watch/<name>/` 下尽可能快地创建 `n` 个文件，然后等数据库收敛。
