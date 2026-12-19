@@ -285,11 +285,9 @@ fn dms_to_decimal(value: &exif::Value) -> Option<f64> {
 //  图片尺寸补充
 // ─────────────────────────────────────────────────────────
 
+/// 图片的像素尺寸。JPEG 只读文件头（见 [`super::dimensions`]），其它格式照旧。
 pub fn read_dimensions(path: &Path) -> Option<(u32, u32)> {
-    match image::image_dimensions(path) {
-        Ok((w, h)) => Some((w, h)),
-        Err(_) => None,
-    }
+    super::dimensions::read(path)
 }
 
 pub fn enrich_dimensions(data: &mut ExifData, path: &Path) {
