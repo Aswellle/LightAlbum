@@ -40,8 +40,9 @@
 use crate::db::photo as photo_db;
 use crate::db::photo::NewPhoto;
 use crate::error::AppError;
-use crate::metadata::{exif as exif_meta, hasher};
+use crate::metadata::exif::ExifData;
 use crate::scanner::settle::Stamp;
+use crate::scanner::source::Source;
 use crate::scanner::sync::{self, photo_record, read_stable, stamp_modified, stamp_time, Stable};
 use crate::scanner::{
     differ,
@@ -51,7 +52,7 @@ use crate::state::{AppState, DbPool, ScanControl, ScanGuard, ScanStatus};
 use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -463,12 +464,13 @@ impl Skipped {
 
 /// 并行读取一批文件。每个文件都走 [`read_stable`]：先等稳定、读完复查。
 ///
-/// `read` 读文件，`build` 用读到的内容和读之前的采样构造要写进库的东西；两个
-/// 都返回 [`Err`] 表示读不了。没能读取的文件连同原因追加到 `skipped`，不进入结果。
+/// `read` 从这个文件唯一的那一个句柄里读（见 [`Source`]），`build` 用读到的内容和
+/// 读之前的采样构造要写进库的东西；两个都返回 [`Err`] 表示读不了。没能读取的
+/// 文件连同原因追加到 `skipped`，不进入结果。
 fn read_all<R, T>(
     entries: &[FileEntry],
     skipped: &mut Vec<(String, Skipped)>,
-    read: impl Fn(&Path) -> crate::error::Result<R> + Sync,
+    read: impl Fn(&FileEntry, &mut Source) -> crate::error::Result<R> + Sync,
     build: impl Fn(&FileEntry, R, Stamp) -> crate::error::Result<T> + Sync,
 ) -> Vec<T>
 where
@@ -477,14 +479,16 @@ where
 {
     let outcomes: Vec<std::result::Result<T, Skipped>> = entries
         .par_iter()
-        .map(|entry| match read_stable(&entry.path, &read) {
-            Stable::Read(value, stamp) => {
-                build(entry, value, stamp).map_err(|e| Skipped::Failed(e.to_string()))
-            }
-            Stable::Unstable => Err(Skipped::Unstable),
-            Stable::Vanished => Err(Skipped::Vanished),
-            Stable::Failed(error) => Err(Skipped::Failed(error)),
-        })
+        .map(
+            |entry| match read_stable(&entry.path, |source| read(entry, source)) {
+                Stable::Read(value, stamp) => {
+                    build(entry, value, stamp).map_err(|e| Skipped::Failed(e.to_string()))
+                }
+                Stable::Unstable => Err(Skipped::Unstable),
+                Stable::Vanished => Err(Skipped::Vanished),
+                Stable::Failed(error) => Err(Skipped::Failed(error)),
+            },
+        )
         .collect();
     let mut built = Vec::with_capacity(outcomes.len());
     for (entry, outcome) in entries.iter().zip(outcomes) {
@@ -599,7 +603,7 @@ pub fn run_scan(
         let new_photos: Vec<NewPhoto> = read_all(
             &to_add,
             &mut skipped,
-            sync::inspect,
+            |_, source| sync::inspect(source),
             |entry, (exif, hash), stamp| {
                 Ok(photo_record(
                     &entry.path,
@@ -657,6 +661,13 @@ pub fn run_scan(
             }
         };
 
+        enum Update {
+            // 哈希与库里相同：只刷新 stat 列。
+            Unchanged(String),
+            // 内容变了，或者这一行此前没有哈希：连同新的元数据（装箱，见下）。
+            Changed((Box<ExifData>, String)),
+        }
+
         enum UpdatedFile {
             // NewPhoto 带有完整的 EXIF 字符串字段；装箱避免整个枚举维持最大变体尺寸。
             Metadata(Box<NewPhoto>),
@@ -674,33 +685,40 @@ pub fn run_scan(
         let outcomes: Vec<UpdatedFile> = read_all(
             &to_update,
             &mut skipped,
-            // 先只算哈希：内容没变就不必重新解析 EXIF。
-            hasher::hash_file,
-            |entry, hash: String, stamp| {
+            // 先只算哈希：内容没变就不必重新解析 EXIF。变了才从同一个句柄再读一次，
+            // 哈希与元数据因此一定来自同一份内容。
+            |entry, source| {
+                let hash = source.hash()?;
                 let text = entry.path.to_string_lossy().into_owned();
-                let reappeared = reappeared_rows.contains(&text);
                 if existing_hashes
                     .get(&text)
                     .is_some_and(|stored| *stored == hash)
                 {
-                    return Ok(UpdatedFile::StatOnly {
+                    return Ok(Update::Unchanged(text));
+                }
+                Ok(Update::Changed((Box::new(source.exif()?), hash)))
+            },
+            |entry, update, stamp| {
+                let reappeared = reappeared_rows.contains(entry.path.to_string_lossy().as_ref());
+                match update {
+                    Update::Unchanged(text) => Ok(UpdatedFile::StatOnly {
                         path: text,
                         file_size: stamp.len as i64,
                         modified_at: stamp_time(stamp.modified),
                         reappeared,
-                    });
+                    }),
+                    // 内容变了，或者这一行此前没有哈希（旧版本扫描时读不了的文件留下的）：补全。
+                    Update::Changed((exif, hash)) => {
+                        Ok(UpdatedFile::Metadata(Box::new(photo_record(
+                            &entry.path,
+                            stamp.len,
+                            stamp_modified(stamp),
+                            &exif,
+                            hash,
+                            scan_root.clone(),
+                        ))))
+                    }
                 }
-                // 内容变了，或者这一行此前没有哈希（旧版本扫描时读不了的文件留下的）：补全。
-                let mut exif = exif_meta::extract(&entry.path).unwrap_or_default();
-                exif_meta::enrich_dimensions(&mut exif, &entry.path);
-                Ok(UpdatedFile::Metadata(Box::new(photo_record(
-                    &entry.path,
-                    stamp.len,
-                    stamp_modified(stamp),
-                    &exif,
-                    hash,
-                    scan_root.clone(),
-                ))))
             },
         );
 

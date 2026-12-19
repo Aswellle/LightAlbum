@@ -7,8 +7,11 @@
 // 更糟：哈希会对不上任何真实内容，之后“内容是否变化”的判断全部失真。
 //
 // 等待有上限：到上限仍在变化的路径返回为“未稳定”，调用方这一轮不读它，
-// 稍后（或者在下一条提示到来时）再试。有人开着句柄写的路径同样直接返回为
-// “未稳定”，不在这一批里干等。
+// 稍后（或者在下一条提示到来时）再试。
+//
+// 这里只看大小与时间戳。有没有人开着句柄写不由这里判断：读文件时的打开
+// （source::Source）在 Windows 上会拒绝正在被写的文件，而且比“先探测、再打开”
+// 严密——探测和打开之间没有空隙。
 //
 // 最后一次修改离现在足够久的路径不用等：扫描一个旧图库时不该为每个文件
 // 多停一个采样间隔。
@@ -66,11 +69,21 @@ pub struct Stamp {
 impl Stamp {
     pub fn of(path: &Path) -> io::Result<Self> {
         let meta = fs::metadata(path)?;
-        Ok(Stamp {
+        Ok(Self::from(&meta))
+    }
+
+    /// 从已经打开的句柄采样。同一个文件没有变化时与 [`Stamp::of`] 的结果相同。
+    pub fn of_file(file: &fs::File) -> io::Result<Self> {
+        let meta = file.metadata()?;
+        Ok(Self::from(&meta))
+    }
+
+    fn from(meta: &fs::Metadata) -> Self {
+        Stamp {
             len: meta.len(),
             modified: meta.modified().ok(),
             is_dir: meta.is_dir(),
-        })
+        }
     }
 }
 
@@ -90,7 +103,8 @@ pub fn is_gone(path: &Path) -> bool {
 /// 最后一次修改是否已经远超过这个路径的稳定窗口。
 ///
 /// 只是“不用再观察”的依据，不是“稳定”的结论：Windows 上有人开着句柄写时
-/// 大小和时间戳可能迟迟不更新，所以复查时照样确认没有写句柄。
+/// 大小和时间戳可能迟迟不更新，时间戳很旧的路径也可能正在被写。那由读文件时
+/// 的打开来拦（[`super::source`]）。
 /// 取不到 mtime、或者 mtime 在未来，一律当作刚刚改过。
 fn untouched_for(stamp: Stamp, interval: Duration) -> bool {
     let Some(modified) = stamp.modified else {
@@ -100,40 +114,6 @@ fn untouched_for(stamp: Stamp, interval: Duration) -> bool {
         return false;
     };
     age >= stable_window(stamp.len, interval) + MTIME_SLACK
-}
-
-/// 是否还有别的进程开着这个文件写。
-///
-/// Windows 上用“只允许读共享”的方式打开一次：已经有人持有写句柄时，这次
-/// 打开会被拒绝（共享冲突）。写文件的程序（相机、同步盘、编辑器）通常写完
-/// 才关句柄，所以这比只看时间准。其它平台没有对应的机制，一律返回 false。
-pub fn is_held_open_for_write(path: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_SHARE_READ: u32 = 1;
-        const ERROR_SHARING_VIOLATION: i32 = 32;
-        const ERROR_LOCK_VIOLATION: i32 = 33;
-        // 打不开的其它原因（权限等）不算“有人正在写”，交给后面的读取去报错。
-        std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .open(path)
-            .map_or_else(
-                |e| {
-                    matches!(
-                        e.raw_os_error(),
-                        Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
-                    )
-                },
-                |_| false,
-            )
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = path;
-        false
-    }
 }
 
 /// 一批路径的稳定性检测结果。
@@ -153,7 +133,8 @@ impl Settled {
 /// 等一批文件的大小与 mtime 稳定下来。
 ///
 /// 每个路径有自己的稳定窗口（见 [`stable_window`]），从它最后一次变化算起；
-/// 到窗口时大小与 mtime 都没变、并且没有进程开着它写，才算稳定。
+/// 到窗口时大小与 mtime 都没变才算稳定。有人在写、但时间戳还没变的路径会从
+/// 这里通过，由读文件时的打开拦下（见 [`super::source`]）。
 ///
 /// 采样时已经不存在的路径不会出现在结果里（调用方按“路径已消失”处理）。
 pub fn wait_stable(paths: &[PathBuf], interval: Duration, max_wait: Duration) -> Settled {
@@ -207,15 +188,9 @@ pub fn wait_stable(paths: &[PathBuf], interval: Duration, max_wait: Duration) ->
             };
             match Stamp::of(&path) {
                 Ok(stamp) if stamp == before => {
-                    // 大小与 mtime 都没变。目录不需要再看；文件还要确认没有进程开着它写。
-                    if !stamp.is_dir && is_held_open_for_write(&path) {
-                        // 写的人还开着它：这一轮不读。调用方有自己的重试，不在这一批里干等。
-                        settled.unstable.insert(path.clone());
-                        watching.remove(&path);
-                    } else {
-                        settled.stamps.insert(path.clone(), stamp);
-                        watching.remove(&path);
-                    }
+                    // 大小与 mtime 都没变。
+                    settled.stamps.insert(path.clone(), stamp);
+                    watching.remove(&path);
                 }
                 Ok(stamp) => {
                     // 采样期间变了：从现在起重新等。
@@ -431,32 +406,16 @@ mod tests {
         assert!(!untouched_for(stamp, SETTLE_INTERVAL));
     }
 
-    #[cfg(windows)]
     #[test]
-    fn an_untouched_path_someone_still_writes_is_not_stable() {
+    fn a_stamp_taken_from_the_handle_matches_one_taken_from_the_path() {
+        // 读文件时用的是句柄上的采样，读完之后拿路径上的采样与它比对：对同一个
+        // 没有变化的文件，两者必须相同。
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("edited.jpg");
-        let mut writer = fs::File::create(&path).unwrap();
-        writer.write_all(b"new content").unwrap();
-        writer.flush().unwrap();
-        modified_ago(&path, Duration::from_secs(3600));
+        let path = dir.path().join("a.jpg");
+        fs::write(&path, b"content").unwrap();
 
-        // 时间戳很旧，但写的人开着句柄：时间戳可能只是还没更新。
-        let settled = wait_stable(
-            std::slice::from_ref(&path),
-            SETTLE_INTERVAL,
-            SETTLE_MAX_WAIT,
-        );
-        assert!(settled.is_unstable(&path));
-        assert!(!settled.stamps.contains_key(&path));
-
-        drop(writer);
-        let settled = wait_stable(
-            std::slice::from_ref(&path),
-            SETTLE_INTERVAL,
-            SETTLE_MAX_WAIT,
-        );
-        assert!(settled.stamps.contains_key(&path));
+        let file = fs::File::open(&path).unwrap();
+        assert_eq!(Stamp::of_file(&file).unwrap(), Stamp::of(&path).unwrap());
     }
 
     #[test]
@@ -468,43 +427,5 @@ mod tests {
         assert!(!is_gone(&present));
         assert!(!is_gone(dir.path()));
         assert!(is_gone(&dir.path().join("gone.jpg")));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_file_someone_still_writes_is_not_stable() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("slow.jpg");
-        let mut writer = fs::File::create(&path).unwrap();
-        writer.write_all(b"first chunk").unwrap();
-        writer.flush().unwrap();
-
-        // 写的人没有关句柄：即使内容暂时不变，也不算写完。
-        let settled = wait_stable(
-            std::slice::from_ref(&path),
-            Duration::from_millis(50),
-            Duration::from_millis(400),
-        );
-        assert!(settled.is_unstable(&path), "写句柄还开着，不应判定为稳定");
-
-        // 只读的句柄不算写；写句柄关掉之后就稳定。
-        let _reader = fs::File::open(&path).unwrap();
-        drop(writer);
-        assert!(!is_held_open_for_write(&path));
-        let settled = wait_stable(
-            std::slice::from_ref(&path),
-            Duration::from_millis(50),
-            Duration::from_secs(2),
-        );
-        assert!(settled.stamps.contains_key(&path));
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn held_open_check_is_always_false_here() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("a.jpg");
-        fs::write(&path, b"x").unwrap();
-        assert!(!is_held_open_for_write(&path));
     }
 }

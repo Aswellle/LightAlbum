@@ -2,6 +2,7 @@
 pub mod consumer;
 pub mod differ;
 pub mod settle;
+pub mod source;
 pub mod sync;
 pub mod walker;
 pub mod watcher;

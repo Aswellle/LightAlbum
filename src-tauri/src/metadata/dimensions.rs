@@ -15,7 +15,7 @@
 // 其它格式（PNG、WebP、BMP、TIFF、GIF）的解码器本来就只读文件头，照旧走 image。
 
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 /// 第一次读取的文件头长度。常见的 JPEG 在几十 KB 之内就能遇到 SOF。
@@ -30,7 +30,23 @@ const SOF_MARKERS: [u8; 13] = [
 
 /// 图片的像素尺寸。读不出来（格式不支持、文件损坏）时为 `None`。
 pub fn read(path: &Path) -> Option<(u32, u32)> {
-    jpeg_dimensions(path).or_else(|| image::image_dimensions(path).ok())
+    let extension = path.extension().and_then(|e| e.to_str());
+    let file = File::open(path).ok()?;
+    read_from(&mut BufReader::with_capacity(FIRST_PREFIX, file), extension)
+}
+
+/// 同 [`read`]，从一个位于文件开头的读取器里读。`extension` 是文件的扩展名：
+/// JPEG 的快路径走不通时按它选解码器，与 `image::image_dimensions` 的做法一致。
+/// 导入与 watcher 同步用它，整个文件只打开一次（`scanner::source::Source`）。
+pub fn read_from<R: BufRead + Seek>(reader: &mut R, extension: Option<&str>) -> Option<(u32, u32)> {
+    if let Some(dims) = jpeg_dimensions_from(reader) {
+        return Some(dims);
+    }
+    let format = extension.and_then(image::ImageFormat::from_extension)?;
+    reader.seek(SeekFrom::Start(0)).ok()?;
+    image::ImageReader::with_format(reader, format)
+        .into_dimensions()
+        .ok()
 }
 
 /// 文件头扫描到某一步的结论。
@@ -45,9 +61,14 @@ enum Scan {
 }
 
 /// 只读文件头取 JPEG 的尺寸。拿不到时返回 `None`，由调用方退回完整解码。
+#[cfg(test)]
 fn jpeg_dimensions(path: &Path) -> Option<(u32, u32)> {
     let file = File::open(path).ok()?;
-    let mut reader = BufReader::with_capacity(FIRST_PREFIX, file);
+    jpeg_dimensions_from(&mut BufReader::with_capacity(FIRST_PREFIX, file))
+}
+
+/// 同 [`jpeg_dimensions`]，读一个已经打开的读取器。返回时读取器的位置没有定义。
+fn jpeg_dimensions_from<R: Read + ?Sized>(reader: &mut R) -> Option<(u32, u32)> {
     let mut buf = Vec::with_capacity(FIRST_PREFIX);
     loop {
         let target = if buf.is_empty() {
@@ -60,7 +81,7 @@ fn jpeg_dimensions(path: &Path) -> Option<(u32, u32)> {
         }
         let wanted = (target - buf.len()) as u64;
         // 读满这一段，或者读到文件结束。
-        if (&mut reader).take(wanted).read_to_end(&mut buf).is_err() {
+        if (&mut *reader).take(wanted).read_to_end(&mut buf).is_err() {
             return None;
         }
         match scan(&buf) {

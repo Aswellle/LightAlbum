@@ -13,7 +13,7 @@
 
 use crate::error::Result;
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufRead, BufReader, Seek};
 use std::path::Path;
 
 // ─────────────────────────────────────────────────────────
@@ -67,18 +67,17 @@ pub struct ExifData {
 /// 失败时（无 EXIF、格式不支持等）返回 `ExifData::default()`，
 /// 调用方无需处理错误——仅记录警告日志即可。
 pub fn extract(path: &Path) -> Result<ExifData> {
-    let file = File::open(path)?;
-    let mut reader = BufReader::new(file);
+    extract_from(&mut BufReader::new(File::open(path)?))
+}
 
+/// 从一个位于文件开头的读取器里提取 EXIF 数据，结果与 [`extract`] 一致。
+/// 导入与 watcher 同步用它：整个文件只打开一次（`scanner::source::Source`）。
+pub fn extract_from<R: BufRead + Seek>(reader: &mut R) -> Result<ExifData> {
     let exif_reader = exif::Reader::new();
-    let exif = match exif_reader.read_from_container(&mut reader) {
+    let exif = match exif_reader.read_from_container(reader) {
         Ok(e) => e,
         Err(e) => {
-            tracing::debug!(
-                "No EXIF in {:?}: {}",
-                path.file_name().unwrap_or_default(),
-                e
-            );
+            tracing::debug!("No EXIF: {e}");
             return Ok(ExifData::default());
         }
     };
@@ -292,6 +291,19 @@ pub fn read_dimensions(path: &Path) -> Option<(u32, u32)> {
 
 pub fn enrich_dimensions(data: &mut ExifData, path: &Path) {
     if let Some((w, h)) = read_dimensions(path) {
+        data.width = Some(w);
+        data.height = Some(h);
+    }
+}
+
+/// 同 [`enrich_dimensions`]，从一个位于文件开头的读取器里读。`extension` 是文件的
+/// 扩展名：快路径走不通时按它选解码器。
+pub fn enrich_dimensions_from<R: BufRead + Seek>(
+    data: &mut ExifData,
+    reader: &mut R,
+    extension: Option<&str>,
+) {
+    if let Some((w, h)) = super::dimensions::read_from(reader, extension) {
         data.width = Some(w);
         data.height = Some(h);
     }

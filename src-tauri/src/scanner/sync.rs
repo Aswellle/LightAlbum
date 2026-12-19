@@ -16,10 +16,10 @@
 use crate::commands::scan::LibraryChange;
 use crate::db::photo::{self, NewPhoto};
 use crate::error::{AppError, Result};
-use crate::metadata::exif::ExifData;
-use crate::metadata::{exif as exif_meta, hasher};
+use crate::metadata::exif::{self as exif_meta, ExifData};
 use crate::scanner::differ;
 use crate::scanner::settle::{self, Stamp};
+use crate::scanner::source::{OpenError, Source};
 use crate::state::{DbConn, DbPool};
 use crate::thumbnail::pipeline::{PipelineTask, Priority, ThumbnailPipeline};
 use std::borrow::Cow;
@@ -234,16 +234,13 @@ pub fn photo_record(
     }
 }
 
-/// 读一个文件：EXIF、尺寸、哈希。读不了就返回错误，由调用方决定这一轮
-/// 怎么处理；不把空哈希当作成功。
+/// 读一个已经打开的文件：EXIF、尺寸、哈希，都从同一个句柄（[`Source`]）。读不了
+/// 就返回错误，由调用方决定这一轮怎么处理；不把空哈希当作成功。
 ///
 /// EXIF 解析不出来不算读失败：那种文件照常入库，只是元数据为空。真正读不了
-/// （权限、被人独占、I/O 错误）才会返回错误。
-pub fn inspect(path: &Path) -> Result<(ExifData, String)> {
-    let mut exif = exif_meta::extract(path)?;
-    exif_meta::enrich_dimensions(&mut exif, path);
-    let hash = hasher::hash_file(path)?;
-    Ok((exif, hash))
+/// （权限、I/O 错误）才会返回错误。
+pub fn inspect(source: &mut Source) -> Result<(ExifData, String)> {
+    source.inspect()
 }
 
 /// [`read_stable`] 的结果。
@@ -260,28 +257,43 @@ pub enum Stable<T> {
     Failed(String),
 }
 
-/// 读一个文件之前与之后的固定步骤：先等它稳定（见 [`settle::wait_stable`]），
-/// 读完再 stat 一次，和读之前对不上、或者读的过程中有人开着它写，就不算数。
+/// 读一个文件之前与之后的固定步骤，扫描与 watcher 共用这一段，两边都不会把
+/// 写到一半的状态写进库：
 ///
-/// 扫描与 watcher 共用这一段，两边都不会把写到一半的状态写进库。
-pub fn read_stable<T>(path: &Path, read: impl Fn(&Path) -> Result<T>) -> Stable<T> {
+/// 1. 先等它稳定（见 [`settle::wait_stable`]）；
+/// 2. 打开句柄（见 [`source`]）：有人开着它写就打不开；打开时的采样与等待结束时
+///    的不一致，说明这中间又变了，同样不算稳定；
+/// 3. `read` 从这个句柄读。句柄开着期间内容不会变（Windows 上别的进程写不了它）；
+/// 4. 关掉句柄之后再按路径采样一次，和读之前对不上说明它被替换或删除了。
+pub fn read_stable<T>(path: &Path, read: impl FnOnce(&mut Source) -> Result<T>) -> Stable<T> {
     let settled = settle::wait_stable(
         std::slice::from_ref(&path.to_path_buf()),
         settle::SETTLE_INTERVAL,
         settle::SETTLE_MAX_WAIT,
     );
-    let Some(stamp) = settled.stamps.get(path).copied() else {
+    let Some(before) = settled.stamps.get(path).copied() else {
         return if settled.is_unstable(path) {
             Stable::Unstable
         } else {
             Stable::Vanished
         };
     };
-    match read(path) {
+    let mut source = match Source::open(path) {
+        Ok(source) => source,
+        Err(OpenError::Unstable) => return Stable::Unstable,
+        Err(OpenError::Failed(e)) => return Stable::Failed(e.to_string()),
+    };
+    if source.stamp != before {
+        return Stable::Unstable;
+    }
+    let stamp = source.stamp;
+    let value = read(&mut source);
+    // 先放手柄再复查：Windows 上读取期间被删除的文件，要等最后一个句柄关掉
+    // 才真正消失。
+    drop(source);
+    match value {
         Ok(value) => {
-            let unchanged = Stamp::of(path).is_ok_and(|after| after == stamp)
-                && !settle::is_held_open_for_write(path);
-            if unchanged {
+            if Stamp::of(path).is_ok_and(|after| after == stamp) {
                 Stable::Read(value, stamp)
             } else if settle::is_gone(path) {
                 Stable::Vanished
@@ -320,13 +332,24 @@ pub fn sync_present(
         return Ok(SyncOutcome::Outside);
     };
 
-    // 读文件。此期间不持有数据库连接。
-    let (exif, hash) = inspect(path)?;
+    // 读文件。此期间不持有数据库连接。句柄以“不允许别人写”的方式打开：有人开着
+    // 它写就打不开；打开时的采样与等待结束时的对不上，说明这中间又变了。
+    let mut source = match Source::open(path) {
+        Ok(source) => source,
+        Err(OpenError::Unstable) => return Ok(SyncOutcome::Unstable),
+        Err(error) => return Err(error.into()),
+    };
+    if source.stamp != before {
+        return Ok(SyncOutcome::Unstable);
+    }
+    let stamp = source.stamp;
+    let read = inspect(&mut source);
+    drop(source);
+    let (exif, hash) = read?;
 
-    // 读之后复查：文件在读写期间变了，或者还有人开着它写，都不落盘。
-    let settled =
-        Stamp::of(path).is_ok_and(|after| after == before) && !settle::is_held_open_for_write(path);
-    if !settled {
+    // 读完复查：路径不再指向读的时候那个文件（被改名、替换或删除），不落盘。
+    // 下面写进 stat 列的就是句柄上的这份采样（与 `before` 相同）。
+    if !Stamp::of(path).is_ok_and(|after| after == stamp) {
         return Ok(SyncOutcome::Unstable);
     }
 
@@ -493,6 +516,7 @@ pub fn stamp_time(time: Option<SystemTime>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metadata::hasher;
     use std::path::PathBuf;
 
     /// 迁移好的临时数据库和它的目录（目录必须比连接池活得久）。
@@ -599,7 +623,8 @@ mod tests {
         // 读的时候出错：原样报告。
         let present = dir.path().join("a.jpg");
         std::fs::write(&present, b"content").unwrap();
-        let failing = |_: &Path| -> Result<String> { Err(AppError::Other("disk on fire".into())) };
+        let failing =
+            |_: &mut Source| -> Result<String> { Err(AppError::Other("disk on fire".into())) };
         assert!(matches!(
             read_stable(&present, failing),
             Stable::Failed(message) if message == "disk on fire"
@@ -612,24 +637,86 @@ mod tests {
         let path = dir.path().join("a.jpg");
         std::fs::write(&path, b"content").unwrap();
 
-        let outcome = read_stable(&path, |read| {
-            std::fs::remove_file(read).unwrap();
+        let target = path.clone();
+        let outcome = read_stable(&path, move |_| {
+            std::fs::remove_file(&target).unwrap();
             Ok(())
         });
 
         assert!(matches!(outcome, Stable::Vanished), "{outcome:?}");
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn a_file_rewritten_while_being_read_is_left_for_later() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.jpg");
         std::fs::write(&path, b"content").unwrap();
 
-        let outcome = read_stable(&path, |read| {
-            std::fs::write(read, b"content rewritten, longer").unwrap();
+        let target = path.clone();
+        let outcome = read_stable(&path, move |_| {
+            std::fs::write(&target, b"content rewritten, longer").unwrap();
             Ok(())
         });
+
+        assert!(matches!(outcome, Stable::Unstable), "{outcome:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_cannot_be_rewritten_while_it_is_being_read() {
+        // 这里的句柄不允许别人写：读到的一半内容不会被改掉，读之后也就不用再查
+        // “读的过程中有没有人在写”。
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jpg");
+        std::fs::write(&path, b"content").unwrap();
+
+        let target = path.clone();
+        let outcome = read_stable(&path, move |_| {
+            let refused = std::fs::write(&target, b"content rewritten, longer");
+            assert_eq!(
+                refused.err().map(|e| e.raw_os_error()),
+                Some(Some(32)),
+                "a writer must be refused while the file is being read"
+            );
+            Ok(())
+        });
+
+        assert!(matches!(outcome, Stable::Read((), _)), "{outcome:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_replaced_while_being_read_is_left_for_later() {
+        // 编辑器保存的方式（写临时文件再改名覆盖）不会被挡住：读到的仍是旧文件，
+        // 但路径已经指向新文件，这一轮读到的内容不采用。
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jpg");
+        std::fs::write(&path, b"content").unwrap();
+        let replacement = dir.path().join("a.jpg.tmp");
+
+        let outcome = read_stable(&path, |_| {
+            std::fs::write(&replacement, b"new content, longer").unwrap();
+            std::fs::rename(&replacement, &path).unwrap();
+            Ok(())
+        });
+
+        assert!(matches!(outcome, Stable::Unstable), "{outcome:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_with_an_old_timestamp_someone_still_writes_is_not_read() {
+        // 同步工具、相机导入工具会在写的时候就把 mtime 设成很久以前：时间戳说明
+        // 不了什么，要看有没有人开着它写。
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jpg");
+        let writer = std::fs::File::create(&path).unwrap();
+        writer
+            .set_modified(SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+
+        let outcome = read_stable(&path, inspect);
 
         assert!(matches!(outcome, Stable::Unstable), "{outcome:?}");
     }
