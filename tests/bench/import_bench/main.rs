@@ -23,6 +23,7 @@ mod support;
 use light_album_lib::db::photo::{self, NewPhoto};
 use light_album_lib::metadata::{exif, hasher};
 use light_album_lib::ocr::scheduler::OcrRuntime;
+use light_album_lib::scanner::budget::{default_threads, ReadBudget, DEFAULT_READ_PERMITS};
 use light_album_lib::scanner::consumer::{self, WatchContext};
 use light_album_lib::scanner::differ;
 use light_album_lib::scanner::walker::{FileEntry, FileWalker, BATCH_SIZE};
@@ -39,7 +40,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use support::CountingSink;
 
@@ -84,6 +85,8 @@ const HELP: &str = "\
   --n N             stages 的取样数 / watch 模式的文件数（默认 1000）
   --pct P           变更比例（默认 1.0）
   --workers N       thumbs 的常规格式线程数（默认与生产一致）
+  --scan-threads N  导入 / 对账读取文件的线程数（默认与生产一致：逻辑核数 − 2）
+  --scan-reads N    同时读取的文件数（默认与生产一致：4）
   --large-files N   大文件模式的文件数（默认 4；与大小的乘积上限 64 GB）
   --large-mb N      大文件 / watch-slowwrite 每个文件的大小，MB（默认 200）
   --timeout-secs N  等待上限（默认 900）
@@ -109,6 +112,8 @@ struct Args {
     pct: f64,
     n: usize,
     workers: usize,
+    scan_threads: Option<usize>,
+    scan_reads: Option<usize>,
     generation: u32,
     large_files: usize,
     large_mb: u64,
@@ -146,6 +151,8 @@ impl Args {
             pct: 1.0,
             n: 1000,
             workers: 0,
+            scan_threads: None,
+            scan_reads: None,
             generation: 1,
             large_files: 4,
             large_mb: 200,
@@ -172,6 +179,10 @@ impl Args {
                 "--pct" => args.pct = take_number(&mut raw, "--pct")?,
                 "--n" => args.n = take_number(&mut raw, "--n")?,
                 "--workers" => args.workers = take_number(&mut raw, "--workers")?,
+                "--scan-threads" => {
+                    args.scan_threads = Some(take_number(&mut raw, "--scan-threads")?);
+                }
+                "--scan-reads" => args.scan_reads = Some(take_number(&mut raw, "--scan-reads")?),
                 "--generation" => args.generation = take_number(&mut raw, "--generation")?,
                 "--large-files" => args.large_files = take_number(&mut raw, "--large-files")?,
                 "--large-mb" => args.large_mb = take_number(&mut raw, "--large-mb")?,
@@ -350,21 +361,46 @@ fn canonical_text(path: &Path) -> BenchResult<String> {
     Ok(canonical.to_string_lossy().into_owned())
 }
 
+/// `--scan-threads` / `--scan-reads` 给了的时候，用它代替生产环境的共享读取预算。
+static SCAN_BUDGET: OnceLock<ReadBudget> = OnceLock::new();
+
+/// 这次运行实际生效的读取预算（线程数，读取并发）。
+fn scan_budget_numbers() -> (usize, usize) {
+    match SCAN_BUDGET.get() {
+        Some(budget) => (budget.threads(), budget.read_permits()),
+        None => {
+            let budget = ReadBudget::shared();
+            (budget.threads(), budget.read_permits())
+        }
+    }
+}
+
 /// 在调用线程上同步执行生产环境的 `run_scan`，返回资源差值。
 fn run_scan(pool: support::DbPool, sink: &CountingSink, root: &str) -> Delta {
     let scan_status = Arc::new(Mutex::new(ScanStatus::default()));
     let revision = Arc::new(AtomicU64::new(0));
     let ocr = Arc::new(OcrRuntime::new(false));
-    let (_, delta) = measure(|| {
-        light_album_lib::commands::scan::run_scan(
+    let root = root.to_string();
+    let (_, delta) = measure(|| match SCAN_BUDGET.get() {
+        Some(budget) => light_album_lib::commands::scan::run_scan_with(
             pool,
             scan_status,
             revision,
             ocr,
             sink,
-            root.to_string(),
+            root,
             ScanControl::default(),
-        );
+            budget,
+        ),
+        None => light_album_lib::commands::scan::run_scan(
+            pool,
+            scan_status,
+            revision,
+            ocr,
+            sink,
+            root,
+            ScanControl::default(),
+        ),
     });
     delta
 }
@@ -958,6 +994,9 @@ fn mode_import(args: &Args) -> BenchResult<()> {
         return Err(format!("{} not found; run `cold` first", db_path.display()));
     }
     let mut report = Report::new(&args.mode);
+    let (scan_threads, scan_reads) = scan_budget_numbers();
+    report.add("scan_threads", scan_threads, scan_threads);
+    report.add("scan_reads", scan_reads, scan_reads);
 
     // 本次扫描预计需要完整读取（哈希）的字节数。
     let (mut changed, mut rehash_bytes) = (0usize, 0u64);
@@ -2021,6 +2060,13 @@ fn main() {
         eprintln!("error: {e}");
         std::process::exit(2);
     });
+    if args.scan_threads.is_some() || args.scan_reads.is_some() {
+        let budget = ReadBudget::new(
+            args.scan_threads.unwrap_or_else(default_threads),
+            args.scan_reads.unwrap_or(DEFAULT_READ_PERMITS),
+        );
+        let _ = SCAN_BUDGET.set(budget);
+    }
     let result = match args.mode.as_str() {
         "help" | "" => {
             println!("{HELP}");

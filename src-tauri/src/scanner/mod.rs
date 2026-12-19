@@ -1,4 +1,5 @@
 // src-tauri/src/scanner/mod.rs
+pub mod budget;
 pub mod consumer;
 pub mod differ;
 pub mod settle;

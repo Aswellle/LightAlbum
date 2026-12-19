@@ -71,6 +71,8 @@ pub enum SyncOutcome {
     Unstable,
     /// 不在任何监听根之下：忽略。
     Outside,
+    /// 读之前或者读的过程中文件没了：什么都没写，按“消失”处理。
+    Vanished,
 }
 
 /// 确认消失之后，这个路径是什么。
@@ -265,12 +267,27 @@ pub enum Stable<T> {
 ///    的不一致，说明这中间又变了，同样不算稳定；
 /// 3. `read` 从这个句柄读。句柄开着期间内容不会变（Windows 上别的进程写不了它）；
 /// 4. 关掉句柄之后再按路径采样一次，和读之前对不上说明它被替换或删除了。
+///
+/// 一个路径一次走完用 [`read_stable`]。一批路径一起等稳定、再在读取预算里并行打开
+/// 读取时，调用方依次用 [`settle::wait_stable`]、[`open_settled`]、[`read_opened`]
+/// （等待留在调用线程上，不占读取线程）。
 pub fn read_stable<T>(path: &Path, read: impl FnOnce(&mut Source) -> Result<T>) -> Stable<T> {
+    read_opened(path, settle_and_open(path), read)
+}
+
+/// 步骤 1–2：等一个路径稳定，再打开它。成功时得到打开了的句柄与它的采样。
+pub fn settle_and_open(path: &Path) -> Stable<Source> {
     let settled = settle::wait_stable(
         std::slice::from_ref(&path.to_path_buf()),
         settle::SETTLE_INTERVAL,
         settle::SETTLE_MAX_WAIT,
     );
+    open_settled(path, &settled)
+}
+
+/// 步骤 2：这一批路径已经一起等过稳定（`settled` 来自一次 [`settle::wait_stable`]），
+/// 现在打开其中一个。等待期间消失的路径是 [`Stable::Vanished`]。
+pub fn open_settled(path: &Path, settled: &settle::Settled) -> Stable<Source> {
     let Some(before) = settled.stamps.get(path).copied() else {
         return if settled.is_unstable(path) {
             Stable::Unstable
@@ -278,7 +295,13 @@ pub fn read_stable<T>(path: &Path, read: impl FnOnce(&mut Source) -> Result<T>) 
             Stable::Vanished
         };
     };
-    let mut source = match Source::open(path) {
+    open_stable(path, before)
+}
+
+/// 步骤 2：`before` 是等待稳定时记下的采样。句柄以“不允许别人写”的方式打开：有人
+/// 开着它写就打不开；打开时的采样与 `before` 对不上，说明这中间又变了。
+pub fn open_stable(path: &Path, before: Stamp) -> Stable<Source> {
+    let source = match Source::open(path) {
         Ok(source) => source,
         Err(OpenError::Unstable) => return Stable::Unstable,
         Err(OpenError::Failed(e)) => return Stable::Failed(e.to_string()),
@@ -287,6 +310,16 @@ pub fn read_stable<T>(path: &Path, read: impl FnOnce(&mut Source) -> Result<T>) 
         return Stable::Unstable;
     }
     let stamp = source.stamp;
+    Stable::Read(source, stamp)
+}
+
+/// 步骤 3–4（见 [`read_stable`]）：从打开的句柄读，关掉句柄，再按路径复查。
+pub fn finish<T>(
+    path: &Path,
+    mut source: Source,
+    stamp: Stamp,
+    read: impl FnOnce(&mut Source) -> Result<T>,
+) -> Stable<T> {
     let value = read(&mut source);
     // 先放手柄再复查：Windows 上读取期间被删除的文件，要等最后一个句柄关掉
     // 才真正消失。
@@ -305,6 +338,20 @@ pub fn read_stable<T>(path: &Path, read: impl FnOnce(&mut Source) -> Result<T>) 
     }
 }
 
+/// 步骤 2 没有打开句柄时原样传达原因，打开了才读。
+pub fn read_opened<T>(
+    path: &Path,
+    opened: Stable<Source>,
+    read: impl FnOnce(&mut Source) -> Result<T>,
+) -> Stable<T> {
+    match opened {
+        Stable::Read(source, stamp) => finish(path, source, stamp, read),
+        Stable::Unstable => Stable::Unstable,
+        Stable::Vanished => Stable::Vanished,
+        Stable::Failed(error) => Stable::Failed(error),
+    }
+}
+
 /// 采样里的修改时间。取不到时用当前时间，与扫描原先的写法一致。
 pub fn stamp_modified(stamp: Stamp) -> chrono::DateTime<chrono::Utc> {
     stamp
@@ -313,7 +360,11 @@ pub fn stamp_modified(stamp: Stamp) -> chrono::DateTime<chrono::Utc> {
         .unwrap_or_else(chrono::Utc::now)
 }
 
-/// 核对一个“可能变了”的路径。`before` 是等待稳定时记下的采样。
+/// 核对一个“可能变了”的路径：确认它在监听范围内，读文件，再和库里的行比较。
+/// `before` 是等待稳定时记下的采样。
+///
+/// 一个路径一次走完用这个。消费线程把一批路径的读取并行放出去时，分别调用
+/// [`read_present`] 与 [`apply_present`]：读并行，写库仍在一条线程上按顺序做。
 ///
 /// 返回 [`SyncOutcome::Unstable`] 表示文件在读写期间又变了（或者还有人开着它
 /// 写），这一轮什么都没写；读文件出错同样返回 [`Err`]，调用方稍后再试。
@@ -325,33 +376,43 @@ pub fn sync_present(
     pipeline: Option<&ThumbnailPipeline>,
     delta: &mut SyncDelta,
 ) -> Result<SyncOutcome> {
-    let file_path = path.to_string_lossy().to_string();
     // 先确认它在监听范围内，再做昂贵的读取。查缓存偶尔用一下连接，读完就还。
     let Some(folder) = roots.folder_for(path) else {
-        delta.note_ignored(&file_path);
+        delta.note_ignored(&path.to_string_lossy());
         return Ok(SyncOutcome::Outside);
     };
-
-    // 读文件。此期间不持有数据库连接。句柄以“不允许别人写”的方式打开：有人开着
-    // 它写就打不开；打开时的采样与等待结束时的对不上，说明这中间又变了。
-    let mut source = match Source::open(path) {
-        Ok(source) => source,
-        Err(OpenError::Unstable) => return Ok(SyncOutcome::Unstable),
-        Err(error) => return Err(error.into()),
-    };
-    if source.stamp != before {
-        return Ok(SyncOutcome::Unstable);
+    match read_present(path, before) {
+        Stable::Read(content, stamp) => {
+            apply_present(db, path, &folder, stamp, content, pipeline, delta)
+        }
+        Stable::Unstable => Ok(SyncOutcome::Unstable),
+        Stable::Vanished => Ok(SyncOutcome::Vanished),
+        Stable::Failed(error) => Err(AppError::Other(error)),
     }
-    let stamp = source.stamp;
-    let read = inspect(&mut source);
-    drop(source);
-    let (exif, hash) = read?;
+}
 
-    // 读完复查：路径不再指向读的时候那个文件（被改名、替换或删除），不落盘。
-    // 下面写进 stat 列的就是句柄上的这份采样（与 `before` 相同）。
-    if !Stamp::of(path).is_ok_and(|after| after == stamp) {
-        return Ok(SyncOutcome::Unstable);
-    }
+/// 读半个同步：打开并读一个已经等稳定的路径，读完复查。此期间不持有数据库连接。
+///
+/// 结果里的采样取自句柄，写进 stat 列的应该是它。
+pub fn read_present(path: &Path, before: Stamp) -> Stable<(ExifData, String)> {
+    read_opened(path, open_stable(path, before), inspect)
+}
+
+/// 写半个同步：把读到的内容和库里的行比较、落盘，这里才取数据库连接。
+/// `folder` 是这个路径归属的监听根，`stamp` 是读之前在句柄上取的采样。
+#[allow(clippy::too_many_arguments)]
+pub fn apply_present(
+    db: &DbPool,
+    path: &Path,
+    folder: &str,
+    stamp: Stamp,
+    (exif, hash): (ExifData, String),
+    pipeline: Option<&ThumbnailPipeline>,
+    delta: &mut SyncDelta,
+) -> Result<SyncOutcome> {
+    let file_path = path.to_string_lossy().to_string();
+    // 下面写进 stat 列的就是读之前在句柄上取的采样。
+    let before = stamp;
 
     let conn = checkout(db)?;
     // 库里按秒存 mtime，比较时也按秒格式化，和扫描写进去的写法一致。
@@ -359,7 +420,14 @@ pub fn sync_present(
     let modified_at = stamp_modified(before);
     match photo::get_by_path(&conn, &file_path)? {
         None => {
-            let record = photo_record(path, before.len, modified_at, &exif, hash.clone(), folder);
+            let record = photo_record(
+                path,
+                before.len,
+                modified_at,
+                &exif,
+                hash.clone(),
+                folder.to_owned(),
+            );
             // INSERT OR IGNORE：并发的扫描 / 对账可能刚好插入了这一行，那一边会报告它。
             if photo::insert_batch(&conn, std::slice::from_ref(&record))? > 0 {
                 delta.added(&file_path);

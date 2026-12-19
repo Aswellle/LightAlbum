@@ -41,15 +41,15 @@ use crate::db::photo as photo_db;
 use crate::db::photo::NewPhoto;
 use crate::error::AppError;
 use crate::metadata::exif::ExifData;
-use crate::scanner::settle::Stamp;
+use crate::scanner::budget::ReadBudget;
+use crate::scanner::settle::{self, Stamp};
 use crate::scanner::source::Source;
-use crate::scanner::sync::{self, photo_record, read_stable, stamp_modified, stamp_time, Stable};
+use crate::scanner::sync::{self, photo_record, stamp_modified, stamp_time, Stable};
 use crate::scanner::{
     differ,
     walker::{FileEntry, FileWalker},
 };
 use crate::state::{AppState, DbPool, ScanControl, ScanGuard, ScanStatus};
-use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -462,12 +462,16 @@ impl Skipped {
     }
 }
 
-/// 并行读取一批文件。每个文件都走 [`read_stable`]：先等稳定、读完复查。
+/// 读取一批文件。这一批先一起等稳定（一次采样、一起等），再在读取预算内并行
+/// 打开、读取；每个文件的固定步骤见 `scanner::sync::read_stable`。
 ///
-/// `read` 从这个文件唯一的那一个句柄里读（见 [`Source`]），`build` 用读到的内容和
-/// 读之前的采样构造要写进库的东西；两个都返回 [`Err`] 表示读不了。没能读取的
-/// 文件连同原因追加到 `skipped`，不进入结果。
+/// 等待发生在调用线程上，不占读取线程。`budget` 限制线程数与同时读取的文件数：
+/// 拿不到槽位的文件等着轮到自己，不会因此漏掉。`read` 从这个文件唯一的那一个
+/// 句柄里读（见 [`Source`]），`build` 用读到的内容和读之前的采样构造要写进库的
+/// 东西；两个都返回 [`Err`] 表示读不了。没能读取的文件连同原因追加到 `skipped`，
+/// 不进入结果。
 fn read_all<R, T>(
+    budget: &ReadBudget,
     entries: &[FileEntry],
     skipped: &mut Vec<(String, Skipped)>,
     read: impl Fn(&FileEntry, &mut Source) -> crate::error::Result<R> + Sync,
@@ -477,19 +481,28 @@ where
     R: Send,
     T: Send,
 {
-    let outcomes: Vec<std::result::Result<T, Skipped>> = entries
-        .par_iter()
-        .map(
-            |entry| match read_stable(&entry.path, |source| read(entry, source)) {
-                Stable::Read(value, stamp) => {
-                    build(entry, value, stamp).map_err(|e| Skipped::Failed(e.to_string()))
-                }
-                Stable::Unstable => Err(Skipped::Unstable),
-                Stable::Vanished => Err(Skipped::Vanished),
-                Stable::Failed(error) => Err(Skipped::Failed(error)),
-            },
-        )
-        .collect();
+    let paths: Vec<PathBuf> = entries.iter().map(|entry| entry.path.clone()).collect();
+    let settled = settle::wait_stable(&paths, settle::SETTLE_INTERVAL, settle::SETTLE_MAX_WAIT);
+
+    let outcomes = budget.map_ref(entries, |entry| {
+        let outcome = {
+            // 槽位罩住打开、读取、关闭与读完后的复查。
+            let _slot = budget.read_slot();
+            sync::read_opened(
+                &entry.path,
+                sync::open_settled(&entry.path, &settled),
+                |source| read(entry, source),
+            )
+        };
+        match outcome {
+            Stable::Read(value, stamp) => {
+                build(entry, value, stamp).map_err(|e| Skipped::Failed(e.to_string()))
+            }
+            Stable::Unstable => Err(Skipped::Unstable),
+            Stable::Vanished => Err(Skipped::Vanished),
+            Stable::Failed(error) => Err(Skipped::Failed(error)),
+        }
+    });
     let mut built = Vec::with_capacity(outcomes.len());
     for (entry, outcome) in entries.iter().zip(outcomes) {
         match outcome {
@@ -514,6 +527,32 @@ pub fn run_scan(
     sink: &dyn ScanSink,
     path: String,
     control: ScanControl,
+) {
+    run_scan_with(
+        db,
+        scan_status,
+        revision,
+        ocr,
+        sink,
+        path,
+        control,
+        ReadBudget::shared(),
+    );
+}
+
+/// [`run_scan`]，读取并发由调用方给。生产环境与 watcher 的对账共用一份预算
+/// （[`ReadBudget::shared`]）；基准用它对比不同的线程数与读取并发。
+// 参数与 `run_scan` 一一对应，只多一个预算。
+#[allow(clippy::too_many_arguments)]
+pub fn run_scan_with(
+    db: DbPool,
+    scan_status: Arc<std::sync::Mutex<ScanStatus>>,
+    revision: Arc<AtomicU64>,
+    ocr: Arc<crate::ocr::scheduler::OcrRuntime>,
+    sink: &dyn ScanSink,
+    path: String,
+    control: ScanControl,
+    budget: &ReadBudget,
 ) {
     let start = Instant::now();
     let folder = PathBuf::from(&path);
@@ -595,12 +634,13 @@ pub fn run_scan(
         // ── 新文件：等稳定，并行提取 EXIF + 哈希，批量 INSERT ──
         //
         // 行的字段由 scanner::sync::photo_record 构造，与 watcher 的同步走同一个定义。
-        // 读之前先等文件稳定、读完复查（scanner::sync::read_stable）：写到一半的文件
+        // 读之前先等文件稳定、读完复查（固定步骤见 scanner::sync::read_stable）：写到一半的文件
         // 这次不入库，读不出来的也不入库——空哈希的行生成不了缩略图，只会让前端
         // 一直等。两种都记下来，这一批结束后报告，留给之后的提示或者下一次扫描。
         // 绝不能伪造哈希：那会生成永远无法命中、也无法清理的缩略图键。
         let mut skipped: Vec<(String, Skipped)> = Vec::new();
         let new_photos: Vec<NewPhoto> = read_all(
+            budget,
             &to_add,
             &mut skipped,
             |_, source| sync::inspect(source),
@@ -679,10 +719,11 @@ pub fn run_scan(
             },
         }
 
-        // F-06：to_update 并行哈希（rayon），单次 pool.get() 批量 UPDATE。
+        // F-06：to_update 在读取预算内并行哈希，单次 pool.get() 批量 UPDATE。
         // 闭包里的 `path` 是单个文件的路径；归属的监听根是外层的扫描根。
         let scan_root = path.clone();
         let outcomes: Vec<UpdatedFile> = read_all(
+            budget,
             &to_update,
             &mut skipped,
             // 先只算哈希：内容没变就不必重新解析 EXIF。变了才从同一个句柄再读一次，

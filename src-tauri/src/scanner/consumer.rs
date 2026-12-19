@@ -225,6 +225,7 @@ impl Consumer {
                     self.retry.forget(path);
                 }
                 Ok(sync::SyncOutcome::Unstable) => self.defer(path),
+                Ok(sync::SyncOutcome::Vanished) => gone.push(path.to_path_buf()),
                 Err(e) => {
                     // 读不了，或者读写期间又变了。读的时候文件没了：按“没了”确认。
                     if settle::is_gone(path) {
