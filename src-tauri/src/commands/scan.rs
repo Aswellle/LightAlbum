@@ -296,7 +296,7 @@ pub async fn import_scan(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ScanProgress, AppError> {
-    let folder = PathBuf::from(&path);
+    let mut folder = PathBuf::from(&path);
     if !folder.exists() {
         return Err(AppError::InvalidArgument(format!(
             "Folder not found: {path}"
@@ -321,17 +321,20 @@ pub async fn import_scan(
         .unwrap_or(false)
     };
 
-    if !already_watched {
-        let authorized = grant
-            .as_deref()
-            .map(|token| state.folder_grants.consume(token, &folder))
-            .unwrap_or(false);
-        if !authorized {
-            return Err(AppError::InvalidArgument(
-                "Folder was not selected through the native picker".into(),
-            ));
-        }
-    }
+    // 新路径：导入前重新规范化并复核凭证。凭证绑定的是用户选目录时的规范化
+    // 路径；选完之后这个位置可能已被换成指向别处的链接，所以以解析结果为准，
+    // 后面的扫描、登记监听、写入 watched_folders 都用解析出来的路径。
+    let path = if already_watched {
+        path
+    } else {
+        let canonical = crate::folder_grant::authorize_new_folder(
+            &state.folder_grants,
+            &folder,
+            grant.as_deref(),
+        )?;
+        folder = canonical.clone();
+        canonical.to_string_lossy().into_owned()
+    };
 
     // D-02：检查与置位必须在同一临界区完成。原实现先检查、放锁、写库、
     // 再重新加锁置位，两个并发请求都能通过检查并各自启动一个后台扫描。
