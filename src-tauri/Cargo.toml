@@ -118,6 +118,23 @@ name    = "thumbnail_latency"
 path = "../tests/bench/thumbnail_latency.rs"
 harness = false
 
+# 真实文件集上的导入 / 缩略图 / watcher 基准（每个模式一次调用，见 --help）
+[[bench]]
+name    = "import_bench"
+path = "../tests/bench/import_bench/main.rs"
+harness = false
+
+# import_bench 的进程资源计数（CPU 时间 / 峰值 RSS / 读写字节）
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+] }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
 [features]
 custom-protocol = ["tauri/custom-protocol"]
 

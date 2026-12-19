@@ -2711,6 +2711,7 @@ dependencies = [
  "ignore",
  "image",
  "kamadak-exif",
+ "libc",
  "lru",
  "notify",
  "notify-debouncer-full",
@@ -2737,6 +2738,7 @@ dependencies = [
  "ureq",
  "uuid",
  "webp",
+ "windows-sys 0.59.0",
  "xxhash-rust",
  "yaml-rust2",
 ]
