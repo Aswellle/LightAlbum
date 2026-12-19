@@ -6,7 +6,7 @@
 //! cargo bench --bench import_bench -- <mode> [--dir <数据集根目录>] [选项]
 //! ```
 //!
-//! 调用的是生产代码本身（`run_scan`、`handle_watch_events`、缩略图流水线），
+//! 调用的是生产代码本身（`run_scan`、watcher 消费循环 `consumer::run`、缩略图流水线），
 //! 只把事件出口换成内存实现。每次调用执行一个模式；峰值 RSS 是进程级计数，
 //! 需要独立峰值时每个模式单独起一个进程。模式与选项见 `--help`。
 //!
@@ -20,14 +20,14 @@ mod dataset;
 mod metrics;
 mod support;
 
-use light_album_lib::commands::scan::ScanSink;
 use light_album_lib::db::photo::{self, NewPhoto};
 use light_album_lib::metadata::{exif, hasher};
 use light_album_lib::ocr::scheduler::OcrRuntime;
+use light_album_lib::scanner::consumer::{self, WatchContext};
 use light_album_lib::scanner::differ;
 use light_album_lib::scanner::walker::{FileEntry, FileWalker, BATCH_SIZE};
 use light_album_lib::scanner::watcher::{create_watcher, unwatch_folder, watch_folder};
-use light_album_lib::state::{handle_watch_events, ScanControl, ScanStatus};
+use light_album_lib::state::{ScanControl, ScanStatus};
 use light_album_lib::thumbnail::pipeline::{self, ThumbnailPipeline};
 use light_album_lib::thumbnail::sidecar::SidecarHandle;
 use light_album_lib::thumbnail::{cache, encoder, raw_preview, ThumbSize};
@@ -1372,7 +1372,7 @@ fn mode_watch_register(args: &Args) -> BenchResult<()> {
     let mut report = Report::new("watch-register");
     report.add("tree_files", stats.files, stats.files);
 
-    let (mut watcher, _rx) = create_watcher(500).map_err(|e| e.to_string())?;
+    let (mut watcher, _rx, _ingress) = create_watcher(500).map_err(|e| e.to_string())?;
     // 只度量注册本身：debouncer 首次 watch() 会遍历整棵树并打开每个文件取文件 ID。
     let before = metrics::ProcessCounters::capture();
     let started = Instant::now();
@@ -1403,7 +1403,7 @@ fn mode_watch_register(args: &Args) -> BenchResult<()> {
 }
 
 // ─────────────────────────────────────────────────────────
-//  watch-*：真实 notify + 真实 handle_watch_events
+//  watch-*：真实 notify + 真实的 watcher 消费循环
 // ─────────────────────────────────────────────────────────
 
 struct WatchOutcome {
@@ -1435,6 +1435,11 @@ fn mode_watch(args: &Args) -> BenchResult<()> {
     let watch_text = canonical_text(&watch_dir)?;
     let watch_root = PathBuf::from(&watch_text);
     let seed_dir = watch_root.join("seed");
+    // 各场景写入的目录都在注册监听之前建好：目录是运行中才出现的话，消费循环
+    // 会把它当成“移入了一棵树”而去对账，量的就不是逐个提示的处理了。
+    for name in ["seed", "burst", "overflow", "slow"] {
+        fs::create_dir_all(watch_root.join(name)).map_err(|e| e.to_string())?;
+    }
     let db_path = state.join("library-watch.db");
     support::remove_db(&db_path);
     let pool = support::open_pool(&db_path)?;
@@ -1476,13 +1481,20 @@ fn mode_watch(args: &Args) -> BenchResult<()> {
     }
     let sink = CountingSink::default();
     let revision = Arc::new(AtomicU64::new(0));
-    let (mut watcher, rx) = create_watcher(500).map_err(|e| e.to_string())?;
+    let (mut watcher, rx, ingress) = create_watcher(500).map_err(|e| e.to_string())?;
     watch_folder(&mut watcher, &watch_root).map_err(|e| e.to_string())?;
+    // 入口持有通道的发送端：不放开它，消费线程不会因为 watcher 被丢弃而退出。
+    let stop_ingress = Arc::clone(&ingress);
     let consumer = {
-        let pool = pool.clone();
-        let ocr = Arc::new(OcrRuntime::new(false));
-        let sink: Arc<dyn ScanSink> = Arc::new(sink.clone());
-        std::thread::spawn(move || handle_watch_events(rx, pool, None, ocr, sink, revision))
+        let ctx = WatchContext {
+            db: pool.clone(),
+            pipeline: None,
+            ocr: Arc::new(OcrRuntime::new(false)),
+            sink: Arc::new(sink.clone()),
+            revision,
+            ingress,
+        };
+        std::thread::spawn(move || consumer::run(rx, ctx))
     };
     // 注册之后可能有一批初始事件，先让它们被消化掉。
     std::thread::sleep(Duration::from_millis(1500));
@@ -1512,6 +1524,7 @@ fn mode_watch(args: &Args) -> BenchResult<()> {
     let after = metrics::ProcessCounters::capture();
     // 场景跑完后监听是否还活着。必须先于 drop(watcher)：之后再也没有事件。
     let (watch_alive, alive_wait) = probe_watch_alive(&pool, &watch_root, &spec);
+    stop_ingress.close();
     drop(watcher);
     let _ = consumer.join();
     let outcome = outcome?;
@@ -1586,6 +1599,22 @@ fn probe_watch_alive(
     (alive, waited)
 }
 
+/// 清空一个目录，保留目录本身；目录不存在时建好。
+fn clear_dir(dir: &Path) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let _ = fs::remove_dir_all(&path);
+            } else {
+                let _ = fs::remove_file(&path);
+            }
+        }
+        return;
+    }
+    let _ = fs::create_dir_all(dir);
+}
+
 /// 在 `watch/<name>/` 下尽可能快地创建 `n` 个文件，然后等数据库收敛。
 fn watch_burst(
     spec: &dataset::Spec,
@@ -1600,7 +1629,9 @@ fn watch_burst(
     } else {
         "overflow"
     });
-    let _ = fs::remove_dir_all(&dir);
+    // 只清空、不删目录本身：目录保持注册监听之前就存在的状态，这里量的才是
+    // 逐个提示的处理速度，而不是“新目录出现”触发的对账。
+    clear_dir(&dir);
     let per_thread = n.div_ceil(writer_threads);
     let writers = rayon::ThreadPoolBuilder::new()
         .num_threads(writer_threads)
@@ -1827,8 +1858,7 @@ fn watch_slowwrite(
     timeout: Duration,
 ) -> BenchResult<WatchOutcome> {
     let dir = watch_root.join("slow");
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    clear_dir(&dir);
     let head = dataset::jpeg_bytes(spec, 9_000_000, 3);
     let block = noise_block(1 << 20, 0x1234_5678);
 

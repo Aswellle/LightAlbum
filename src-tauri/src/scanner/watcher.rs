@@ -2,11 +2,12 @@
 //
 // 文件系统实时监听（后台常驻）
 //
-// 架构（对应架构文档 §4.1 Phase 5）：
-//   AppState 中保存 FsWatcher 实例（Option<FsWatcher>）
-//   应用启动时为所有 watched_folders 注册监听
-//   文件变化 → debounce 500ms → FsChange 事件
-//   → 前端 'library:changed' Tauri 事件
+// 职责边界：这里只把文件系统事件翻译成轻量的“路径提示”，送进通道。
+// 回调里不做 stat、EXIF、哈希、数据库查询或图片处理——那些在消费线程
+// （consumer.rs）里完成。回调跑在 notify 自己的线程上，它被拖住的时候
+// 系统会直接丢掉之后的变化，不报错。
+//
+// 提示只表示“这个路径可能变了”，事实以消费时的 stat 与文件内容为准。
 //
 // 注意事项：
 //   - Debouncer 必须保持存活（drop 即停止监听），AppState 持有其所有权
@@ -17,8 +18,9 @@ use crate::error::Result;
 use notify::event::{ModifyKind, RenameMode};
 use notify::{RecommendedWatcher, RecursiveMode};
 use notify_debouncer_full::{new_debouncer_opt, DebounceEventResult, Debouncer, NoCache};
-use std::path::PathBuf;
-use std::sync::mpsc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 /// Debounced 文件系统监听器类型
@@ -39,37 +41,154 @@ use std::time::Duration;
 /// 路径各走各的，不依赖重命名配对。
 pub type FsWatcher = Debouncer<RecommendedWatcher, NoCache>;
 
-/// 文件变化事件（已 debounce）
-#[derive(Debug, Clone)]
+/// 文件变化提示（已防抖）。
+///
+/// 种类只决定消费端的第一步：`Removed` 先确认路径确实消失，其余一律重新
+/// 核对文件内容。同一路径收到哪种提示都不会写错库。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FsChange {
     Created(PathBuf),
     Modified(PathBuf),
     Removed(PathBuf),
 }
 
+impl FsChange {
+    pub fn path(&self) -> &Path {
+        match self {
+            FsChange::Created(path) | FsChange::Modified(path) | FsChange::Removed(path) => path,
+        }
+    }
+}
+
+/// 需要对账的范围。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReconcileScope {
+    /// 全部监听根。
+    All,
+    /// 包含这些路径的监听根。消费线程把路径解析成根；一个都解析不出时不需要对账。
+    Under(Vec<PathBuf>),
+}
+
+impl ReconcileScope {
+    /// 两个范围的并集。
+    pub fn merge(self, other: ReconcileScope) -> ReconcileScope {
+        match (self, other) {
+            (ReconcileScope::All, _) | (_, ReconcileScope::All) => ReconcileScope::All,
+            (ReconcileScope::Under(mut mine), ReconcileScope::Under(theirs)) => {
+                mine.extend(theirs);
+                ReconcileScope::Under(mine)
+            }
+        }
+    }
+}
+
+/// watcher 入口向消费线程传递的状态：提示丢了之后要靠对账补齐，请求登记在这里。
+///
+/// 事件回调线程、消费线程和对账线程都会调用它，所以只做标记和叫醒：回调线程
+/// 不查库、不扫描。
+#[derive(Debug, Default)]
+pub struct WatchIngress {
+    /// 等待中的对账范围。多次请求合并成一个。
+    reconcile: Mutex<Option<ReconcileScope>>,
+    /// 到目前为止登记过多少次对账请求（诊断用）。
+    reconcile_requests: AtomicU64,
+    /// 登记对账之后用它给消费线程发一个空批，把它从等待里叫醒。
+    wake: Mutex<Option<mpsc::Sender<Vec<FsChange>>>>,
+}
+
+impl WatchIngress {
+    /// `wake` 是消费线程正在接收的那个通道的发送端。
+    pub fn new(wake: mpsc::Sender<Vec<FsChange>>) -> Self {
+        Self {
+            wake: Mutex::new(Some(wake)),
+            ..Self::default()
+        }
+    }
+
+    /// 请求一次对账，与等待中的请求合并（范围取并集）。任何线程都可以调用。
+    pub fn request_reconcile(&self, scope: ReconcileScope) {
+        {
+            let mut waiting = self
+                .reconcile
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *waiting = Some(match waiting.take() {
+                Some(already) => already.merge(scope),
+                None => scope,
+            });
+        }
+        self.reconcile_requests.fetch_add(1, Ordering::Relaxed);
+        // 叫醒可能在等待的消费线程。发不出去说明消费线程已经退出。
+        let wake = self
+            .wake
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(tx) = wake.as_ref() {
+            let _ = tx.send(Vec::new());
+        }
+    }
+
+    /// 取走等待中的对账范围；没有请求时返回 `None`。
+    pub fn take_reconcile_request(&self) -> Option<ReconcileScope> {
+        self.reconcile
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    /// 到目前为止登记过的对账请求数。
+    pub fn reconcile_requests(&self) -> u64 {
+        self.reconcile_requests.load(Ordering::Relaxed)
+    }
+
+    /// 放开通道的发送端。停止监听时必须调用：否则通道一直连着，消费线程
+    /// 不会因为 watcher 被丢弃而退出。
+    pub fn close(&self) {
+        *self
+            .wake
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+}
+
 /// 创建 debounced 文件监听器
 ///
 /// `debounce_ms`：事件合并窗口（毫秒），建议 500ms
-/// 返回 (watcher, receiver)，watcher 必须保持存活
-pub fn create_watcher(debounce_ms: u64) -> Result<(FsWatcher, mpsc::Receiver<Vec<FsChange>>)> {
+/// 返回 (watcher, receiver, ingress)；watcher 必须保持存活
+pub fn create_watcher(
+    debounce_ms: u64,
+) -> Result<(FsWatcher, mpsc::Receiver<Vec<FsChange>>, Arc<WatchIngress>)> {
     let (tx, rx) = mpsc::channel::<Vec<FsChange>>();
+    let ingress = Arc::new(WatchIngress::new(tx.clone()));
+    let callback_ingress = Arc::clone(&ingress);
 
     let debouncer = new_debouncer_opt::<_, RecommendedWatcher, _>(
         Duration::from_millis(debounce_ms),
         None,
         move |result: DebounceEventResult| match result {
             Ok(events) => {
-                let changes: Vec<FsChange> =
-                    events.into_iter().flat_map(|e| map_event(&e)).collect();
-
+                let mut changes: Vec<FsChange> = Vec::new();
+                for event in events {
+                    // 后端明确要求重新扫描（通知缓冲区溢出、监听失效）：
+                    // 中间丢掉的事件无法重放，登记一次对账（它会叫醒消费线程）。
+                    if event.need_rescan() {
+                        callback_ingress.request_reconcile(scope_of(&event.paths));
+                        continue;
+                    }
+                    changes.extend(map_event(&event));
+                }
                 if !changes.is_empty() {
                     let _ = tx.send(changes);
                 }
             }
             Err(errors) => {
+                // 监听出错：丢失的事件同样无法重放，只能靠对账把数据库与磁盘重新对齐。
+                let mut paths: Vec<PathBuf> = Vec::new();
                 for e in errors {
                     tracing::error!("Filesystem watch error: {e:?}");
+                    paths.extend(e.paths);
                 }
+                callback_ingress.request_reconcile(scope_of(&paths));
             }
         },
         NoCache,
@@ -77,7 +196,16 @@ pub fn create_watcher(debounce_ms: u64) -> Result<(FsWatcher, mpsc::Receiver<Vec
     )
     .map_err(|e| crate::error::AppError::Other(format!("Failed to create watcher: {e}")))?;
 
-    Ok((debouncer, rx))
+    Ok((debouncer, rx, ingress))
+}
+
+/// 出事的路径对应多大的对账范围：说不出路径就是全部监听根。
+fn scope_of(paths: &[PathBuf]) -> ReconcileScope {
+    if paths.is_empty() {
+        ReconcileScope::All
+    } else {
+        ReconcileScope::Under(paths.to_vec())
+    }
 }
 
 /// 一个路径在事件里对应的变化。
@@ -287,5 +415,47 @@ mod tests {
     fn meta_events_produce_no_hints() {
         let changes = map_event(&event(EventKind::Other, &["/photos/IMG_001.jpg"]));
         assert!(changes.is_empty());
+    }
+
+    #[test]
+    fn reconcile_requests_are_merged_and_served_once() {
+        let ingress = WatchIngress::default();
+        assert_eq!(ingress.take_reconcile_request(), None);
+
+        let a = PathBuf::from("/photos/a.jpg");
+        let b = PathBuf::from("/photos/b.jpg");
+        ingress.request_reconcile(ReconcileScope::Under(vec![a.clone()]));
+        ingress.request_reconcile(ReconcileScope::Under(vec![b.clone()]));
+        assert_eq!(
+            ingress.take_reconcile_request(),
+            Some(ReconcileScope::Under(vec![a, b]))
+        );
+        assert_eq!(ingress.take_reconcile_request(), None);
+        // 取走之后登记的请求不会被吞掉。
+        ingress.request_reconcile(ReconcileScope::All);
+        assert_eq!(ingress.take_reconcile_request(), Some(ReconcileScope::All));
+        assert_eq!(ingress.reconcile_requests(), 3);
+    }
+
+    #[test]
+    fn reconcile_scopes_merge_by_union() {
+        use ReconcileScope::{All, Under};
+        let one = |path: &str| Under(vec![PathBuf::from(path)]);
+
+        assert_eq!(All.clone().merge(one("/a.jpg")), All);
+        assert_eq!(one("/a.jpg").merge(All), All);
+        assert_eq!(
+            one("/a.jpg").merge(one("/b.jpg")),
+            Under(vec![PathBuf::from("/a.jpg"), PathBuf::from("/b.jpg")])
+        );
+    }
+
+    #[test]
+    fn a_scope_without_paths_covers_every_root() {
+        assert_eq!(scope_of(&[]), ReconcileScope::All);
+        assert_eq!(
+            scope_of(&[PathBuf::from("/photos")]),
+            ReconcileScope::Under(vec![PathBuf::from("/photos")])
+        );
     }
 }

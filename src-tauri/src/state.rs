@@ -14,11 +14,11 @@
 //     1. 新增 pub watcher: Mutex<Option<FsWatcher>>
 //     2. start_watcher(&self, app) 方法：
 //        a. 从 DB 读取已有 watched_folders 并注册
-//        b. 启动后台线程消费 mpsc::Receiver<Vec<FsChange>>
+//        b. 启动后台线程（scanner::consumer）消费 watcher 的提示
 //        c. Created  → insert_batch + enqueue thumbnail (Low 优先级)
 //        d. Modified → update_metadata + emit 事件
 //        e. Removed  → mark_missing (软删)
-//        f. 每批变化后 emit library:changed（携带路径数组，与前端类型对齐）
+//        f. 每组变化后 emit library:changed（携带路径数组，与前端类型对齐）
 //     3. 暴露 register_watch / unregister_watch 供 scan.rs 命令动态更新
 
 use crate::db::{
@@ -26,6 +26,7 @@ use crate::db::{
     SqliteTagRepository, SqliteUndoRepository, TagRepository, UndoRepository,
 };
 use crate::error::{AppError, Result};
+use crate::scanner::consumer::{self, WatchContext};
 use crate::scanner::watcher::{self as fs_watcher, FsWatcher};
 use crate::thumbnail::{
     cache::{self, SharedCache},
@@ -139,6 +140,9 @@ pub struct AppState {
     /// Mutex 保护，供 import_scan / folders_remove 命令动态注册/注销路径
     pub watcher: Mutex<Option<FsWatcher>>,
 
+    /// watcher 入口的状态。停止监听时要放开它持有的通道发送端，消费线程才会退出。
+    pub watch_ingress: Mutex<Option<Arc<fs_watcher::WatchIngress>>>,
+
     /// 串行化 settings.json 的读-改-写。
     /// 主题、排序、布局、侧边栏宽度等来自不同组件的防抖保存可能同时到达，
     /// 没有这把锁时后写入的响应会覆盖先写入的字段。
@@ -251,6 +255,7 @@ impl AppState {
             cache,
             sidecar,
             watcher: Mutex::new(None),
+            watch_ingress: Mutex::new(None),
             settings_lock: Mutex::new(()),
             verify_locks: Mutex::new(std::collections::HashMap::new()),
             hmac_secret,
@@ -403,8 +408,8 @@ impl AppState {
             .unwrap_or_default();
 
         // 2. 创建 debounced watcher（500ms 合并窗口）
-        let (mut watcher, rx) = match fs_watcher::create_watcher(500) {
-            Ok(pair) => pair,
+        let (mut watcher, rx, ingress) = match fs_watcher::create_watcher(500) {
+            Ok(created) => created,
             Err(e) => {
                 tracing::error!("Failed to create filesystem watcher: {e}");
                 return;
@@ -423,27 +428,40 @@ impl AppState {
 
         // 4. 保存 watcher（必须在 spawn 前，确保其存活时间覆盖整个 app 生命周期）
         *self.watcher.lock().unwrap() = Some(watcher);
+        *self.watch_ingress.lock().unwrap() = Some(Arc::clone(&ingress));
 
-        // 5. 克隆后台线程所需的句柄
-        let db = self.db.clone();
-        let pipeline_opt = self.pipeline.lock().unwrap().clone();
-        let revision = Arc::clone(&self.revision);
-        let ocr = Arc::clone(&self.ocr);
-        let sink: Arc<dyn crate::commands::scan::ScanSink> =
-            Arc::new(crate::commands::scan::TauriScanSink(app));
-
-        // 6. 后台线程：消费 FsChange 事件 → 更新 DB → 入队缩略图 → 通知前端
-        std::thread::spawn(move || {
-            handle_watch_events(rx, db, pipeline_opt, ocr, sink, revision);
-        });
+        // 5. 后台线程：消费提示 → 与磁盘核对 → 更新 DB → 入队缩略图 → 通知前端。
+        // 提示丢了（通道满、监听出错）或者出现新目录时，由它安排对账。
+        let ctx = WatchContext {
+            db: self.db.clone(),
+            pipeline: self.pipeline.lock().unwrap().clone(),
+            ocr: Arc::clone(&self.ocr),
+            sink: Arc::new(crate::commands::scan::TauriScanSink(app)),
+            revision: Arc::clone(&self.revision),
+            ingress,
+        };
+        if let Err(e) = std::thread::Builder::new()
+            .name("watch-consumer".into())
+            .spawn(move || consumer::run(rx, ctx))
+        {
+            // 没有人消费提示：监听留着只会白白产生事件，一并停掉。
+            *self.watcher.lock().unwrap() = None;
+            *self.watch_ingress.lock().unwrap() = None;
+            tracing::error!("Failed to start the watcher consumer thread: {e}");
+            return;
+        }
 
         tracing::info!("Filesystem watcher started for {} folder(s)", folders.len());
     }
 
-    /// 停止文件系统监听（设置页关闭「实时监听文件变化」时调用）。
+    /// 停止文件系统监听（设置页关闭「实时监听文件变化」、应用退出时调用）。
     ///
-    /// 丢弃 watcher 后，事件通道关闭，后台消费线程会自行退出。
+    /// 先放开入口持有的通道发送端，再丢弃 watcher：两边的发送端都没了，通道
+    /// 关闭，后台消费线程自行退出，并取消正在跑的对账。
     pub fn stop_watcher(&self) {
+        if let Some(ingress) = self.watch_ingress.lock().unwrap().take() {
+            ingress.close();
+        }
         let mut lock = self.watcher.lock().unwrap();
         if lock.take().is_some() {
             tracing::info!("Filesystem watcher stopped");
@@ -582,349 +600,6 @@ fn num_cpus() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2)
-}
-
-// ─────────────────────────────────────────────────────────
-//  F-03：watcher 事件处理循环
-// ─────────────────────────────────────────────────────────
-
-/// 后台线程：阻塞等待 FsChange 事件，处理后通知前端
-///
-/// 事件处理策略：
-///   Created  → EXIF 提取 → insert_batch → enqueue thumbnail (Low)
-///   Modified → update_metadata（仅元数据，不重生成缩略图）
-///   Removed  → mark_missing（软删）
-///
-/// 每批次处理完毕统一发送一次 library:changed，避免事件风暴。
-/// payload 携带路径数组（与前端 LibraryChangedPayload 类型对齐）。
-///
-/// 事件经 `sink` 发出、OCR 开关读取 `ocr`，不依赖 Tauri 运行时，
-/// 因此可以在基准与集成测试中直接驱动。
-pub fn handle_watch_events(
-    rx: std::sync::mpsc::Receiver<Vec<crate::scanner::watcher::FsChange>>,
-    db: DbPool,
-    pipeline: Option<Arc<ThumbnailPipeline>>,
-    ocr: Arc<crate::ocr::scheduler::OcrRuntime>,
-    sink: Arc<dyn crate::commands::scan::ScanSink>,
-    revision: Arc<AtomicU64>,
-) {
-    use crate::db::photo as photo_db;
-    use crate::metadata::{exif as exif_meta, hasher};
-    use crate::scanner::watcher::FsChange;
-    use crate::thumbnail::pipeline::{PipelineTask, Priority};
-
-    for changes in &rx {
-        let mut added_paths: Vec<String> = Vec::new();
-        let mut modified_paths: Vec<String> = Vec::new();
-        let mut removed_paths: Vec<String> = Vec::new();
-
-        for change in changes {
-            match change {
-                // ── 新文件：插入 DB + 入队缩略图 ──
-                FsChange::Created(path) => {
-                    let file_path = path.to_string_lossy().to_string();
-
-                    // 通过 DB 查找该文件所属的 watched_folder
-                    let folder_path = match find_folder_for_path(&db, &path) {
-                        Some(fp) => fp,
-                        None => {
-                            tracing::debug!("Watcher: no folder found for {file_path}, skipping");
-                            continue;
-                        }
-                    };
-
-                    // 文件元数据
-                    let file_size = std::fs::metadata(&path)
-                        .map(|m| m.len() as i64)
-                        .unwrap_or(0);
-                    let modified_at = std::fs::metadata(&path)
-                        .and_then(|m| m.modified())
-                        .map(|t| {
-                            let dt: chrono::DateTime<chrono::Utc> = t.into();
-                            dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
-                        })
-                        .unwrap_or_else(|_| {
-                            chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
-                        });
-
-                    // EXIF 提取（同步，此处已在独立线程中）
-                    let mut exif = exif_meta::extract(&path).unwrap_or_default();
-                    exif_meta::enrich_dimensions(&mut exif, &path);
-
-                    // 哈希失败时不要伪造随机 hash：随机 hash 会让同一文件在
-                    // 每次 watcher 事件中产生不同缩略图路径且无法去重。
-                    // 空 hash 由 pipeline 跳过，后续扫描可重新计算。
-                    let hash = hasher::hash_file(&path).unwrap_or_default();
-                    let ext = path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("unknown");
-                    let created_at = exif.created_at.unwrap_or_else(|| modified_at.clone());
-                    let file_name = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("")
-                        .to_string();
-
-                    let new_photo = photo_db::NewPhoto {
-                        file_path: file_path.clone(),
-                        file_name,
-                        file_size,
-                        file_hash: hash.clone(),
-                        width: exif.width.unwrap_or(0) as i32,
-                        height: exif.height.unwrap_or(0) as i32,
-                        orientation: exif.orientation,
-                        format: exif_meta::normalize_format(ext).to_string(),
-                        created_at,
-                        modified_at,
-                        folder_path,
-                        gps_lat: exif.gps_lat,
-                        gps_lng: exif.gps_lng,
-                        camera_make: exif.camera_make,
-                        camera_model: exif.camera_model,
-                        lens_model: exif.lens_model,
-                        focal_length: exif.focal_length,
-                        aperture: exif.aperture,
-                        shutter_speed: exif.shutter_speed,
-                        iso: exif.iso,
-                        exposure_comp: exif.exposure_comp,
-                    };
-
-                    let conn = match db.get() {
-                        Ok(c) => c,
-                        Err(e) => {
-                            tracing::error!("Watcher: DB pool error (Created): {e}");
-                            continue;
-                        }
-                    };
-                    match photo_db::insert_batch(&conn, &[new_photo]) {
-                        Ok(n) if n > 0 => {
-                            added_paths.push(file_path.clone());
-                            tracing::info!("Watcher: new photo indexed — {file_path}");
-
-                            // 查询刚插入的 photo_id，入队缩略图生成
-                            if let Some(ref p) = pipeline {
-                                if let Ok(Some(photo)) = photo_db::get_by_path(&conn, &file_path) {
-                                    p.enqueue(PipelineTask {
-                                        photo_id: photo.id,
-                                        file_path: file_path.clone(),
-                                        file_hash: hash,
-                                        priority: Priority::Low,
-                                        need_large: false,
-                                        need_xl: false,
-                                    });
-                                }
-                            }
-                        }
-                        Ok(_) => {
-                            // INSERT OR IGNORE 跳过：文件已索引，或者之前被
-                            // watcher 标记为缺失（磁盘暂时离线）而现在重新出现。
-                            // 后者必须复活，否则照片会一直隐形到下次手动扫描。
-                            match photo_db::reactivate_missing(&conn, &file_path) {
-                                Ok(true) => {
-                                    added_paths.push(file_path.clone());
-                                    tracing::info!("Watcher: photo reactivated — {file_path}");
-                                    if let Some(ref p) = pipeline {
-                                        if let Ok(Some(photo)) =
-                                            photo_db::get_by_path(&conn, &file_path)
-                                        {
-                                            p.enqueue(PipelineTask {
-                                                photo_id: photo.id,
-                                                file_path: file_path.clone(),
-                                                file_hash: hash,
-                                                priority: Priority::Low,
-                                                need_large: false,
-                                                need_xl: false,
-                                            });
-                                        }
-                                    }
-                                }
-                                Ok(false) => {
-                                    tracing::debug!("Watcher: file already indexed — {file_path}");
-                                }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        "Watcher: reactivate failed for {file_path}: {e}"
-                                    );
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            tracing::error!("Watcher: insert failed for {file_path}: {e}");
-                        }
-                    }
-                }
-
-                // ── 文件修改：更新元数据 ──
-                FsChange::Modified(path) => {
-                    let file_path = path.to_string_lossy().to_string();
-                    let conn = match db.get() {
-                        Ok(c) => c,
-                        Err(e) => {
-                            tracing::error!("Watcher: DB pool error (Modified): {e}");
-                            continue;
-                        }
-                    };
-
-                    // 只处理已索引的文件
-                    if let Ok(Some(photo)) = photo_db::get_by_path(&conn, &file_path) {
-                        let file_size = std::fs::metadata(&path)
-                            .map(|m| m.len() as i64)
-                            .unwrap_or(photo.file_size);
-                        let modified_at = std::fs::metadata(&path)
-                            .and_then(|m| m.modified())
-                            .map(|t| {
-                                let dt: chrono::DateTime<chrono::Utc> = t.into();
-                                dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
-                            })
-                            .unwrap_or(photo.modified_at.clone());
-
-                        // 仅当 mtime 或 size 有变化时才重新提取 EXIF
-                        if modified_at != photo.modified_at || file_size != photo.file_size {
-                            let mut exif = exif_meta::extract(&path).unwrap_or_default();
-                            exif_meta::enrich_dimensions(&mut exif, &path);
-                            let hash = hasher::hash_file(&path).unwrap_or(photo.file_hash.clone());
-                            let content_changed = hash != photo.file_hash;
-                            let ext = path
-                                .extension()
-                                .and_then(|e| e.to_str())
-                                .unwrap_or("unknown");
-
-                            let updated = photo_db::NewPhoto {
-                                file_path: file_path.clone(),
-                                file_name: photo.file_name.clone(),
-                                file_size,
-                                file_hash: hash.clone(),
-                                width: exif.width.unwrap_or(photo.width as u32) as i32,
-                                height: exif.height.unwrap_or(photo.height as u32) as i32,
-                                orientation: exif.orientation,
-                                format: exif_meta::normalize_format(ext).to_string(),
-                                created_at: exif.created_at.unwrap_or(photo.created_at),
-                                modified_at: modified_at.clone(),
-                                folder_path: photo.folder_path,
-                                gps_lat: exif.gps_lat.or(photo.gps_lat),
-                                gps_lng: exif.gps_lng.or(photo.gps_lng),
-                                camera_make: exif.camera_make.or(photo.camera_make),
-                                camera_model: exif.camera_model.or(photo.camera_model),
-                                lens_model: exif.lens_model.or(photo.lens_model),
-                                focal_length: exif.focal_length.or(photo.focal_length),
-                                aperture: exif.aperture.or(photo.aperture),
-                                shutter_speed: exif.shutter_speed.or(photo.shutter_speed),
-                                iso: exif.iso.or(photo.iso),
-                                exposure_comp: exif.exposure_comp.or(photo.exposure_comp),
-                            };
-
-                            if content_changed {
-                                if photo_db::update_metadata(&conn, &file_path, &updated)
-                                    .unwrap_or(false)
-                                {
-                                    modified_paths.push(file_path.clone());
-                                    tracing::info!("Watcher: metadata updated — {file_path}");
-
-                                    // 内容变化 → 旧缩略图已失效（update_metadata 会清空
-                                    // thumbnail_s/m/l），重新入队生成。
-                                    if let Some(ref pipeline) = pipeline {
-                                        pipeline.enqueue(PipelineTask {
-                                            photo_id: photo.id,
-                                            file_path: file_path.clone(),
-                                            file_hash: hash,
-                                            priority: Priority::Normal,
-                                            need_large: false,
-                                            need_xl: false,
-                                        });
-                                    }
-                                }
-                            } else {
-                                // 只有 mtime/size 变化、内容哈希未变：仅刷新统计，
-                                // 不重建缩略图、不触发 modified 事件。
-                                let _ = photo_db::refresh_file_stats(
-                                    &conn,
-                                    &[(file_path.clone(), file_size, modified_at)],
-                                );
-                            }
-                        }
-                    }
-                }
-
-                // ── 文件删除：软删 ──
-                FsChange::Removed(path) => {
-                    let file_path = path.to_string_lossy().to_string();
-                    let conn = match db.get() {
-                        Ok(c) => c,
-                        Err(e) => {
-                            tracing::error!("Watcher: DB pool error (Removed): {e}");
-                            continue;
-                        }
-                    };
-                    if let Ok(()) = photo_db::mark_missing(&conn, &file_path) {
-                        removed_paths.push(file_path.clone());
-                        tracing::info!("Watcher: file removed — {file_path}");
-                    }
-                }
-            }
-        }
-
-        // OCR：启用时为新增/内容变化的照片入队（与扫描路径同一份队列逻辑）。
-        if (!added_paths.is_empty() || !modified_paths.is_empty()) && ocr.is_enabled() {
-            let mut paths = added_paths.clone();
-            paths.extend(modified_paths.iter().cloned());
-            if let Ok(conn) = db.get() {
-                if let Err(e) = crate::ocr::queue::enqueue_paths(&conn, &paths) {
-                    tracing::warn!("Watcher: OCR enqueue failed: {e}");
-                }
-            }
-        }
-
-        // ── 批次结束：一次性通知前端刷新（避免多次 invalidate）──
-        if !added_paths.is_empty() || !modified_paths.is_empty() || !removed_paths.is_empty() {
-            let revision = revision.fetch_add(1, Ordering::SeqCst) + 1;
-            store_revision(&db, revision);
-            let mut change = crate::commands::scan::LibraryChange::default();
-            for path in added_paths {
-                change.push_added(path);
-            }
-            for path in modified_paths {
-                change.push_modified(path);
-            }
-            for path in removed_paths {
-                change.push_removed(path);
-            }
-            sink.library_changed(&change, revision);
-        }
-    }
-
-    tracing::info!("Filesystem watcher event loop exited");
-}
-
-// ─────────────────────────────────────────────────────────
-//  工具：查找文件所属 watched_folder
-// ─────────────────────────────────────────────────────────
-
-/// 从 DB watched_folders 中找到匹配文件路径的最长前缀文件夹
-///
-/// 例：watched_folders = ["/photos", "/photos/vacation"]
-///     path = "/photos/vacation/img.jpg" → "/photos/vacation"（最长匹配）
-pub fn find_folder_for_path(db: &DbPool, path: &std::path::Path) -> Option<String> {
-    let file_path = path.to_string_lossy().to_string();
-    // 统一路径分隔符（Windows 兼容）
-    let file_path_norm = file_path.replace('\\', "/");
-
-    let conn = db.get().ok()?;
-    let mut stmt = conn.prepare("SELECT path FROM watched_folders").ok()?;
-    let folders: Vec<String> = stmt
-        .query_map([], |row: &rusqlite::Row<'_>| row.get::<_, String>(0))
-        .ok()?
-        .filter_map(|r: rusqlite::Result<String>| r.ok())
-        .collect();
-
-    // 找最长匹配前缀（处理嵌套监听文件夹场景）
-    folders
-        .into_iter()
-        .filter(|folder: &String| {
-            let folder_norm = folder.replace('\\', "/");
-            file_path_norm.starts_with(&folder_norm)
-        })
-        .max_by_key(|folder: &String| folder.len())
 }
 
 // ─────────────────────────────────────────────────────────
