@@ -725,7 +725,7 @@ fn mode_stages(args: &Args) -> BenchResult<()> {
     );
 
     // 8) 缺失检测 + 标记：临时目录 2000 个文件入库后删掉 1%，
-    //    复刻 run_scan 末尾的逐条处理。
+    //    与 run_scan 的缺失检测同一条路径：分页读行、到磁盘核对、一页一次批量标记。
     let miss_dir = scratch.path().join("missing-tree");
     let miss_root = miss_dir.to_string_lossy().into_owned();
     let miss_pool = support::open_pool(&scratch.path().join("missing.db"))?;
@@ -742,11 +742,25 @@ fn mode_stages(args: &Args) -> BenchResult<()> {
         fs::remove_file(miss_dir.join(format!("{i:05}.jpg"))).map_err(|e| e.to_string())?;
     }
     let (marked, mark) = measure(|| {
-        let ids = differ::find_missing(&miss_conn, &miss_root, &[]).unwrap_or_default();
-        ids.iter()
-            .filter_map(|id| photo::get_by_id(&miss_conn, id).ok().flatten())
-            .filter(|photo| photo::mark_missing(&miss_conn, &photo.file_path).is_ok())
-            .count()
+        let mut scan = differ::MissingScan::new(std::path::Path::new(&miss_root));
+        let mut marked = 0usize;
+        loop {
+            let Ok(page) = scan.page(&miss_conn) else {
+                break;
+            };
+            if page.is_empty() {
+                break;
+            }
+            let paths: Vec<String> = differ::gone_from_disk(page, &[])
+                .into_iter()
+                .map(|(_, path)| path)
+                .collect();
+            match photo::mark_missing_batch(&miss_conn, &paths) {
+                Ok(count) => marked += count,
+                Err(_) => break,
+            }
+        }
+        marked
     });
     report.add("missing_marked", marked, marked);
     report.secs("missing_find_and_mark", mark.wall);

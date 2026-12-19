@@ -46,6 +46,7 @@ use crate::state::{AppState, DbPool, ScanGuard, ScanStatus};
 use crate::thumbnail::pipeline;
 use rayon::prelude::*;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -489,6 +490,9 @@ pub fn run_scan(
             }
         };
 
+        // 之前被标记为缺失的行这次重新出现：它们在图库里本来不可见，恢复后要
+        // 作为“新增”通知前端，哪怕内容没变。
+        let reappeared_rows: HashSet<String> = diff.reappeared.into_iter().collect();
         let to_add = diff.to_add;
         let to_update = diff.to_update;
 
@@ -589,6 +593,7 @@ pub fn run_scan(
                 path: String,
                 file_size: i64,
                 modified_at: String,
+                reappeared: bool,
             },
         }
 
@@ -602,6 +607,7 @@ pub fn run_scan(
                     .ok()
                     .filter(|value| !value.is_empty());
                 let stored_hash = existing_hashes.get(&path).cloned();
+                let reappeared = reappeared_rows.contains(&path);
 
                 if let (Some(new_hash), Some(stored)) = (&hash, &stored_hash) {
                     if new_hash == stored {
@@ -609,6 +615,7 @@ pub fn run_scan(
                             path,
                             file_size: entry.file_size as i64,
                             modified_at,
+                            reappeared,
                         });
                     }
                 }
@@ -621,6 +628,7 @@ pub fn run_scan(
                         path,
                         file_size: entry.file_size as i64,
                         modified_at,
+                        reappeared,
                     });
                 }
 
@@ -659,6 +667,7 @@ pub fn run_scan(
 
         let mut updated_photos: Vec<NewPhoto> = Vec::new();
         let mut stat_only: Vec<(String, i64, String)> = Vec::new();
+        let mut reactivated: Vec<String> = Vec::new();
         for outcome in outcomes {
             match outcome {
                 UpdatedFile::Metadata(photo) => updated_photos.push(*photo),
@@ -666,7 +675,13 @@ pub fn run_scan(
                     path,
                     file_size,
                     modified_at,
-                } => stat_only.push((path, file_size, modified_at)),
+                    reappeared,
+                } => {
+                    if reappeared {
+                        reactivated.push(path.clone());
+                    }
+                    stat_only.push((path, file_size, modified_at));
+                }
             }
         }
 
@@ -674,7 +689,13 @@ pub fn run_scan(
         if !stat_only.is_empty() {
             match db.get() {
                 Ok(conn) => match photo_db::refresh_file_stats(&conn, &stat_only) {
-                    Ok(n) => tracing::debug!("[Scan] Refreshed stats for {n} unchanged files"),
+                    Ok(n) => {
+                        tracing::debug!("[Scan] Refreshed stats for {n} unchanged files");
+                        // 之前缺失的行恢复可见：内容没变，也要告诉前端它回来了。
+                        for path in &reactivated {
+                            change.push_added(path.clone());
+                        }
+                    }
                     Err(e) => tracing::warn!("[Scan] refresh_file_stats error: {e}"),
                 },
                 Err(e) => tracing::error!("[Scan] DB pool during stat refresh: {e}"),
@@ -695,7 +716,12 @@ pub fn run_scan(
                     total_updated += n as u64;
                     total_indexed += n as u64;
                     for p in &updated_photos {
-                        change.push_modified(p.file_path.clone());
+                        // 缺失的行随这次更新恢复可见：对前端是“新增”，不是“修改”。
+                        if reappeared_rows.contains(&p.file_path) {
+                            change.push_added(p.file_path.clone());
+                        } else {
+                            change.push_modified(p.file_path.clone());
+                        }
                     }
                 }
                 Err(e) => tracing::error!("[Scan] update_metadata_batch error: {e}"),
@@ -783,44 +809,67 @@ pub fn run_scan(
 
     // ── 缺失文件检测 ──
     //
-    // 扫描不完整时，没读到的位置之下的行不参与判定（见 find_missing）。读不了的
+    // 分页进行：读一页行、释放连接、到磁盘上核对，再把确实消失的那一页一次
+    // 标记掉。内存里同时只有一页，也不在持有数据库连接的时候做 stat。
+    //
+    // 扫描不完整时，没读到的位置之下的行不参与判定（见 gone_from_disk）。读不了的
     // 位置多到没有全部记下来时，无法知道哪些行该跳过，整体不做缺失判定。
-    let missing_ids = if unreadable_count as usize > MAX_TRACKED_UNREADABLE {
+    if unreadable_count as usize > MAX_TRACKED_UNREADABLE {
         tracing::error!(
             "[Scan] {path}: {unreadable_count} unreadable paths; skipping missing detection"
         );
-        Vec::new()
     } else {
-        match db.get() {
-            Ok(conn) => differ::find_missing(&conn, &path, &unreadable).unwrap_or_default(),
-            Err(e) => {
-                tracing::error!("[Scan] DB pool during missing detection: {e}");
-                vec![]
+        let mut scan = differ::MissingScan::new(&folder);
+        loop {
+            let page = match db.get() {
+                Err(e) => {
+                    tracing::error!("[Scan] DB pool during missing detection: {e}");
+                    break;
+                }
+                Ok(conn) => match scan.page(&conn) {
+                    Err(e) => {
+                        tracing::error!("[Scan] Missing detection query failed: {e}");
+                        break;
+                    }
+                    Ok(page) => page,
+                },
+            };
+            if page.is_empty() {
+                break;
             }
-        }
-    };
-    if !missing_ids.is_empty() {
-        tracing::info!(
-            "[Scan] {path}: {} files missing from disk",
-            missing_ids.len()
-        );
-        match db.get() {
-            Err(e) => tracing::error!("[Scan] DB pool during soft-delete: {e}"),
-            Ok(conn) => {
-                for id in &missing_ids {
-                    let Ok(Some(p)) = photo_db::get_by_id(&conn, id) else {
-                        continue;
-                    };
+            let gone = differ::gone_from_disk(page, &unreadable);
+            if gone.is_empty() {
+                continue;
+            }
+            let paths: Vec<String> = gone.into_iter().map(|(_, path)| path).collect();
+            match db.get() {
+                Err(e) => {
+                    tracing::error!("[Scan] DB pool during missing marking: {e}");
+                    break;
+                }
+                Ok(conn) => {
                     // 不能调用 soft_delete：那会写入 deleted_at，把“文件暂时
                     // 不可达”当成用户主动删除，30 天后回收站清理会永久删除
-                    // 原文件。mark_missing 保持 deleted_at = NULL，可被重新扫描
-                    // 复活，也不会进入回收站自动清理。
-                    let _ = photo_db::mark_missing(&conn, &p.file_path);
-                    change.push_removed(p.file_path);
+                    // 原文件。mark_missing_batch 保持 deleted_at = NULL，文件回来
+                    // 后可被重新扫描复活，也不会进入回收站自动清理。
+                    if let Err(e) = photo_db::mark_missing_batch(&conn, &paths) {
+                        tracing::error!("[Scan] mark_missing_batch failed: {e}");
+                        break;
+                    }
+                    for file_path in &paths {
+                        change.push_removed(file_path.clone());
+                    }
                 }
             }
         }
     }
+    if change.removed_total > 0 {
+        tracing::info!(
+            "[Scan] {path}: {} files missing from disk",
+            change.removed_total
+        );
+    }
+
     // ── 更新 watched_folders 统计 ──
     if let Ok(conn) = db.get() {
         let photo_count: i64 = conn
@@ -1078,6 +1127,32 @@ mod tests {
     }
 
     #[test]
+    fn missing_file_that_comes_back_is_reported_as_added() {
+        let h = Harness::new();
+        let a = h.write("a.jpg", b"same bytes");
+        h.scan();
+        std::fs::remove_file(&a).unwrap();
+        h.scan();
+        assert_eq!(h.row(&a), Some((false, None)));
+
+        // 内容不变地回来：只刷新 stat，但对前端是这张照片重新出现。
+        h.write("a.jpg", b"same bytes");
+        h.scan();
+        assert_eq!(h.row(&a), Some((true, None)));
+        let change = h.sink.last_change();
+        assert_eq!(change.added, std::slice::from_ref(&a));
+        assert!(change.modified.is_empty());
+
+        // 内容也变了：更新元数据并恢复可见，同样报告为新增。
+        std::fs::remove_file(&a).unwrap();
+        h.scan();
+        h.write("a.jpg", b"different bytes");
+        h.scan();
+        assert_eq!(h.row(&a), Some((true, None)));
+        assert_eq!(h.sink.last_change().added, [a]);
+    }
+
+    #[test]
     fn scan_of_an_unreachable_root_reports_it_and_keeps_every_row() {
         let h = Harness::new();
         let a = h.write("a.jpg", b"a");
@@ -1103,6 +1178,7 @@ mod tests {
 // ─────────────────────────────────────────────────────────
 //  import_scan_status / folders_list / folders_remove
 // ─────────────────────────────────────────────────────────
+
 /// Return current scan status (whether a scan is in progress).
 ///
 /// Returns `{ isScanning: bool, progress: null }`. Poll from the frontend if
@@ -1115,6 +1191,7 @@ pub async fn import_scan_status(state: State<'_, AppState>) -> Result<serde_json
         "progress":   null,
     }))
 }
+
 /// List all watched folders ordered by `added_at` ascending.
 ///
 /// Returns `[{ path, addedAt, lastScanAt, photoCount }]`.
@@ -1147,6 +1224,7 @@ pub async fn folders_list(state: State<'_, AppState>) -> Result<Vec<WatchedFolde
         .collect::<std::result::Result<_, _>>()?;
     Ok(folders)
 }
+
 // Fix: folders_remove 改为扁平参数，与 import_scan 等其他命令保持一致。
 // 原实现使用 params: RemoveFolderParams 结构体参数，Tauri 2 要求
 // 前端调用时传 { params: { path, deletePhotos } }，但前端实际传的是
@@ -1169,19 +1247,23 @@ pub async fn folders_remove(
     // F-03：先注销 watcher
     let folder_path = PathBuf::from(&path);
     state.unregister_watch(&folder_path);
+
     let conn = state.conn()?;
     conn.execute(
         "DELETE FROM watched_folders WHERE path = ?1",
         rusqlite::params![path],
     )?;
+
     if delete_photos == Some(true) {
         // 私密相册照片不随文件夹移除进入回收站：该操作没有相册令牌，
         // 且回收站到期后会永久删除原文件。
         let affected = crate::db::photo::soft_delete_folder(&conn, &path, false)?;
         tracing::info!("[Folders] Soft-deleted {affected} photos from {path}");
     }
+
     // 文件夹被移除本身也是图库结构变化
     let revision = state.bump_revision();
+
     // Phase-A：空数组格式（与 watcher 保持一致）
     let _ = app.emit(
         "library:changed",
@@ -1192,5 +1274,6 @@ pub async fn folders_remove(
             "revision": revision,
         }),
     );
+
     Ok(())
 }
