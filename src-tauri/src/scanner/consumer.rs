@@ -6,6 +6,8 @@
 // （settle.rs）之后逐个核对（sync.rs），一组结束统一推进 revision、发一次
 // library:changed。提示只说明“这个路径可能变了”，事实以处理时的 stat 与文件
 // 内容为准：提示说“没了”但文件还在，照样按“还在”核对，反过来也一样。
+// 出现与消失的提示对任何路径都会发：一个新出现的目录里可能有整棵照片树，
+// 而里面的文件不会再有各自的事件。
 //
 // 这一轮处理不了的路径（还在写、读不了）进重试队列，按退避间隔再试，直到
 // 成功或者它不属于任何监听根；队列有容量上限，放不下的转成对账。
@@ -102,7 +104,13 @@ impl Consumer {
         loop {
             // 这一轮的提示：通道里已经等着的全部。
             let mut fresh: Vec<FsChange> = waiting.take().unwrap_or_default();
-            fresh.extend(rx.try_iter().flatten());
+            let mut taken = fresh.len();
+            for batch in rx.try_iter() {
+                taken += batch.len();
+                fresh.extend(batch);
+            }
+            // 取走即算处理：这之后到达的同一路径提示必须还能进通道。
+            self.ctx.ingress.release(taken);
             // 到期的重试也在这一轮处理，哪怕通道里没有新提示。
             if !fresh.is_empty() || self.retry.has_due(Instant::now()) {
                 self.handle(fresh);
@@ -173,7 +181,10 @@ impl Consumer {
                     self.retry.forget(path);
                     dirs.push(path.to_path_buf());
                 }
-                Ok(_) => to_settle.push(path.to_path_buf()),
+                Ok(_) if crate::scanner::is_supported(path) => to_settle.push(path.to_path_buf()),
+                // 出现的提示对任何路径都会发（它可能是个装着照片的目录）；
+                // 普通文件只索引图片格式，别的不用管。
+                Ok(_) => self.retry.forget(path),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => gone.push(path.to_path_buf()),
                 Err(e) => {
                     // 读不出状态（权限、卷不可达）：当作还在，稍后再试。
@@ -780,7 +791,7 @@ mod tests {
 
     /// 一个在跑的消费循环、它监听的图库目录和临时数据库。
     struct Running {
-        tx: Option<mpsc::Sender<Vec<FsChange>>>,
+        tx: Option<mpsc::SyncSender<Vec<FsChange>>>,
         db: DbPool,
         root: PathBuf,
         probe: Arc<Probe>,
@@ -813,7 +824,7 @@ mod tests {
 
         fn start_with(db: DbPool, root: PathBuf, dir: tempfile::TempDir, tuning: Tuning) -> Self {
             watch(&db, &text(&root));
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = mpsc::sync_channel(64);
             let probe = Arc::new(Probe::default());
             let ingress = Arc::new(WatchIngress::new(tx.clone()));
             let ctx = WatchContext {
@@ -1033,6 +1044,18 @@ mod tests {
             app.row(&path),
             Some((hasher::hash_file(&path).unwrap(), true))
         );
+        app.stop();
+    }
+
+    #[test]
+    fn a_file_that_is_not_an_image_is_never_indexed() {
+        let app = Running::start_library(Tuning::default());
+        // 出现的提示对任何路径都会发；编辑器的附属文件、系统缓存都不是照片。
+        let sidecar = app.write("IMG_001.xmp", b"<xmp/>");
+        app.send(vec![created(&sidecar), modified(&sidecar)]);
+
+        app.assert_no_more_changes(0);
+        assert_eq!(app.row(&sidecar), None);
         app.stop();
     }
 

@@ -1517,6 +1517,7 @@ fn mode_watch(args: &Args) -> BenchResult<()> {
             args.large_files,
             timeout,
         ),
+        "watch-treein" => watch_tree_in(&spec, &pool, &watch_root, n, timeout),
         other => Err(format!("unsupported watch mode: {other}")),
     };
 
@@ -1842,6 +1843,56 @@ fn watch_overwrite(
         converge,
         mutate,
         notes,
+    })
+}
+
+/// 把一整棵目录树移进监听根（同一个卷上的改名）。期望：树里的每个文件都入库。
+///
+/// 文件系统只为目录本身发一个事件，里面的文件一个都没有：消费循环据此对它
+/// 所在的监听根做一次对账。
+fn watch_tree_in(
+    spec: &dataset::Spec,
+    pool: &support::DbPool,
+    watch_root: &Path,
+    n: usize,
+    timeout: Duration,
+) -> BenchResult<WatchOutcome> {
+    // 树先建在沙箱里、监听根之外。沙箱是隐藏目录，不在任何监听之下。
+    let staging = watch_root
+        .parent()
+        .ok_or_else(|| "the watch root has no parent directory".to_string())?
+        .join("tree-in");
+    let target = watch_root.join("tree");
+    let _ = fs::remove_dir_all(&staging);
+    let _ = fs::remove_dir_all(&target);
+    for i in 0..n {
+        let relative = format!(
+            "{:04}/{:02}/IMG_{i:08}.jpg",
+            2000 + (i / 600) % 20,
+            (i / 50) % 12 + 1
+        );
+        let path = staging.join(relative);
+        write_bytes(&path, &dataset::jpeg_bytes(spec, i, 3)).map_err(|e| e.to_string())?;
+    }
+
+    let started = Instant::now();
+    fs::rename(&staging, &target).map_err(|e| e.to_string())?;
+    let mutate = started.elapsed();
+
+    let target_text = target.to_string_lossy().into_owned();
+    let (achieved, converged, converge) = wait_until(
+        timeout,
+        || count_under(pool, &target_text, "is_deleted = 0"),
+        n as u64,
+    );
+
+    Ok(WatchOutcome {
+        expected: n as u64,
+        achieved,
+        converged,
+        converge,
+        mutate,
+        notes: Vec::new(),
     })
 }
 

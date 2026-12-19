@@ -9,6 +9,9 @@
 //
 // 提示只表示“这个路径可能变了”，事实以消费时的 stat 与文件内容为准。
 //
+// 入口是有界的：通道里积压的提示到上限之后就不再收，改为登记一次对账——丢掉的
+// 变化由扫描监听根补齐。回调线程上永远不等待，等待会让系统丢掉更多事件。
+//
 // 注意事项：
 //   - Debouncer 必须保持存活（drop 即停止监听），AppState 持有其所有权
 //   - Windows ReadDirectoryChangesW 在 notify v6 中已自动使用
@@ -19,9 +22,19 @@ use notify::event::{ModifyKind, RenameMode};
 use notify::{RecommendedWatcher, RecursiveMode};
 use notify_debouncer_full::{new_debouncer_opt, DebounceEventResult, Debouncer, NoCache};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
+
+/// 入口最多积压多少条提示（每条是一个路径）。
+///
+/// 消费线程逐组处理，突发写入时这里是唯一的缓冲。积压到上限就不再收新的提示，
+/// 登记一次对账：丢掉的变化由扫描监听根补齐，内存不会随事件数量增长。
+/// 一条提示连同它的路径大约一百多字节，这个上限是几兆字节。
+pub const INGRESS_CAPACITY: usize = 32_768;
+
+/// 通道里最多排多少批。提示数另有一道上限，这是第二道。
+const INGRESS_BATCHES: usize = 1024;
 
 /// Debounced 文件系统监听器类型
 ///
@@ -92,13 +105,17 @@ pub struct WatchIngress {
     reconcile: Mutex<Option<ReconcileScope>>,
     /// 到目前为止登记过多少次对账请求（诊断用）。
     reconcile_requests: AtomicU64,
-    /// 登记对账之后用它给消费线程发一个空批，把它从等待里叫醒。
-    wake: Mutex<Option<mpsc::Sender<Vec<FsChange>>>>,
+    /// 通道里积压的提示数。
+    queued: AtomicUsize,
+    /// 到目前为止因为积压到上限而没有收下的提示数。
+    dropped_hints: AtomicU64,
+    /// 通道的发送端：送提示、发空批叫醒消费线程都用它。
+    wake: Mutex<Option<mpsc::SyncSender<Vec<FsChange>>>>,
 }
 
 impl WatchIngress {
     /// `wake` 是消费线程正在接收的那个通道的发送端。
-    pub fn new(wake: mpsc::Sender<Vec<FsChange>>) -> Self {
+    pub fn new(wake: mpsc::SyncSender<Vec<FsChange>>) -> Self {
         Self {
             wake: Mutex::new(Some(wake)),
             ..Self::default()
@@ -118,14 +135,79 @@ impl WatchIngress {
             });
         }
         self.reconcile_requests.fetch_add(1, Ordering::Relaxed);
-        // 叫醒可能在等待的消费线程。发不出去说明消费线程已经退出。
+        // 叫醒可能在等待的消费线程。发不出去（通道满或者消费线程已经退出）
+        // 都不要紧：通道满说明它手上有活，干完就会看到这个请求。
         let wake = self
             .wake
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(tx) = wake.as_ref() {
-            let _ = tx.send(Vec::new());
+            let _ = tx.try_send(Vec::new());
         }
+    }
+
+    /// 事件回调：把一批提示送进通道。
+    ///
+    /// 积压到上限、或者通道里的批数排满时整批不收，登记一次对账。回调线程上
+    /// 永远不等待：通道关闭（消费线程已经退出）与送不出去同样处理。
+    pub fn submit(&self, changes: Vec<FsChange>) {
+        let count = changes.len();
+        if count == 0 {
+            return;
+        }
+        if self.queued.load(Ordering::Relaxed) + count > INGRESS_CAPACITY {
+            self.dropped(changes);
+            return;
+        }
+        self.queued.fetch_add(count, Ordering::Relaxed);
+        // 锁只在发送时持有：下面的分支会再去登记对账，那里面要用同一把锁叫醒消费线程。
+        let outcome = {
+            let wake = self
+                .wake
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            wake.as_ref().map(|tx| tx.try_send(changes))
+        };
+        match outcome {
+            Some(Ok(())) => {}
+            Some(Err(mpsc::TrySendError::Full(batch))) => {
+                self.release(count);
+                self.dropped(batch);
+            }
+            _ => self.release(count),
+        }
+    }
+
+    /// 消费线程取走一批之后调用：这些提示不再占用入口的容量。
+    pub fn release(&self, count: usize) {
+        let _ = self
+            .queued
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
+                Some(queued.saturating_sub(count))
+            });
+    }
+
+    /// 通道里积压的提示数。
+    pub fn queued(&self) -> usize {
+        self.queued.load(Ordering::Relaxed)
+    }
+
+    /// 到目前为止没有收下的提示数。
+    pub fn dropped_hints(&self) -> u64 {
+        self.dropped_hints.load(Ordering::Relaxed)
+    }
+
+    fn dropped(&self, changes: Vec<FsChange>) {
+        let paths: Vec<PathBuf> = changes
+            .iter()
+            .map(|change| change.path().to_path_buf())
+            .collect();
+        let total = paths.len() as u64;
+        let dropped = self.dropped_hints.fetch_add(total, Ordering::Relaxed) + total;
+        tracing::warn!(
+            "Filesystem watch queue is full; dropped {total} hint(s) ({dropped} so far).              A reconcile is required."
+        );
+        self.request_reconcile(ReconcileScope::Under(paths));
     }
 
     /// 取走等待中的对账范围；没有请求时返回 `None`。
@@ -158,7 +240,7 @@ impl WatchIngress {
 pub fn create_watcher(
     debounce_ms: u64,
 ) -> Result<(FsWatcher, mpsc::Receiver<Vec<FsChange>>, Arc<WatchIngress>)> {
-    let (tx, rx) = mpsc::channel::<Vec<FsChange>>();
+    let (tx, rx) = mpsc::sync_channel::<Vec<FsChange>>(INGRESS_BATCHES);
     let ingress = Arc::new(WatchIngress::new(tx.clone()));
     let callback_ingress = Arc::clone(&ingress);
 
@@ -177,9 +259,7 @@ pub fn create_watcher(
                     }
                     changes.extend(map_event(&event));
                 }
-                if !changes.is_empty() {
-                    let _ = tx.send(changes);
-                }
+                callback_ingress.submit(changes);
             }
             Err(errors) => {
                 // 监听出错：丢失的事件同样无法重放，只能靠对账把数据库与磁盘重新对齐。
@@ -216,8 +296,21 @@ enum Hint {
     Removed,
 }
 
+impl Hint {
+    /// 这个路径的这种提示要不要送出去。
+    fn matters_for(self, path: &Path) -> bool {
+        match self {
+            Hint::Created | Hint::Removed => true,
+            Hint::Modified => crate::scanner::is_supported(path),
+        }
+    }
+}
+
 /// 把 notify 事件映射为路径提示：事件里的每个路径各出一条，顺序与事件一致。
-/// 不是图片格式的路径不出提示。
+///
+/// 出现与消失对任何路径都出提示：整棵树移入、目录被删掉的时候，只有目录自己
+/// 有事件，里面的文件一个都没有。修改只对图片格式出提示，别的文件改了与图库
+/// 无关。
 ///
 /// 先按位置映射、再按格式过滤。重命名事件的 paths 是 `[旧路径, 新路径]`；
 /// 如果先过滤再配对，`x.part → x.jpg` 会变成对 `x.jpg` 的 Removed，
@@ -256,7 +349,7 @@ fn map_event(event: &notify::Event) -> Vec<FsChange> {
     hints
         .into_iter()
         .zip(event.paths.iter())
-        .filter(|(_, path)| crate::scanner::is_supported(path))
+        .filter(|(hint, path)| hint.matters_for(path))
         .map(|(hint, path)| match hint {
             Hint::Created => FsChange::Created(path.clone()),
             Hint::Modified => FsChange::Modified(path.clone()),
@@ -338,23 +431,49 @@ mod tests {
     }
 
     #[test]
-    fn non_image_events_are_filtered() {
+    fn other_files_are_hinted_when_they_appear_or_vanish_not_when_modified() {
+        // 出现、消失对任何路径都出提示：它可能是一个装着照片的目录。
         let changes = map_event(&event(
-            EventKind::Create(CreateKind::File),
+            EventKind::Create(CreateKind::Any),
+            &["/photos/album"],
+        ));
+        assert_eq!(names(&changes), ["C:/photos/album"]);
+        let changes = map_event(&event(
+            EventKind::Remove(notify::event::RemoveKind::Any),
+            &["/photos/album"],
+        ));
+        assert_eq!(names(&changes), ["R:/photos/album"]);
+
+        // 修改只关心图片：别的文件改了与图库无关。
+        let changes = map_event(&event(
+            EventKind::Modify(ModifyKind::Any),
             &["/photos/notes.txt"],
         ));
         assert!(changes.is_empty());
     }
 
     #[test]
+    fn a_renamed_directory_hides_the_old_tree_and_shows_the_new_one() {
+        // 目录改名：文件系统只为目录本身发事件，里面的文件一个都没有。
+        let changes = map_event(&event(
+            EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+            &["/photos/album", "/photos/trip"],
+        ));
+        assert_eq!(names(&changes), ["R:/photos/album", "C:/photos/trip"]);
+    }
+
+    #[test]
     fn temp_file_renamed_over_indexed_photo_targets_the_photo() {
-        // 编辑器保存：IMG.jpg.savetmp → IMG.jpg。旧路径不是图片格式，
-        // 过滤之后剩下的仍然是对新路径的 Created，而不是对它的 Removed。
+        // 编辑器保存：IMG.jpg.savetmp → IMG.jpg。先过滤再配对的话，剩下的新路径会
+        // 落在“旧路径”的位置上，变成对它的 Removed。
         let changes = map_event(&event(
             EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
             &["/photos/IMG_001.jpg.savetmp", "/photos/IMG_001.jpg"],
         ));
-        assert_eq!(names(&changes), ["C:/photos/IMG_001.jpg"]);
+        assert_eq!(
+            names(&changes),
+            ["R:/photos/IMG_001.jpg.savetmp", "C:/photos/IMG_001.jpg"]
+        );
     }
 
     #[test]
@@ -364,7 +483,7 @@ mod tests {
             EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
             &["/photos/x.part", "/photos/x.jpg"],
         ));
-        assert_eq!(names(&changes), ["C:/photos/x.jpg"]);
+        assert_eq!(names(&changes), ["R:/photos/x.part", "C:/photos/x.jpg"]);
     }
 
     #[test]
@@ -374,7 +493,10 @@ mod tests {
             EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
             &["/photos/IMG_001.jpg", "/photos/IMG_001.jpg.deleted"],
         ));
-        assert_eq!(names(&changes), ["R:/photos/IMG_001.jpg"]);
+        assert_eq!(
+            names(&changes),
+            ["R:/photos/IMG_001.jpg", "C:/photos/IMG_001.jpg.deleted"]
+        );
     }
 
     #[test]
@@ -457,5 +579,76 @@ mod tests {
             scope_of(&[PathBuf::from("/photos")]),
             ReconcileScope::Under(vec![PathBuf::from("/photos")])
         );
+    }
+
+    fn hinted(paths: &[&str]) -> Vec<FsChange> {
+        paths
+            .iter()
+            .map(|path| FsChange::Created(PathBuf::from(path)))
+            .collect()
+    }
+
+    #[test]
+    fn hints_are_counted_until_the_consumer_takes_them() {
+        let (tx, rx) = mpsc::sync_channel(8);
+        let ingress = WatchIngress::new(tx);
+        ingress.submit(hinted(&["/photos/a.jpg", "/photos/b.jpg"]));
+        assert_eq!(rx.try_iter().map(|batch| batch.len()).sum::<usize>(), 2);
+        // 取走之后要告诉入口：容量是按提示数算的。
+        assert_eq!(ingress.queued(), 2);
+        ingress.release(2);
+        assert_eq!(ingress.queued(), 0);
+        assert_eq!(ingress.dropped_hints(), 0);
+        assert_eq!(ingress.reconcile_requests(), 0);
+    }
+
+    #[test]
+    fn a_full_queue_turns_hints_into_a_reconcile_request() {
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let ingress = WatchIngress::new(tx);
+        // 批数排满（容量 1）：第二批送不进去。
+        ingress.submit(hinted(&["/photos/a.jpg"]));
+        ingress.submit(hinted(&["/photos/b.jpg", "/photos/c.jpg"]));
+
+        assert_eq!(ingress.queued(), 1);
+        assert_eq!(ingress.dropped_hints(), 2);
+        assert_eq!(
+            ingress.take_reconcile_request(),
+            Some(ReconcileScope::Under(vec![
+                PathBuf::from("/photos/b.jpg"),
+                PathBuf::from("/photos/c.jpg")
+            ]))
+        );
+    }
+
+    #[test]
+    fn hints_beyond_the_capacity_are_dropped_and_counted() {
+        let (tx, _rx) = mpsc::sync_channel(4);
+        let ingress = WatchIngress::new(tx);
+        // 假装通道里已经积压到只差一条。
+        ingress
+            .queued
+            .store(INGRESS_CAPACITY - 1, Ordering::Relaxed);
+        ingress.submit(hinted(&["/photos/a.jpg"]));
+        ingress.submit(hinted(&["/photos/b.jpg", "/photos/c.jpg"]));
+
+        assert_eq!(ingress.queued(), INGRESS_CAPACITY);
+        assert_eq!(ingress.dropped_hints(), 2);
+        assert_eq!(ingress.reconcile_requests(), 1);
+    }
+
+    #[test]
+    fn a_closed_channel_is_not_an_error() {
+        let (tx, rx) = mpsc::sync_channel(4);
+        let ingress = WatchIngress::new(tx);
+        drop(rx);
+        ingress.submit(hinted(&["/photos/a.jpg"]));
+
+        // 消费线程已经退出：提示丢就丢了，不占容量、不请求对账。
+        assert_eq!(ingress.queued(), 0);
+        assert_eq!(ingress.reconcile_requests(), 0);
+
+        ingress.request_reconcile(ReconcileScope::All);
+        assert_eq!(ingress.take_reconcile_request(), Some(ReconcileScope::All));
     }
 }
