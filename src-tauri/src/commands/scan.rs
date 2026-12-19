@@ -82,6 +82,91 @@ pub struct WatchedFolder {
 }
 
 // ─────────────────────────────────────────────────────────
+//  扫描事件出口
+// ─────────────────────────────────────────────────────────
+
+/// 扫描核心对外的事件出口。
+///
+/// 生产环境由 [`TauriScanSink`] 转发为 Tauri 事件；基准与集成测试提供内存实现，
+/// 这样 `run_scan` 与 watcher 事件循环可以在没有 Tauri 运行时的情况下被执行和度量。
+pub trait ScanSink: Send + Sync {
+    fn progress(&self, progress: &ScanProgress);
+    fn walk_error(&self, path: &str, error: &str);
+    fn completed(
+        &self,
+        folder: &str,
+        total_new: u64,
+        total_updated: u64,
+        duration_ms: u64,
+        revision: u64,
+    );
+    fn library_changed(
+        &self,
+        added: &[String],
+        modified: &[String],
+        removed: &[String],
+        revision: u64,
+    );
+}
+
+/// 把扫描事件转发为 Tauri 事件，载荷字段与此前逐处 `app.emit` 的写法一致。
+pub struct TauriScanSink(pub AppHandle);
+
+impl ScanSink for TauriScanSink {
+    fn progress(&self, progress: &ScanProgress) {
+        let _ = self.0.emit("scan:progress", progress);
+    }
+
+    fn walk_error(&self, path: &str, error: &str) {
+        let _ = self.0.emit(
+            "scan:error",
+            serde_json::json!({
+                "path": path,
+                "error": error,
+            }),
+        );
+    }
+
+    fn completed(
+        &self,
+        folder: &str,
+        total_new: u64,
+        total_updated: u64,
+        duration_ms: u64,
+        revision: u64,
+    ) {
+        let _ = self.0.emit(
+            "scan:completed",
+            serde_json::json!({
+                "folder":       folder,
+                "totalNew":     total_new,
+                "totalUpdated": total_updated,
+                "durationMs":   duration_ms,
+                "revision":     revision,
+            }),
+        );
+    }
+
+    fn library_changed(
+        &self,
+        added: &[String],
+        modified: &[String],
+        removed: &[String],
+        revision: u64,
+    ) {
+        let _ = self.0.emit(
+            "library:changed",
+            serde_json::json!({
+                "added":    added,
+                "modified": modified,
+                "removed":  removed,
+                "revision": revision,
+            }),
+        );
+    }
+}
+
+// ─────────────────────────────────────────────────────────
 //  import_scan
 // ─────────────────────────────────────────────────────────
 
@@ -227,7 +312,7 @@ pub async fn import_scan(
     let scan_status = Arc::clone(&state.scan_status);
     let revision = Arc::clone(&state.revision);
     let ocr = Arc::clone(&state.ocr);
-    let app_clone = app.clone();
+    let sink = TauriScanSink(app.clone());
     let path_clone = path.clone();
     let task_clone = task_id.clone();
 
@@ -242,7 +327,7 @@ pub async fn import_scan(
             scan_status,
             revision,
             ocr,
-            app_clone,
+            &sink,
             path_clone,
             task_clone,
         );
@@ -258,12 +343,14 @@ pub async fn import_scan(
 //  run_scan — 同步扫描核心（在 spawn_blocking 线程中运行）
 // ─────────────────────────────────────────────────────────
 
-fn run_scan(
+/// 同步扫描核心。事件通过 `sink` 发出，不依赖 Tauri 运行时，可直接在基准与
+/// 集成测试中调用。
+pub fn run_scan(
     db: DbPool,
     scan_status: Arc<std::sync::Mutex<ScanStatus>>,
     revision: Arc<AtomicU64>,
     ocr: Arc<crate::ocr::scheduler::OcrRuntime>,
-    app: AppHandle,
+    sink: &dyn ScanSink,
     path: String,
     task_id: String,
 ) {
@@ -291,12 +378,7 @@ fn run_scan(
             Ok(e) => e,
             Err(e) => {
                 tracing::error!("[Scan] Walk error: {e}");
-                let _ = app.emit(
-                    "scan:error",
-                    serde_json::json!({
-                        "path": path, "error": e.to_string(),
-                    }),
-                );
+                sink.walk_error(&path, &e.to_string());
                 total_errors += 1;
                 continue;
             }
@@ -596,7 +678,7 @@ fn run_scan(
                 status.done = total_indexed;
                 status.new_photos = total_new;
             }
-            let _ = app.emit("scan:progress", &progress);
+            sink.progress(&progress);
         }
     }
 
@@ -681,16 +763,7 @@ fn run_scan(
             revision.load(Ordering::SeqCst)
         };
 
-    let _ = app.emit(
-        "scan:completed",
-        serde_json::json!({
-            "folder":       path,
-            "totalNew":     total_new,
-            "totalUpdated": total_updated,
-            "durationMs":   duration_ms,
-            "revision":     revision,
-        }),
-    );
+    sink.completed(&path, total_new, total_updated, duration_ms, revision);
 
     // OCR：仅为本次扫描新增/内容变化的照片入队（启用时）。
     if ocr.is_enabled() && (!added_paths.is_empty() || !modified_paths.is_empty()) {
@@ -705,15 +778,7 @@ fn run_scan(
 
     // Phase-A：library:changed 统一使用数组格式（与 watcher 保持一致）
     // 消除 eventBus.ts 中 `any` workaround 的必要性
-    let _ = app.emit(
-        "library:changed",
-        serde_json::json!({
-            "added":    added_paths,
-            "modified": modified_paths,
-            "removed":  removed_paths,
-            "revision": revision,
-        }),
-    );
+    sink.library_changed(&added_paths, &modified_paths, &removed_paths, revision);
 }
 
 // ─────────────────────────────────────────────────────────

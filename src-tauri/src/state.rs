@@ -338,7 +338,7 @@ impl AppState {
             self.thumb_dir.clone(),
             Arc::clone(&self.cache),
             Arc::clone(&self.sidecar),
-            app,
+            Arc::new(pipeline::TauriThumbnailSink(app)),
             worker_count,
         );
 
@@ -406,10 +406,13 @@ impl AppState {
         let db = self.db.clone();
         let pipeline_opt = self.pipeline.lock().unwrap().clone();
         let revision = Arc::clone(&self.revision);
+        let ocr = Arc::clone(&self.ocr);
+        let sink: Arc<dyn crate::commands::scan::ScanSink> =
+            Arc::new(crate::commands::scan::TauriScanSink(app));
 
         // 6. 后台线程：消费 FsChange 事件 → 更新 DB → 入队缩略图 → 通知前端
         std::thread::spawn(move || {
-            handle_watch_events(rx, db, pipeline_opt, app, revision);
+            handle_watch_events(rx, db, pipeline_opt, ocr, sink, revision);
         });
 
         tracing::info!("Filesystem watcher started for {} folder(s)", folders.len());
@@ -572,18 +575,21 @@ fn num_cpus() -> usize {
 ///
 /// 每批次处理完毕统一发送一次 library:changed，避免事件风暴。
 /// payload 携带路径数组（与前端 LibraryChangedPayload 类型对齐）。
-fn handle_watch_events(
+///
+/// 事件经 `sink` 发出、OCR 开关读取 `ocr`，不依赖 Tauri 运行时，
+/// 因此可以在基准与集成测试中直接驱动。
+pub fn handle_watch_events(
     rx: std::sync::mpsc::Receiver<Vec<crate::scanner::watcher::FsChange>>,
     db: DbPool,
     pipeline: Option<Arc<ThumbnailPipeline>>,
-    app: tauri::AppHandle,
+    ocr: Arc<crate::ocr::scheduler::OcrRuntime>,
+    sink: Arc<dyn crate::commands::scan::ScanSink>,
     revision: Arc<AtomicU64>,
 ) {
     use crate::db::photo as photo_db;
     use crate::metadata::{exif as exif_meta, hasher};
     use crate::scanner::watcher::FsChange;
     use crate::thumbnail::pipeline::{PipelineTask, Priority};
-    use tauri::Emitter;
 
     for changes in &rx {
         let mut added_paths: Vec<String> = Vec::new();
@@ -837,15 +843,12 @@ fn handle_watch_events(
         }
 
         // OCR：启用时为新增/内容变化的照片入队（与扫描路径同一份队列逻辑）。
-        if !added_paths.is_empty() || !modified_paths.is_empty() {
-            use tauri::Manager;
-            if app.state::<AppState>().ocr.is_enabled() {
-                let mut paths = added_paths.clone();
-                paths.extend(modified_paths.iter().cloned());
-                if let Ok(conn) = db.get() {
-                    if let Err(e) = crate::ocr::queue::enqueue_paths(&conn, &paths) {
-                        tracing::warn!("Watcher: OCR enqueue failed: {e}");
-                    }
+        if (!added_paths.is_empty() || !modified_paths.is_empty()) && ocr.is_enabled() {
+            let mut paths = added_paths.clone();
+            paths.extend(modified_paths.iter().cloned());
+            if let Ok(conn) = db.get() {
+                if let Err(e) = crate::ocr::queue::enqueue_paths(&conn, &paths) {
+                    tracing::warn!("Watcher: OCR enqueue failed: {e}");
                 }
             }
         }
@@ -854,15 +857,7 @@ fn handle_watch_events(
         if !added_paths.is_empty() || !modified_paths.is_empty() || !removed_paths.is_empty() {
             let revision = revision.fetch_add(1, Ordering::SeqCst) + 1;
             store_revision(&db, revision);
-            let _ = app.emit(
-                "library:changed",
-                serde_json::json!({
-                    "added":    added_paths,
-                    "modified": modified_paths,
-                    "removed":  removed_paths,
-                    "revision": revision,
-                }),
-            );
+            sink.library_changed(&added_paths, &modified_paths, &removed_paths, revision);
         }
     }
 
@@ -877,7 +872,7 @@ fn handle_watch_events(
 ///
 /// 例：watched_folders = ["/photos", "/photos/vacation"]
 ///     path = "/photos/vacation/img.jpg" → "/photos/vacation"（最长匹配）
-fn find_folder_for_path(db: &DbPool, path: &std::path::Path) -> Option<String> {
+pub fn find_folder_for_path(db: &DbPool, path: &std::path::Path) -> Option<String> {
     let file_path = path.to_string_lossy().to_string();
     // 统一路径分隔符（Windows 兼容）
     let file_path_norm = file_path.replace('\\', "/");

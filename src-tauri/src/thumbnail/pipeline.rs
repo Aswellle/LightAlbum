@@ -111,6 +111,41 @@ pub struct PipelineTask {
     pub need_xl: bool,
 }
 
+/// 缩略图 worker 对外的事件出口。
+///
+/// 生产环境由 [`TauriThumbnailSink`] 转发为 Tauri 事件；基准与集成测试提供内存实现，
+/// 使 worker 循环可以在没有 Tauri 运行时的情况下运行。
+pub trait ThumbnailSink: Send + Sync {
+    fn ready(&self, photo_id: &str, size: &str);
+    fn failed(&self, photo_id: &str, size: &str, error: &str);
+}
+
+/// 把缩略图事件转发为 Tauri 事件，载荷字段与此前逐处 `app.emit` 的写法一致。
+pub struct TauriThumbnailSink(pub AppHandle);
+
+impl ThumbnailSink for TauriThumbnailSink {
+    fn ready(&self, photo_id: &str, size: &str) {
+        let _ = self.0.emit(
+            "thumb:ready",
+            serde_json::json!({
+                "photoId": photo_id,
+                "size":    size,
+            }),
+        );
+    }
+
+    fn failed(&self, photo_id: &str, size: &str, error: &str) {
+        let _ = self.0.emit(
+            "thumb:failed",
+            serde_json::json!({
+                "photoId": photo_id,
+                "size":    size,
+                "error":   error,
+            }),
+        );
+    }
+}
+
 // ─────────────────────────────────────────────────────────
 //  单条优先级队列
 // ─────────────────────────────────────────────────────────
@@ -399,14 +434,14 @@ impl ThumbnailPipeline {
 /// 启动缩略图生成工作线程（应用启动时调用一次）
 ///
 /// - `worker_count`：常规格式工作线程数（建议 min(cpu_count, 4)）
-/// - 返回 `Arc<ThumbnailPipeline>`，调用方持有用于入队
+/// - `sink`：缩略图事件出口；返回的 `Arc<ThumbnailPipeline>` 由调用方持有用于入队
 pub fn start_workers(
     pipeline: Arc<ThumbnailPipeline>,
     db: crate::state::DbPool,
     thumb_dir: PathBuf,
     cache: SharedCache,
     sidecar: Arc<Mutex<SidecarHandle>>,
-    app: AppHandle,
+    sink: Arc<dyn ThumbnailSink>,
     worker_count: usize,
 ) {
     let pool = rayon::ThreadPoolBuilder::new()
@@ -422,7 +457,7 @@ pub fn start_workers(
         let thumb_c = thumb_dir.clone();
         let cache_c = Arc::clone(&cache);
         let sidecar_c = Arc::clone(&sidecar);
-        let app_c = app.clone();
+        let sink_c = Arc::clone(&sink);
 
         // 在途任务配额：rayon 的队列是无界的，若 dispatcher 把所有排队任务
         // 一次性 spawn 进去，后到的 High 任务只能排在整批 Low 任务之后，
@@ -454,16 +489,21 @@ pub fn start_workers(
                     let thumb_t = thumb_c.clone();
                     let cache_t = Arc::clone(&cache_c);
                     let sidecar_t = Arc::clone(&sidecar_c);
-                    let app_t = app_c.clone();
+                    let sink_t = Arc::clone(&sink_c);
                     let pipeline_t = Arc::clone(&pipeline_c);
                     let slots_tx_t = slots_tx_worker.clone();
 
                     pool.spawn(move || {
-                        if let Err(e) =
-                            process_task(&task, &db_t, &thumb_t, &cache_t, &sidecar_t, &app_t)
-                        {
+                        if let Err(e) = process_task(
+                            &task,
+                            &db_t,
+                            &thumb_t,
+                            &cache_t,
+                            &sidecar_t,
+                            sink_t.as_ref(),
+                        ) {
                             tracing::warn!("Thumbnail task failed for {}: {e}", task.photo_id);
-                            emit_task_failed(&app_t, &task, &e);
+                            emit_task_failed(sink_t.as_ref(), &task, &e);
                         }
                         pipeline_t.fast.done(&photo_id);
                         let _ = slots_tx_t.send(());
@@ -478,7 +518,7 @@ pub fn start_workers(
         thumb_dir,
         cache,
         sidecar,
-        app,
+        sink,
     };
 
     // ── RAW：网格预览主要是内嵌 JPEG 扫描，可以并行；rawler 显影本身
@@ -510,7 +550,7 @@ struct WorkerContext {
     thumb_dir: PathBuf,
     cache: SharedCache,
     sidecar: Arc<Mutex<SidecarHandle>>,
-    app: AppHandle,
+    sink: Arc<dyn ThumbnailSink>,
 }
 
 #[derive(Clone, Copy)]
@@ -555,10 +595,10 @@ fn start_lane_workers(
                     &context.thumb_dir,
                     &context.cache,
                     &context.sidecar,
-                    &context.app,
+                    context.sink.as_ref(),
                 ) {
                     tracing::warn!("Thumbnail task failed for {}: {e}", task.photo_id);
-                    emit_task_failed(&context.app, &task, &e);
+                    emit_task_failed(context.sink.as_ref(), &task, &e);
                 }
                 lane_for(&pipeline, selector).done(&photo_id);
             })
@@ -566,7 +606,7 @@ fn start_lane_workers(
     }
 }
 
-fn emit_task_failed(app: &AppHandle, task: &PipelineTask, error: &AppError) {
+fn emit_task_failed(sink: &dyn ThumbnailSink, task: &PipelineTask, error: &AppError) {
     let size = if task.need_xl {
         "xl"
     } else if task.need_large {
@@ -574,14 +614,7 @@ fn emit_task_failed(app: &AppHandle, task: &PipelineTask, error: &AppError) {
     } else {
         "s"
     };
-    let _ = app.emit(
-        "thumb:failed",
-        serde_json::json!({
-            "photoId": task.photo_id,
-            "size":    size,
-            "error":   error.to_string(),
-        }),
-    );
+    sink.failed(&task.photo_id, size, &error.to_string());
 }
 
 // ─────────────────────────────────────────────────────────
@@ -594,7 +627,7 @@ fn process_task(
     thumb_dir: &std::path::Path,
     cache: &SharedCache,
     sidecar: &Arc<Mutex<SidecarHandle>>,
-    app: &AppHandle,
+    sink: &dyn ThumbnailSink,
 ) -> Result<()> {
     let source = std::path::Path::new(&task.file_path);
 
@@ -761,47 +794,23 @@ fn process_task(
     }
 
     // ── 发送 thumb:ready 事件 ──
-    emit_task_ready(app, &task.photo_id, "s");
-    emit_task_ready(app, &task.photo_id, "m");
+    sink.ready(&task.photo_id, "s");
+    sink.ready(&task.photo_id, "m");
     if needs_large && path_l.exists() {
-        emit_task_ready(app, &task.photo_id, "l");
+        sink.ready(&task.photo_id, "l");
     }
     if needs_xl && path_xl.exists() {
-        emit_task_ready(app, &task.photo_id, "xl");
+        sink.ready(&task.photo_id, "xl");
     }
     if let Some(error) = large_error {
-        let _ = app.emit(
-            "thumb:failed",
-            serde_json::json!({
-                "photoId": task.photo_id,
-                "size":    "l",
-                "error":   error,
-            }),
-        );
+        sink.failed(&task.photo_id, "l", &error);
     }
     if let Some(error) = xl_error {
-        let _ = app.emit(
-            "thumb:failed",
-            serde_json::json!({
-                "photoId": task.photo_id,
-                "size":    "xl",
-                "error":   error,
-            }),
-        );
+        sink.failed(&task.photo_id, "xl", &error);
     }
 
     tracing::debug!("Thumbnail done: {}", task.photo_id);
     Ok(())
-}
-
-fn emit_task_ready(app: &AppHandle, photo_id: &str, size: &str) {
-    let _ = app.emit(
-        "thumb:ready",
-        serde_json::json!({
-            "photoId": photo_id,
-            "size":    size,
-        }),
-    );
 }
 
 // ─────────────────────────────────────────────────────────
