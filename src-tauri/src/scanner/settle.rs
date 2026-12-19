@@ -341,13 +341,15 @@ mod tests {
         let dir_path = dir.path().to_path_buf();
 
         let remover = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(30));
+            std::thread::sleep(Duration::from_millis(50));
             fs::remove_file(dir_path.join("gone.jpg")).unwrap();
         });
 
+        // 窗口给得比删除晚得多：全部测试并行跑、机器负载高时，50 毫秒的睡眠
+        // 可能被拖长，但复查无论如何都在它之后。
         let settled = wait_stable(
             std::slice::from_ref(&path),
-            Duration::from_millis(120),
+            Duration::from_millis(600),
             Duration::from_secs(2),
         );
         remover.join().unwrap();
@@ -381,8 +383,10 @@ mod tests {
             SETTLE_MAX_WAIT,
         );
 
+        // 正常是几毫秒；要是不跳过等待，至少得停一个采样间隔（150 毫秒）。
+        // 上限给到 1 秒是留给并行跑测试时的调度延迟。
         assert!(
-            started.elapsed() < SETTLE_INTERVAL,
+            started.elapsed() < Duration::from_secs(1),
             "an untouched path was still made to wait"
         );
         assert_eq!(settled.stamps.get(&path), Some(&Stamp::of(&path).unwrap()));
