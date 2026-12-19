@@ -67,7 +67,7 @@ cargo bench --bench import_bench -- generate --count 2000  --res 800x600 --depth
 
 ## 5. Watcher 场景
 
-每个场景都是真实的 `notify` + 真实的 `handle_watch_events`，沙箱在数据集的隐藏目录里，不污染导入场景。
+每个场景都是真实的 `notify` + 真实的 watcher 回调与消费线程（`scanner::consumer`），沙箱在数据集的隐藏目录里，不污染导入场景。
 
 | 场景 | 命令 | 通过条件 |
 |---|---|---|
@@ -79,8 +79,12 @@ cargo bench --bench import_bench -- generate --count 2000  --res 800x600 --depth
 | 原地改写 | `watch-modify --n 500` | 哈希更新：100%；“过期但仍可见” = 0 |
 | 覆盖保存 | `watch-saveas --n 500` | 同上；不出现“先移除再新增”的闪动（`removed` = 0） |
 | 边写边读 | `watch-slowwrite --large-files 5 --large-mb 200` | `stale_trials` = 0：最终大小与哈希必须等于写完的文件 |
+| 整棵树移入 | `watch-treein --n 3000` | 覆盖率 100%：在监听范围之外建好一棵目录树，再整体移入监听目录（里面的文件不产生单个事件，只能靠目录提示触发的对账） |
 
 “正在写入的文件”是时序竞争，必须重复多次；单次通过不算通过。
+
+监听存活探针：每个 watcher 场景结束后，基准在监听目录里再写一个文件并等待它入库（最多 30 秒），把结果记为
+`watch_alive_after_run` 与 `watch_alive_wait`。覆盖率不达标时先看这两个字段——监听已经失效和事件丢失是两种不同的故障。
 
 ## 6. 流程
 
@@ -91,6 +95,13 @@ cargo bench --bench import_bench -- generate --count 2000  --res 800x600 --depth
 5. watcher 场景每轮单独起进程，`--timeout-secs` 足够长以免把“未收敛”误判为“很慢”。
 6. 结果写入 `07-performance-results/<commit>.md`，列出每条命令的原始输出摘要。
 7. 之后每个优化提交重复第 4–6 步，只跑受影响的场景，并在同一份结果文件里追加“改动后”一节。
+
+前后对比的方法（基线 `af1fc49` 的实测表明同一二进制在不同时刻可以差 4–14 倍，见该结果文件的“环境噪声”）：
+
+- 基线二进制另存一份（`target/la-bench/bin/import_bench-<基线>.exe`），与新二进制在**同一段连续时间内交替运行**（A-B-A-B），各取中位数；不拿新数字去比另一天记下的旧数字。
+- 运行期间记录可用内存、CPU 负载和占用 CPU 的其它进程；有持续占用的后台进程时在结果里写明。
+- 两边都用 bench profile。dev profile 的数字只用于归因实验和功能验证，不写进对比结论。
+- 正确性场景（覆盖率、过期状态）先于耗时：一边不达标时，耗时对比没有意义。
 
 ## 7. 结果文件格式
 
