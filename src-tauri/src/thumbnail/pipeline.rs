@@ -33,17 +33,29 @@
 //
 // 并发控制：
 //   - 同一 photo_id 入队去重（pending map）
-//   - 每条格式队列最多 10000 个任务，超出时丢弃新的低优先级任务
+//   - 每条格式队列最多 10000 个任务；后台补全遇到队列满时把任务留着，等队列
+//     腾出位置再喂（backfill.rs），不会丢。队列满了又来了可见区域的请求时，
+//     会挤掉一个后台 Low 任务：它这一轮不再补，留到下一轮补全或用户滚到时生成
 //   - L 尺寸请求如果在 S/M 任务运行期间到达，会延迟到当前任务结束后补生成
+//
+// 生命周期：
+//   start_workers 起线程，start_backfill 开始一轮后台补全，stop 在应用退出时
+//   让 worker 与补全线程结束循环。
 
 use crate::db;
 use crate::error::{AppError, Result};
 use crate::thumbnail::{
-    self, cache::SharedCache, encoder, raw_preview, sidecar::SidecarHandle, ThumbSize,
+    self,
+    backfill::{self, Backfill},
+    cache::SharedCache,
+    encoder, raw_preview,
+    sidecar::SidecarHandle,
+    ThumbSize,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
@@ -192,21 +204,44 @@ impl LaneInner {
     }
 }
 
+/// 入队结果。
+///
+/// `Full` 与 `Duplicate` 必须在同一次加锁里分清。入队失败后再回头查“队列是不是
+/// 还满”，中间 worker 可能刚好取走了一个任务，被拒绝的任务就会被误当成重复而
+/// 永久跳过（后台补全因此漏掉照片）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Enqueued {
+    /// 已加入队列，或者提升了已有任务的优先级。
+    Added,
+    /// 没有加入：这张照片已经在队列里或正在生成。
+    Duplicate,
+    /// 没有加入：队列满了，稍后可以重试。
+    Full,
+}
+
 struct TaskLane {
     inner: Mutex<LaneInner>,
     ready: Condvar,
+    /// 队列里最多同时有多少个任务（含正在执行的）。
+    capacity: usize,
 }
 
 impl TaskLane {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_capacity(QUEUE_CAP)
+    }
+
+    fn with_capacity(capacity: usize) -> Self {
         Self {
             inner: Mutex::new(LaneInner::default()),
             ready: Condvar::new(),
+            capacity: capacity.max(1),
         }
     }
 
-    /// 入队或提升优先级。返回 true 表示任务被加入/重新排序。
-    fn enqueue(&self, task: PipelineTask) -> bool {
+    /// 入队或提升优先级，并在同一次加锁里说明结果。
+    fn try_enqueue(&self, task: PipelineTask) -> Enqueued {
         let mut inner = self.inner.lock().unwrap();
 
         if let Some(existing) = inner.pending.get(&task.photo_id).copied() {
@@ -224,14 +259,14 @@ impl TaskLane {
                         entry.priority = task.priority;
                     }
                 }
-                return false;
+                return Enqueued::Duplicate;
             }
 
             let higher_priority = task.priority.rank() < existing.priority.rank();
             let needs_large = task.need_large && !existing.need_large;
             let needs_xl = task.need_xl && !existing.need_xl;
             if !higher_priority && !needs_large && !needs_xl {
-                return false;
+                return Enqueued::Duplicate;
             }
 
             // 从旧队列中取出同一个任务，合并优先级 / L·XL 需求后放回对应队列。
@@ -241,7 +276,7 @@ impl TaskLane {
                 .position(|queued| queued.photo_id == task.photo_id)
             else {
                 // 状态不一致（理论上不会发生）：当成正在执行，等待本轮完成。
-                return false;
+                return Enqueued::Duplicate;
             };
             let mut queued = old_queue.remove(position).expect("position checked");
             if higher_priority {
@@ -262,21 +297,21 @@ impl TaskLane {
 
             drop(inner);
             self.ready.notify_one();
-            return true;
+            return Enqueued::Added;
         }
 
-        if inner.pending.len() >= QUEUE_CAP {
+        if inner.pending.len() >= self.capacity {
             // 新任务进不来时，优先为可见区域（High/Normal）腾出位置：
             // 丢弃一个后台 Low 任务；只有连 Low 都没有时才拒绝新任务。
             if task.priority == Priority::Low {
                 tracing::debug!("Thumbnail lane full, low task dropped: {}", task.photo_id);
-                return false;
+                return Enqueued::Full;
             }
             if let Some(evicted) = inner.low.pop_front() {
                 inner.pending.remove(&evicted.photo_id);
             } else {
                 tracing::debug!("Thumbnail lane full, task dropped: {}", task.photo_id);
-                return false;
+                return Enqueued::Full;
             }
         }
 
@@ -293,7 +328,12 @@ impl TaskLane {
 
         drop(inner);
         self.ready.notify_one();
-        true
+        Enqueued::Added
+    }
+
+    /// 入队或提升优先级。返回 true 表示任务被加入/重新排序。
+    fn enqueue(&self, task: PipelineTask) -> bool {
+        matches!(self.try_enqueue(task), Enqueued::Added)
     }
 
     /// 阻塞等待下一个任务，按 High → Normal → Low 顺序取。
@@ -351,6 +391,10 @@ pub struct ThumbnailPipeline {
     raw: TaskLane,
     /// HEIC / HEIF / AVIF（Sharp sidecar）
     sidecar: TaskLane,
+    /// 应用退出时置位：worker 与后台补全线程看到后结束循环。
+    stopping: AtomicBool,
+    /// 后台补全的进度、失败记录与线程状态。
+    backfill: Backfill,
 }
 
 impl Default for ThumbnailPipeline {
@@ -361,28 +405,41 @@ impl Default for ThumbnailPipeline {
 
 impl ThumbnailPipeline {
     pub fn new() -> Self {
+        Self::with_capacity(QUEUE_CAP)
+    }
+
+    /// 队列容量可调的构造：测试里用很小的容量验证“队列满了不丢任务”。
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self {
-            fast: TaskLane::new(),
-            raw: TaskLane::new(),
-            sidecar: TaskLane::new(),
+            fast: TaskLane::with_capacity(capacity),
+            raw: TaskLane::with_capacity(capacity),
+            sidecar: TaskLane::with_capacity(capacity),
+            stopping: AtomicBool::new(false),
+            backfill: Backfill::new(),
         }
     }
 
     /// 将任务加入对应格式的优先级队列（去重 + 可提升优先级）
     pub fn enqueue(&self, task: PipelineTask) -> bool {
+        matches!(self.try_enqueue(task), Enqueued::Added)
+    }
+
+    /// 同 [`Self::enqueue`]，但把“队列满了”和“这张照片已经在队列里”分开告诉调用方：
+    /// 队列满的任务要留着重试，已在队列里的不用。
+    pub(crate) fn try_enqueue(&self, task: PipelineTask) -> Enqueued {
         // 空 hash 会把缩略图写到 {thumb_dir}/.s.webp，且无法按 hash 定位/清理。
         // 哈希失败的图片直接跳过，避免污染缓存目录。
         if task.file_hash.is_empty() {
             tracing::warn!("Skipping thumbnail for {}: empty file_hash", task.photo_id);
-            return false;
+            return Enqueued::Duplicate;
         }
         let path = std::path::Path::new(&task.file_path);
         if thumbnail::is_raw_format(path) {
-            self.raw.enqueue(task)
+            self.raw.try_enqueue(task)
         } else if thumbnail::needs_sidecar(path) {
-            self.sidecar.enqueue(task)
+            self.sidecar.try_enqueue(task)
         } else {
-            self.fast.enqueue(task)
+            self.fast.try_enqueue(task)
         }
     }
 
@@ -421,6 +478,48 @@ impl ThumbnailPipeline {
     /// 队列中待处理任务总数（近似值）
     pub fn queue_len(&self) -> usize {
         self.fast.len() + self.raw.len() + self.sidecar.len()
+    }
+
+    /// 应用退出：worker 与后台补全线程结束循环。已经在生成的缩略图照常写完。
+    pub fn stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn backfill(&self) -> &Backfill {
+        &self.backfill
+    }
+
+    /// 一张照片的缩略图没能生成：这一轮后台补全不再重复入队它。
+    pub(crate) fn note_failure(&self, photo_id: &str) {
+        self.backfill.note_failure(photo_id);
+    }
+
+    /// 开始一轮后台补全，或者让正在跑的那一轮从头再来（扫描结束、启动时调用）。
+    /// 按页把还没有缩略图的照片喂给 Low 队列，队列快满时等着，见 [`backfill`]。
+    pub fn start_backfill(self: &Arc<Self>, db: &crate::state::DbPool) {
+        backfill::start(self, db)
+    }
+
+    /// 后台补全线程是否还在跑。
+    pub fn backfill_running(&self) -> bool {
+        self.backfill.is_running()
+    }
+
+    /// 测试用：把三条队列里排着的任务全部取出（不等待），返回 photo_id。
+    #[cfg(test)]
+    pub(crate) fn drain_for_test(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        for lane in [&self.fast, &self.raw, &self.sidecar] {
+            while let Some(task) = lane.next(Duration::ZERO) {
+                lane.done(&task.photo_id);
+                ids.push(task.photo_id);
+            }
+        }
+        ids
     }
 }
 
@@ -476,6 +575,9 @@ pub fn start_workers(
 
                 loop {
                     let Some(task) = pipeline_c.fast.next(Duration::from_secs(5)) else {
+                        if pipeline_c.is_stopping() {
+                            break;
+                        }
                         continue;
                     };
 
@@ -504,6 +606,7 @@ pub fn start_workers(
                         ) {
                             tracing::warn!("Thumbnail task failed for {}: {e}", task.photo_id);
                             emit_task_failed(sink_t.as_ref(), &task, &e);
+                            pipeline_t.note_failure(&task.photo_id);
                         }
                         pipeline_t.fast.done(&photo_id);
                         let _ = slots_tx_t.send(());
@@ -586,6 +689,9 @@ fn start_lane_workers(
             .name(thread_name)
             .spawn(move || loop {
                 let Some(task) = lane_for(&pipeline, selector).next(Duration::from_secs(5)) else {
+                    if pipeline.is_stopping() {
+                        break;
+                    }
                     continue;
                 };
                 let photo_id = task.photo_id.clone();
@@ -599,6 +705,7 @@ fn start_lane_workers(
                 ) {
                     tracing::warn!("Thumbnail task failed for {}: {e}", task.photo_id);
                     emit_task_failed(context.sink.as_ref(), &task, &e);
+                    pipeline.note_failure(&task.photo_id);
                 }
                 lane_for(&pipeline, selector).done(&photo_id);
             })
@@ -845,59 +952,8 @@ fn update_db_thumbnails(
 }
 
 // ─────────────────────────────────────────────────────────
-//  批量补全扫描（扫描完成后触发）
+//  后台补全：见 backfill.rs（ThumbnailPipeline::start_backfill）
 // ─────────────────────────────────────────────────────────
-
-/// 将所有未生成缩略图的照片加入 Low 优先级队列
-pub fn enqueue_pending_all(pipeline: &ThumbnailPipeline, db: &crate::state::DbPool) {
-    let conn = match db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::error!("enqueue_pending_all: DB pool: {e}");
-            return;
-        }
-    };
-    let mut stmt: rusqlite::Statement<'_> = match conn.prepare(
-        "SELECT id, file_path, file_hash FROM photos \
-         WHERE is_deleted = 0 \
-           AND (thumbnail_s IS NULL OR thumbnail_m IS NULL) \
-         ORDER BY imported_at DESC \
-         LIMIT 5000",
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::error!("Failed to prepare pending query: {e}");
-            return;
-        }
-    };
-
-    let count = std::cell::Cell::new(0u64);
-
-    let _ = stmt
-        .query_map([], |row: &rusqlite::Row<'_>| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })
-        .map(|rows: rusqlite::MappedRows<'_, _>| {
-            for row in rows.flatten() {
-                let (id, file_path, file_hash) = row;
-                pipeline.enqueue(PipelineTask {
-                    photo_id: id,
-                    file_path,
-                    file_hash,
-                    priority: Priority::Low,
-                    need_large: false,
-                    need_xl: false,
-                });
-                count.set(count.get() + 1);
-            }
-        });
-
-    tracing::info!("Enqueued {} photos for thumbnail generation", count.get());
-}
 
 #[cfg(test)]
 mod tests {

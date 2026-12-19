@@ -6,8 +6,10 @@
 //   encoder.rs  — 图片解码 + WEBP 编码（image crate，处理常规格式）
 //   sidecar.rs  — Sharp Node.js 进程通信（处理 HEIC / RAW）
 //   pipeline.rs — 多线程生成调度器（优先级队列 + Tauri 事件推送）
+//   backfill.rs — 后台补全的分页驱动（把整个图库按页喂给 Low 队列）
 //   cache.rs    — LRU 磁盘缓存管理（5GB 上限，hash 分片目录）
 
+pub mod backfill;
 pub mod cache;
 pub mod encoder;
 pub mod pipeline;

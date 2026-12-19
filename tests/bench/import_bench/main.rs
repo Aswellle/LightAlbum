@@ -1214,8 +1214,8 @@ fn mode_perm(args: &Args) -> BenchResult<()> {
 //  thumbs
 // ─────────────────────────────────────────────────────────
 
-/// 等流水线排空：三个队列都为空，且 1.5 秒内没有新的完成 / 失败事件
-/// （队列长度不含正在生成的任务）。
+/// 等流水线排空：后台补全线程已经没有行可喂，三个队列都为空，且 1.5 秒内没有
+/// 新的完成 / 失败事件（队列长度不含正在生成的任务）。
 fn wait_pipeline_idle(
     pipeline: &ThumbnailPipeline,
     sink: &CountingSink,
@@ -1226,7 +1226,7 @@ fn wait_pipeline_idle(
         sink.0.thumbs_ready.load(Ordering::Relaxed) + sink.0.thumbs_failed.load(Ordering::Relaxed)
     };
     loop {
-        if pipeline.queue_len() == 0 {
+        if pipeline.queue_len() == 0 && !pipeline.backfill_running() {
             let seen = finished();
             std::thread::sleep(Duration::from_millis(1500));
             if finished() == seen && pipeline.queue_len() == 0 {
@@ -1277,30 +1277,17 @@ fn mode_thumbs(args: &Args) -> BenchResult<()> {
         workers,
     );
 
-    // 与 `import_scan` 结束 / 启动补全相同的触发：每次调用 `enqueue_pending_all`
-    // 只取最新的 5000 条，所以等这一轮排空后再调下一次，直到没有待生成的照片。
+    // 与 `import_scan` 结束 / 启动补全相同的触发：调用一次，补全线程自己按页把
+    // 整个图库喂完（以前每次只取最新的 5000 条，要等一轮排空后再调下一次）。
     let pending_sql = format!("SELECT COUNT(*) FROM photos WHERE {PENDING_WHERE}");
     let pending_before = support::scalar(&pool, &pending_sql).max(0) as u64;
     let before = metrics::ProcessCounters::capture();
     let started = Instant::now();
-    let mut rounds = 0;
-    let mut round_secs: Vec<f64> = Vec::new();
-    let mut previous_pending = u64::MAX;
-    loop {
-        let pending = support::scalar(&pool, &pending_sql).max(0) as u64;
-        if pending == 0 || pending == previous_pending || rounds >= 2_000 {
-            break;
-        }
-        previous_pending = pending;
-        let round_started = Instant::now();
-        pipeline::enqueue_pending_all(&pipeline, &pool);
-        let idle = wait_pipeline_idle(&pipeline, &sink, args.timeout);
-        round_secs.push(round_started.elapsed().as_secs_f64());
-        rounds += 1;
-        if !idle {
-            break;
-        }
-    }
+    pipeline.start_backfill(&pool);
+    let idle = wait_pipeline_idle(&pipeline, &sink, args.timeout);
+    pipeline.stop();
+    let rounds = 1;
+    let round_secs: Vec<f64> = vec![started.elapsed().as_secs_f64()];
     let total = started.elapsed();
     let after = metrics::ProcessCounters::capture();
     let delta = after.since(&before, total);
@@ -1309,6 +1296,7 @@ fn mode_thumbs(args: &Args) -> BenchResult<()> {
     let failed = sink.0.thumbs_failed.load(Ordering::Relaxed);
     report.add_delta(&delta);
     report.add("rounds", rounds, rounds);
+    report.add("idle", idle, idle);
     if let (Some(min), Some(max)) = (
         round_secs.iter().cloned().reduce(f64::min),
         round_secs.iter().cloned().reduce(f64::max),

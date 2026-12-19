@@ -373,10 +373,11 @@ impl AppState {
         tracing::info!("Thumbnail pipeline started ({worker_count} workers)");
     }
 
+    /// 开始一轮缩略图后台补全（见 `thumbnail::backfill`）。
     pub fn enqueue_pending(&self) {
         let lock = self.pipeline.lock().unwrap();
         if let Some(ref p) = *lock {
-            pipeline::enqueue_pending_all(p, &self.db);
+            p.start_backfill(&self.db);
         }
     }
 

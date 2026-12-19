@@ -189,7 +189,8 @@ pub fn run() {
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_secs(2));
                     if let Some(ref p) = pipeline {
-                        thumbnail::pipeline::enqueue_pending_all(p, &db);
+                        // 按页把整个图库里还没有缩略图的照片喂给后台队列。
+                        p.start_backfill(&db);
                     }
                 });
             }
@@ -230,11 +231,16 @@ pub fn run() {
         .expect("Error while building LightAlbum")
         .run(|app_handle, event| {
             // 退出时把后台任务收住：正在进行的扫描在当前批次之后停下，
-            // watcher 停止监听（丢弃后通道关闭，消费线程自行退出）。
+            // watcher 停止监听（丢弃后通道关闭，消费线程自行退出），缩略图
+            // worker 与后台补全线程结束循环。
             if let tauri::RunEvent::Exit = event {
                 let state = app_handle.state::<AppState>();
                 state.cancel_scan(None);
                 state.stop_watcher();
+                let pipeline = state.pipeline.lock().unwrap().clone();
+                if let Some(pipeline) = pipeline {
+                    pipeline.stop();
+                }
             }
         });
 }

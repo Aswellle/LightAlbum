@@ -48,7 +48,6 @@ use crate::scanner::{
     walker::{FileEntry, FileWalker},
 };
 use crate::state::{AppState, DbPool, ScanControl, ScanGuard, ScanStatus};
-use crate::thumbnail::pipeline;
 use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::HashSet;
@@ -413,7 +412,7 @@ pub async fn import_scan(
             control,
         );
         if let Some(pipeline) = pipeline {
-            pipeline::enqueue_pending_all(&pipeline, &db);
+            pipeline.start_backfill(&db);
         }
     });
 
