@@ -41,14 +41,18 @@ use crate::db::photo as photo_db;
 use crate::db::photo::NewPhoto;
 use crate::error::AppError;
 use crate::metadata::{exif as exif_meta, hasher};
-use crate::scanner::sync::photo_record;
-use crate::scanner::{differ, walker::FileWalker};
+use crate::scanner::settle::Stamp;
+use crate::scanner::sync::{self, photo_record, read_stable, stamp_modified, stamp_time, Stable};
+use crate::scanner::{
+    differ,
+    walker::{FileEntry, FileWalker},
+};
 use crate::state::{AppState, DbPool, ScanControl, ScanGuard, ScanStatus};
 use crate::thumbnail::pipeline;
 use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -158,8 +162,8 @@ pub struct ScanOutcome {
     pub folder: String,
     pub total_new: u64,
     pub total_updated: u64,
-    /// 读取失败的目录或文件数。大于 0 表示这次扫描不完整：没读到的目录
-    /// 之下的照片不会被标记为缺失。
+    /// 没能处理的目录或文件数：读不了的，以及还在写入、这次没读的。
+    /// 大于 0 表示这次扫描不完整：没读到的目录之下的照片不会被标记为缺失。
     pub errors: u64,
     pub duration_ms: u64,
     /// 扫描被取消：`total_*` 只统计到取消为止。
@@ -438,6 +442,61 @@ pub async fn import_scan_cancel(state: State<'_, AppState>) -> Result<bool, AppE
 /// 一次扫描里最多记下多少个读不了的位置，供缺失检测跳过它们下面的行。
 const MAX_TRACKED_UNREADABLE: usize = 1000;
 
+/// 扫描时一个没能读取的文件，以及原因。
+enum Skipped {
+    /// 还在写，或者有人开着它写。
+    Unstable,
+    /// 读之前或者读的过程中消失了。
+    Vanished,
+    /// 读不了。
+    Failed(String),
+}
+
+impl Skipped {
+    fn message(&self) -> String {
+        match self {
+            Skipped::Unstable => "still being written; it will be indexed on the next scan".into(),
+            Skipped::Vanished => "gone before it could be read".into(),
+            Skipped::Failed(error) => format!("cannot be read: {error}"),
+        }
+    }
+}
+
+/// 并行读取一批文件。每个文件都走 [`read_stable`]：先等稳定、读完复查。
+///
+/// `read` 读文件，`build` 用读到的内容和读之前的采样构造要写进库的东西；两个
+/// 都返回 [`Err`] 表示读不了。没能读取的文件连同原因追加到 `skipped`，不进入结果。
+fn read_all<R, T>(
+    entries: &[FileEntry],
+    skipped: &mut Vec<(String, Skipped)>,
+    read: impl Fn(&Path) -> crate::error::Result<R> + Sync,
+    build: impl Fn(&FileEntry, R, Stamp) -> crate::error::Result<T> + Sync,
+) -> Vec<T>
+where
+    R: Send,
+    T: Send,
+{
+    let outcomes: Vec<std::result::Result<T, Skipped>> = entries
+        .par_iter()
+        .map(|entry| match read_stable(&entry.path, &read) {
+            Stable::Read(value, stamp) => {
+                build(entry, value, stamp).map_err(|e| Skipped::Failed(e.to_string()))
+            }
+            Stable::Unstable => Err(Skipped::Unstable),
+            Stable::Vanished => Err(Skipped::Vanished),
+            Stable::Failed(error) => Err(Skipped::Failed(error)),
+        })
+        .collect();
+    let mut built = Vec::with_capacity(outcomes.len());
+    for (entry, outcome) in entries.iter().zip(outcomes) {
+        match outcome {
+            Ok(value) => built.push(value),
+            Err(why) => skipped.push((entry.path.to_string_lossy().into_owned(), why)),
+        }
+    }
+    built
+}
+
 /// 同步扫描核心。事件通过 `sink` 发出，不依赖 Tauri 运行时，可直接在基准与
 /// 集成测试中调用。
 ///
@@ -466,6 +525,8 @@ pub fn run_scan(
                                // 只记下前一批；多到记不下时缺失检测整体跳过。
     let mut unreadable: Vec<PathBuf> = Vec::new();
     let mut unreadable_count: u64 = 0;
+    // 还在写入或者读不了、这次没有入库的文件数。
+    let mut skipped_count: u64 = 0;
 
     // 本扫描造成的图库变化：明细有上限，数量完整（见 LibraryChange）。
     let mut change = LibraryChange::default();
@@ -528,27 +589,29 @@ pub fn run_scan(
         let to_add = diff.to_add;
         let to_update = diff.to_update;
 
-        // ── 新文件：并行提取 EXIF + 批量 INSERT ──
+        // ── 新文件：等稳定，并行提取 EXIF + 哈希，批量 INSERT ──
+        //
         // 行的字段由 scanner::sync::photo_record 构造，与 watcher 的同步走同一个定义。
-        let new_photos: Vec<NewPhoto> = to_add
-            .par_iter()
-            .filter_map(|entry| {
-                let mut exif = exif_meta::extract(&entry.path).unwrap_or_default();
-                exif_meta::enrich_dimensions(&mut exif, &entry.path);
-                // 哈希失败时留空：pipeline 会跳过空 hash，后续扫描/监听
-                // 还能重新计算。绝不能伪造随机 UUID —— 那会生成永远无法
-                // 命中、也无法清理的缩略图键，并破坏内容去重。
-                let hash = hasher::hash_file(&entry.path).unwrap_or_default();
-                Some(photo_record(
+        // 读之前先等文件稳定、读完复查（scanner::sync::read_stable）：写到一半的文件
+        // 这次不入库，读不出来的也不入库——空哈希的行生成不了缩略图，只会让前端
+        // 一直等。两种都记下来，这一批结束后报告，留给之后的提示或者下一次扫描。
+        // 绝不能伪造哈希：那会生成永远无法命中、也无法清理的缩略图键。
+        let mut skipped: Vec<(String, Skipped)> = Vec::new();
+        let new_photos: Vec<NewPhoto> = read_all(
+            &to_add,
+            &mut skipped,
+            sync::inspect,
+            |entry, (exif, hash), stamp| {
+                Ok(photo_record(
                     &entry.path,
-                    entry.file_size,
-                    entry.modified_at,
+                    stamp.len,
+                    stamp_modified(stamp),
                     &exif,
                     hash,
                     path.clone(),
                 ))
-            })
-            .collect();
+            },
+        );
 
         if !new_photos.is_empty() {
             let inserted = match db.get() {
@@ -606,55 +669,41 @@ pub fn run_scan(
             },
         }
 
-        // F-06：to_update 并行 EXIF 提取（rayon），单次 pool.get() 批量 UPDATE
+        // F-06：to_update 并行哈希（rayon），单次 pool.get() 批量 UPDATE。
         // 闭包里的 `path` 是单个文件的路径；归属的监听根是外层的扫描根。
         let scan_root = path.clone();
-        let outcomes: Vec<UpdatedFile> = to_update
-            .par_iter()
-            .filter_map(|entry| {
-                let path = entry.path.to_string_lossy().to_string();
-                let modified_at = entry.modified_at.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-                let hash = hasher::hash_file(&entry.path)
-                    .ok()
-                    .filter(|value| !value.is_empty());
-                let stored_hash = existing_hashes.get(&path).cloned();
-                let reappeared = reappeared_rows.contains(&path);
-
-                if let (Some(new_hash), Some(stored)) = (&hash, &stored_hash) {
-                    if new_hash == stored {
-                        return Some(UpdatedFile::StatOnly {
-                            path,
-                            file_size: entry.file_size as i64,
-                            modified_at,
-                            reappeared,
-                        });
-                    }
-                }
-
-                // 读取失败时沿用旧 hash，避免把有效 hash 覆盖成空串后
-                // 清掉缩略图；连旧值都没有时只刷新 stat，等下次扫描。
-                let file_hash = hash.or(stored_hash).unwrap_or_default();
-                if file_hash.is_empty() {
-                    return Some(UpdatedFile::StatOnly {
-                        path,
-                        file_size: entry.file_size as i64,
-                        modified_at,
+        let outcomes: Vec<UpdatedFile> = read_all(
+            &to_update,
+            &mut skipped,
+            // 先只算哈希：内容没变就不必重新解析 EXIF。
+            hasher::hash_file,
+            |entry, hash: String, stamp| {
+                let text = entry.path.to_string_lossy().into_owned();
+                let reappeared = reappeared_rows.contains(&text);
+                if existing_hashes
+                    .get(&text)
+                    .is_some_and(|stored| *stored == hash)
+                {
+                    return Ok(UpdatedFile::StatOnly {
+                        path: text,
+                        file_size: stamp.len as i64,
+                        modified_at: stamp_time(stamp.modified),
                         reappeared,
                     });
                 }
-
+                // 内容变了，或者这一行此前没有哈希（旧版本扫描时读不了的文件留下的）：补全。
                 let mut exif = exif_meta::extract(&entry.path).unwrap_or_default();
                 exif_meta::enrich_dimensions(&mut exif, &entry.path);
-                Some(UpdatedFile::Metadata(Box::new(photo_record(
+                Ok(UpdatedFile::Metadata(Box::new(photo_record(
                     &entry.path,
-                    entry.file_size,
-                    entry.modified_at,
+                    stamp.len,
+                    stamp_modified(stamp),
                     &exif,
-                    file_hash,
+                    hash,
                     scan_root.clone(),
                 ))))
-            })
-            .collect();
+            },
+        );
 
         let mut updated_photos: Vec<NewPhoto> = Vec::new();
         let mut stat_only: Vec<(String, i64, String)> = Vec::new();
@@ -718,6 +767,15 @@ pub fn run_scan(
                 Err(e) => tracing::error!("[Scan] update_metadata_batch error: {e}"),
             }
         }
+
+        // 这一批里没能读取的文件：报告出来，算作这次扫描不完整。它们的 stat 列
+        // 不刷新，下一次扫描会再来读。
+        for (text, why) in &skipped {
+            tracing::warn!("[Scan] {text}: {}", why.message());
+            sink.walk_error(text, &why.message());
+        }
+        total_errors += skipped.len() as u64;
+        skipped_count += skipped.len() as u64;
 
         // OCR：仅为新增 / 内容变化的照片入队（启用时）。按批入队，不必在内存里
         // 攒下整个扫描的路径；每批入队是幂等的，语义与扫描结束时一次入队相同。
@@ -911,7 +969,7 @@ pub fn run_scan(
         folder: path.clone(),
         total_new,
         total_updated,
-        errors: unreadable_count,
+        errors: unreadable_count + skipped_count,
         duration_ms,
         cancelled,
     };
@@ -1073,6 +1131,19 @@ mod tests {
                     |row| row.get(0),
                 )
                 .unwrap()
+        }
+
+        /// 一行的哈希；没有这一行时为 None。
+        fn hash_of(&self, file_path: &str) -> Option<String> {
+            self.pool
+                .get()
+                .unwrap()
+                .query_row(
+                    "SELECT file_hash FROM photos WHERE file_path = ?1",
+                    [file_path],
+                    |row| row.get(0),
+                )
+                .ok()
         }
     }
 
@@ -1263,6 +1334,98 @@ mod tests {
         assert!(outcome.cancelled);
         assert_eq!((outcome.total_new, outcome.errors), (0, 0));
         assert_eq!(h.sink.changes.lock().unwrap().len(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_being_written_is_left_for_a_later_scan() {
+        let h = Harness::new();
+        let text = h.write("a.jpg", b"");
+        let mut writer = std::fs::OpenOptions::new().write(true).open(&text).unwrap();
+        std::io::Write::write_all(&mut writer, b"first half").unwrap();
+        std::io::Write::flush(&mut writer).unwrap();
+
+        let outcome = h.scan();
+
+        // 这次不入库、不发事件；报告出来，扫描因此不完整。
+        assert_eq!((outcome.total_new, outcome.errors), (0, 1));
+        assert_eq!(h.hash_of(&text), None);
+        let errors = h.sink.walk_errors.lock().unwrap().clone();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].0, text);
+        assert!(errors[0].1.contains("being written"), "{errors:?}");
+        assert!(h.sink.changes.lock().unwrap().is_empty());
+
+        // 写完之后再来一次：入库，哈希对应完整内容。
+        std::io::Write::write_all(&mut writer, b" and the second half").unwrap();
+        drop(writer);
+        let outcome = h.scan();
+        assert_eq!((outcome.total_new, outcome.errors), (1, 0));
+        let path = std::path::Path::new(&text);
+        assert_eq!(
+            h.hash_of(&text),
+            Some(crate::metadata::hasher::hash_file(path).unwrap())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_nobody_can_read_is_not_indexed_with_an_empty_hash() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let h = Harness::new();
+        let text = h.write("a.jpg", b"content");
+        // 被别的进程独占：读不了。
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&text)
+            .unwrap();
+
+        let outcome = h.scan();
+
+        // 以前这样的文件会以空哈希入库：生成不了缩略图，前端一直等。
+        assert_eq!((outcome.total_new, outcome.errors), (0, 1));
+        assert_eq!(h.hash_of(&text), None);
+        assert_eq!(h.sink.walk_errors.lock().unwrap().len(), 1);
+
+        drop(holder);
+        let outcome = h.scan();
+        assert_eq!((outcome.total_new, outcome.errors), (1, 0));
+        assert!(h.hash_of(&text).is_some_and(|hash| !hash.is_empty()));
+    }
+
+    #[test]
+    fn a_row_without_a_hash_is_read_again_on_the_next_scan() {
+        let h = Harness::new();
+        let text = h.write("a.jpg", b"content");
+        // 旧版本扫描时读不了的文件会留下空哈希的行：stat 与磁盘一致，内容却没读进来。
+        let path = PathBuf::from(&text);
+        let stamp = crate::scanner::settle::Stamp::of(&path).unwrap();
+        crate::db::photo::insert_batch(
+            &h.pool.get().unwrap(),
+            std::slice::from_ref(&crate::scanner::sync::photo_record(
+                &path,
+                stamp.len,
+                crate::scanner::sync::stamp_modified(stamp),
+                &crate::metadata::exif::ExifData::default(),
+                String::new(),
+                h.root_text(),
+            )),
+        )
+        .unwrap();
+        assert_eq!(h.hash_of(&text), Some(String::new()));
+
+        let outcome = h.scan();
+
+        assert_eq!(
+            (outcome.total_new, outcome.total_updated, outcome.errors),
+            (0, 1, 0)
+        );
+        assert_eq!(
+            h.hash_of(&text),
+            Some(crate::metadata::hasher::hash_file(&path).unwrap())
+        );
+        assert_eq!(h.sink.last_change().modified, vec![text]);
     }
 
     #[test]

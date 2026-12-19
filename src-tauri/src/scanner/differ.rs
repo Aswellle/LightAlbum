@@ -61,7 +61,7 @@ pub fn diff_batch(conn: &Connection, entries: &[FileEntry]) -> Result<DiffResult
         .join(", ");
 
     let sql = format!(
-        "SELECT file_path, file_size, modified_at, is_deleted, deleted_at \
+        "SELECT file_path, file_size, modified_at, is_deleted, deleted_at, file_hash \
          FROM photos \
          WHERE file_path IN ({placeholders})" // 注意：不加 is_deleted = 0，即使已软删除的文件也要检测到
                                               // 若文件重新出现（用户移回），应能重新激活
@@ -69,8 +69,8 @@ pub fn diff_batch(conn: &Connection, entries: &[FileEntry]) -> Result<DiffResult
 
     let mut stmt = conn.prepare(&sql)?;
 
-    // file_path → (db_size, db_modified, is_deleted, deleted_at)
-    let mut existing: HashMap<String, (i64, String, bool, Option<String>)> = HashMap::new();
+    // file_path → (db_size, db_modified, is_deleted, deleted_at, db_hash)
+    let mut existing: HashMap<String, (i64, String, bool, Option<String>, String)> = HashMap::new();
 
     let rows = stmt.query_map(rusqlite::params_from_iter(paths.iter()), |row| {
         Ok((
@@ -79,12 +79,13 @@ pub fn diff_batch(conn: &Connection, entries: &[FileEntry]) -> Result<DiffResult
             row.get::<_, String>(2)?,
             row.get::<_, bool>(3)?,
             row.get::<_, Option<String>>(4)?,
+            row.get::<_, String>(5)?,
         ))
     })?;
 
     for row in rows {
-        let (path, size, modified, is_deleted, deleted_at) = row?;
-        existing.insert(path, (size, modified, is_deleted, deleted_at));
+        let (path, size, modified, is_deleted, deleted_at, hash) = row?;
+        existing.insert(path, (size, modified, is_deleted, deleted_at, hash));
     }
 
     // ── 差异判断 ──
@@ -98,7 +99,7 @@ pub fn diff_batch(conn: &Connection, entries: &[FileEntry]) -> Result<DiffResult
                 // 新文件
                 result.to_add.push((*entry).clone());
             }
-            Some((db_size, db_modified, is_deleted, deleted_at)) => {
+            Some((db_size, db_modified, is_deleted, deleted_at, db_hash)) => {
                 // 文件存在，判断是否有变化
                 let size_changed = *db_size != entry.file_size as i64;
                 // 时间比较：截取到秒（DB 存储精度为秒）
@@ -107,8 +108,11 @@ pub fn diff_batch(conn: &Connection, entries: &[FileEntry]) -> Result<DiffResult
                 // 在文件重新出现时必须重新激活；用户主动删除（deleted_at
                 // 非 NULL）的行保持删除状态，不能被扫描复活。
                 let reappeared = *is_deleted && deleted_at.is_none();
+                // 没有哈希的可见行要再读一次：空哈希的行生成不了缩略图。只比较
+                // stat 的话它永远不会再被读到——stat 早就和磁盘一致了。
+                let needs_hash = db_hash.is_empty() && !(*is_deleted && deleted_at.is_some());
 
-                if size_changed || time_changed || reappeared {
+                if size_changed || time_changed || reappeared || needs_hash {
                     result.to_update.push((*entry).clone());
                     if reappeared {
                         result.reappeared.push((*path_str).to_string());
@@ -394,6 +398,51 @@ mod tests {
         );
         // 恢复可见的行要单独标出来：对前端它是“新增”，不是“修改”。
         assert_eq!(diff.reappeared, ["/photos/reappear.jpg"]);
+    }
+
+    #[test]
+    fn a_visible_row_without_a_hash_is_scheduled_for_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("test.db");
+        let conn = Connection::open(&db).unwrap();
+        schema::run_migrations(&conn, &db).unwrap();
+        insert_batch(
+            &conn,
+            &[
+                photo("/photos/no-hash.jpg", "2024-01-01T00:00:00Z"),
+                photo("/photos/has-hash.jpg", "2024-01-01T00:00:00Z"),
+                photo("/photos/trashed.jpg", "2024-01-01T00:00:00Z"),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE photos SET file_hash = ''              WHERE file_path IN ('/photos/no-hash.jpg', '/photos/trashed.jpg')",
+            [],
+        )
+        .unwrap();
+        let trashed: String = conn
+            .query_row(
+                "SELECT id FROM photos WHERE file_path = '/photos/trashed.jpg'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        soft_delete(&conn, &[trashed]).unwrap();
+
+        let diff = diff_batch(
+            &conn,
+            &[
+                entry("/photos/no-hash.jpg"),
+                entry("/photos/has-hash.jpg"),
+                entry("/photos/trashed.jpg"),
+            ],
+        )
+        .unwrap();
+
+        // stat 与磁盘一致、但没有哈希的可见行要再读一次；有哈希的不动，用户删掉的不碰。
+        assert_eq!(diff.to_update.len(), 1);
+        assert_eq!(diff.to_update[0].path, PathBuf::from("/photos/no-hash.jpg"));
+        assert!(diff.reappeared.is_empty());
     }
 
     #[test]

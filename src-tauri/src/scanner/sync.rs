@@ -236,11 +236,69 @@ pub fn photo_record(
 
 /// 读一个文件：EXIF、尺寸、哈希。读不了就返回错误，由调用方决定这一轮
 /// 怎么处理；不把空哈希当作成功。
-fn inspect(path: &Path) -> Result<(ExifData, String)> {
+///
+/// EXIF 解析不出来不算读失败：那种文件照常入库，只是元数据为空。真正读不了
+/// （权限、被人独占、I/O 错误）才会返回错误。
+pub fn inspect(path: &Path) -> Result<(ExifData, String)> {
     let mut exif = exif_meta::extract(path)?;
     exif_meta::enrich_dimensions(&mut exif, path);
     let hash = hasher::hash_file(path)?;
     Ok((exif, hash))
+}
+
+/// [`read_stable`] 的结果。
+#[derive(Debug, PartialEq, Eq)]
+pub enum Stable<T> {
+    /// 读到了，附带读之前（稳定下来之后）的采样。库里的 stat 列应该记它，
+    /// 而不是更早的采样。
+    Read(T, Stamp),
+    /// 还在写，或者有人开着它写：这次不读，稍后再试。
+    Unstable,
+    /// 路径已经不在了。
+    Vanished,
+    /// 读不了。
+    Failed(String),
+}
+
+/// 读一个文件之前与之后的固定步骤：先等它稳定（见 [`settle::wait_stable`]），
+/// 读完再 stat 一次，和读之前对不上、或者读的过程中有人开着它写，就不算数。
+///
+/// 扫描与 watcher 共用这一段，两边都不会把写到一半的状态写进库。
+pub fn read_stable<T>(path: &Path, read: impl Fn(&Path) -> Result<T>) -> Stable<T> {
+    let settled = settle::wait_stable(
+        std::slice::from_ref(&path.to_path_buf()),
+        settle::SETTLE_INTERVAL,
+        settle::SETTLE_MAX_WAIT,
+    );
+    let Some(stamp) = settled.stamps.get(path).copied() else {
+        return if settled.is_unstable(path) {
+            Stable::Unstable
+        } else {
+            Stable::Vanished
+        };
+    };
+    match read(path) {
+        Ok(value) => {
+            let unchanged = Stamp::of(path).is_ok_and(|after| after == stamp)
+                && !settle::is_held_open_for_write(path);
+            if unchanged {
+                Stable::Read(value, stamp)
+            } else if settle::is_gone(path) {
+                Stable::Vanished
+            } else {
+                Stable::Unstable
+            }
+        }
+        Err(e) => Stable::Failed(e.to_string()),
+    }
+}
+
+/// 采样里的修改时间。取不到时用当前时间，与扫描原先的写法一致。
+pub fn stamp_modified(stamp: Stamp) -> chrono::DateTime<chrono::Utc> {
+    stamp
+        .modified
+        .map(SystemTime::into)
+        .unwrap_or_else(chrono::Utc::now)
 }
 
 /// 核对一个“可能变了”的路径。`before` 是等待稳定时记下的采样。
@@ -275,10 +333,7 @@ pub fn sync_present(
     let conn = checkout(db)?;
     // 库里按秒存 mtime，比较时也按秒格式化，和扫描写进去的写法一致。
     let modified = stamp_time(before.modified);
-    let modified_at = before
-        .modified
-        .map(SystemTime::into)
-        .unwrap_or_else(chrono::Utc::now);
+    let modified_at = stamp_modified(before);
     match photo::get_by_path(&conn, &file_path)? {
         None => {
             let record = photo_record(path, before.len, modified_at, &exif, hash.clone(), folder);
@@ -427,7 +482,7 @@ fn enqueue_new(
 }
 
 /// 库里的 mtime 写法（UTC、秒级）。取不到 mtime 时为空串。
-fn stamp_time(time: Option<SystemTime>) -> String {
+pub fn stamp_time(time: Option<SystemTime>) -> String {
     time.map(|t| {
         let dt: chrono::DateTime<chrono::Utc> = t.into();
         dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
@@ -514,6 +569,91 @@ mod tests {
 
     fn text(path: &Path) -> String {
         path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn reading_a_stable_file_returns_it_with_the_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jpg");
+        std::fs::write(&path, b"content").unwrap();
+
+        let outcome = read_stable(&path, inspect);
+
+        let Stable::Read((_, hash), stamp) = outcome else {
+            panic!("expected a successful read, got {outcome:?}");
+        };
+        assert_eq!(hash, hasher::hash_file(&path).unwrap());
+        assert_eq!(stamp, Stamp::of(&path).unwrap());
+    }
+
+    #[test]
+    fn a_failed_read_is_reported_not_replaced_by_an_empty_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("gone.jpg");
+
+        let outcome = read_stable(&missing, inspect);
+
+        // 采样时就没了：连读都不读。
+        assert!(matches!(outcome, Stable::Vanished), "{outcome:?}");
+
+        // 读的时候出错：原样报告。
+        let present = dir.path().join("a.jpg");
+        std::fs::write(&present, b"content").unwrap();
+        let failing = |_: &Path| -> Result<String> { Err(AppError::Other("disk on fire".into())) };
+        assert!(matches!(
+            read_stable(&present, failing),
+            Stable::Failed(message) if message == "disk on fire"
+        ));
+    }
+
+    #[test]
+    fn a_file_removed_while_being_read_is_reported_as_vanished() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jpg");
+        std::fs::write(&path, b"content").unwrap();
+
+        let outcome = read_stable(&path, |read| {
+            std::fs::remove_file(read).unwrap();
+            Ok(())
+        });
+
+        assert!(matches!(outcome, Stable::Vanished), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_file_rewritten_while_being_read_is_left_for_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jpg");
+        std::fs::write(&path, b"content").unwrap();
+
+        let outcome = read_stable(&path, |read| {
+            std::fs::write(read, b"content rewritten, longer").unwrap();
+            Ok(())
+        });
+
+        assert!(matches!(outcome, Stable::Unstable), "{outcome:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_someone_still_writes_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jpg");
+        let mut writer = std::fs::File::create(&path).unwrap();
+        std::io::Write::write_all(&mut writer, b"content").unwrap();
+        std::io::Write::flush(&mut writer).unwrap();
+
+        let read = std::cell::Cell::new(false);
+        let outcome = read_stable(&path, |_| {
+            read.set(true);
+            Ok(())
+        });
+
+        assert!(matches!(outcome, Stable::Unstable), "{outcome:?}");
+        assert!(
+            !read.get(),
+            "the file must not be read while someone writes it"
+        );
     }
 
     #[test]
