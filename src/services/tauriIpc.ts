@@ -140,6 +140,7 @@ export const api = {
       return typeof selected === 'string' ? selected : null
     },
     scanStatus: () => ipc('import_scan_status'),
+    scanCancel: () => ipc('import_scan_cancel'),
     list:       () => ipc('folders_list'),
     remove:     (path: string, deletePhotos = false) => ipc('folders_remove', { path, deletePhotos }),
   },
