@@ -104,8 +104,9 @@ export function useEventBus(): void {
           })
 
           if (errors > 0) {
-            // 扫描不完整：读不了的位置之下的照片没有被索引，也不会被标记为缺失。
-            console.warn(`[Scan] ${errors} path(s) could not be read in ${folder}`)
+            // 扫描不完整：读不了的位置之下的照片没有被索引，也不会被标记为缺失；
+            // 扫描时还在写入的文件没有读取。两者都要等下一次扫描。
+            console.warn(`[Scan] ${errors} item(s) skipped in ${folder} (still being written or unreadable)`)
           }
 
           const sec = (durationMs / 1000).toFixed(1)
@@ -117,8 +118,9 @@ export function useEventBus(): void {
             if (cancelled) {
               toast.info(`扫描已取消：${summary}`)
             } else if (errors > 0) {
-              // 不完整的扫描不能报成成功。
-              toast.warning(`扫描完成，${errors} 处无法读取：${summary}`)
+              // 不完整的扫描不能报成成功。errors 既包含读不了的位置，也包含
+              // 还在写入而没有读取的文件；两者都在下一次扫描时重新处理。
+              toast.warning(`扫描完成，${errors} 项未处理（正在写入或无法读取），下次扫描时重试：${summary}`)
             } else if (totalNew > 0 || totalUpdated > 0) {
               toast.success(`扫描完成：${summary}`)
             }
