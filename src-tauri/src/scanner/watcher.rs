@@ -16,13 +16,28 @@
 use crate::error::Result;
 use notify::event::{ModifyKind, RenameMode};
 use notify::{RecommendedWatcher, RecursiveMode};
-use notify_debouncer_full::{new_debouncer, DebounceEventResult, Debouncer, RecommendedCache};
+use notify_debouncer_full::{new_debouncer_opt, DebounceEventResult, Debouncer, NoCache};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 
 /// Debounced 文件系统监听器类型
-pub type FsWatcher = Debouncer<RecommendedWatcher, RecommendedCache>;
+///
+/// 不带文件 id 缓存（[`NoCache`]）。默认缓存是为了把重命名的新旧两个事件配成
+/// 一对，代价是在 notify 自己的事件线程上做文件 I/O：`watch()` 时同步遍历整棵
+/// 树、逐个打开文件取 id，之后每个 Create 事件再打开一次。实测后果：
+///
+/// - 注册监听要等遍历结束：一万个文件 3.4–4.8 秒，发生在应用启动的主线程和
+///   导入新文件夹的请求线程上；全部路径的 id 常驻内存，随图库规模增长。
+/// - Windows 上 notify 在事件线程里刚重新挂起读取请求就去处理上一批事件。
+///   每个事件都打开文件时这一步拖得很长，挂起的请求很快又被写满并完成，
+///   完成之后到事件线程空闲之前发生的变化没有人接收，系统直接丢掉，不报错。
+///   8 线程连续创建文件时，五千个里有近四成收不到事件，监听本身却还活着；
+///   去掉缓存之后同一场景全部收到。
+///
+/// 这里的事件只是“路径可能变了”的提示：消费端对每个路径重新 stat，新旧两个
+/// 路径各走各的，不依赖重命名配对。
+pub type FsWatcher = Debouncer<RecommendedWatcher, NoCache>;
 
 /// 文件变化事件（已 debounce）
 #[derive(Debug, Clone)]
@@ -39,7 +54,7 @@ pub enum FsChange {
 pub fn create_watcher(debounce_ms: u64) -> Result<(FsWatcher, mpsc::Receiver<Vec<FsChange>>)> {
     let (tx, rx) = mpsc::channel::<Vec<FsChange>>();
 
-    let debouncer = new_debouncer(
+    let debouncer = new_debouncer_opt::<_, RecommendedWatcher, _>(
         Duration::from_millis(debounce_ms),
         None,
         move |result: DebounceEventResult| match result {
@@ -57,6 +72,8 @@ pub fn create_watcher(debounce_ms: u64) -> Result<(FsWatcher, mpsc::Receiver<Vec
                 }
             }
         },
+        NoCache,
+        notify::Config::default(),
     )
     .map_err(|e| crate::error::AppError::Other(format!("Failed to create watcher: {e}")))?;
 
