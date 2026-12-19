@@ -210,6 +210,12 @@ Debouncer 实际行为（依赖源码 `notify-debouncer-full-0.7.0/src/lib.rs`�
 | LA-PERF-033 | P3 | Unverified | `state.rs:199` | 连接池 5 个在扫描 + 缩略图 + OCR + 前端轮询下是否耗尽（历史上有过同类 bug，见 `commands/thumbnail.rs:41-46`） |
 | LA-PERF-034 | P3 | Confirmed | `differ.rs:137-145`、`schema.rs:241` | Windows 大小写比较只做 ASCII 折叠；`file_path UNIQUE` 在大小写不敏感文件系统上是区分大小写的 |
 | LA-PERF-035 | P2 | Likely | `scanner/watcher.rs:66-74` | 监听树内的目录改名/移动不产生任何事件（目录没有图片扩展名被过滤），其下所有照片停留在旧路径直到手动重扫 |
+| LA-PERF-036 | P1 | Confirmed | `scanner/watcher.rs:100-108`、notify 8.2.2 `src/windows.rs:470-471` | Windows 后端对内容 / 属性修改只发 `Modify(ModifyKind::Any)`，`map_event` 没有 `Any` 分支：已索引文件的原地修改在 Windows 上永远不产生 `Modified`，`handle_watch_events` 的 Modified 分支是死代码 |
+| LA-PERF-037 | P1 | Confirmed | notify-debouncer-full 0.7.0 `src/lib.rs:518-528`、`state.rs:602-734` | Create 事件发出之前到达的修改事件被 debouncer 丢弃；消费者处理 Create 时文件可能还在写，读到的是中途的 size 和前缀哈希，之后没有任何事件来纠正 |
+| LA-PERF-038 | P3 | Confirmed | `pipeline.rs:843-891`、`pipeline.rs:680-689` | 永久失败的照片（如 `dng-Blackmagic.dng`）没有失败状态：每次 `enqueue_pending_all` 都重新入队并再失败一次 |
+| LA-META-01 | P3 | Confirmed | `metadata/exif.rs:92-99,186-194` | `created_at` 两种格式并存：kamadak 的 `display_value()` 已把日期里的冒号换成短横线，`normalize_exif_datetime` 只认冒号格式所以从不触发；EXIF 来源是 `YYYY-MM-DD HH:MM:SS`，mtime 回退来源是 `YYYY-MM-DDTHH:MM:SSZ` |
+
+LA-PERF-036 至 038 与 LA-META-01 来自基准工具（`import_bench`，见 5.2）的实测与对应的依赖源码核对，在初版调查之后补充。
 
 ### 4.2 关键 finding 说明
 
@@ -230,6 +236,22 @@ Debouncer 实际行为（依赖源码 `notify-debouncer-full-0.7.0/src/lib.rs`�
 
 **LA-PERF-015（空哈希行）**
 最小复现：以独占方式打开一张照片使其不可读，再扫描 → 照片以 `file_hash = ''` 入库，`errors` 计数为 0；之后该格子的前端查询每 1.5 秒重试一次且永远拿不到缩略图。
+
+**LA-PERF-036（Windows 上修改事件被丢弃）**
+来源：`notify` 的 Windows 后端把 `FILE_ACTION_MODIFIED` 映射为 `Modify(ModifyKind::Any)`（`windows.rs:470-471`），这是它在 Windows 上对内容和属性修改发出的唯一类型；debouncer 原样转发（`lib.rs:333-340` 落入 `_ =>` 分支调用 `push_event`，不改类型）。`map_event`（`watcher.rs:77-109`）只匹配 `Data(_)`、`Metadata(_)`、`Name(_)`，`Any` 落入 `_ => Vec::new()`。
+实测（Windows，`import_bench watch-modify`：40 个已索引文件原地改写）：事件 `0 / 0 / 0`，哈希更新 0/40，40 行“过期但仍可见”。
+影响：用户在图库目录里编辑照片（修图软件原地保存、同步工具更新文件）后，哈希、尺寸、方向、缩略图都停留在旧版本，直到手动重扫该目录。Linux（inotify 产生 `Data` / `Metadata`）与 macOS（FSEvents）的事件类型不同，需在各自平台验证（NOT RUN）。
+
+**LA-PERF-037（写入中的文件被过早索引）**
+来源：debouncer 的 `push_event` 对“已排队 Create”的路径丢弃后续的修改事件（源码注释：*Skip duplicate create events and modifications right after creation*）；Create 在 500 ms 防抖之后才发出，此时文件可能仍在写入。
+实测（`watch-slowwrite`：60 MB、约 1.2 s 写完，重复 3 次）：3/3 次最终状态过期，数据库停在 `34716235 bytes / 5040e5ba…`——大小是中途值，哈希是文件**前缀**的哈希，不对应任何真实内容；事件 `3 / 0 / 0`。40 MB（0.8 s）时 2 次里有 1 次过期（只有大小过期，哈希正确），说明这是时序竞争。
+影响：相机或同步工具边写边被监听时，照片以错误的哈希入库，内容去重、缩略图键、之后“内容是否变化”的判断全部失真。
+
+**LA-PERF-002 实测补充**
+`watch-saveas`（写临时文件后改名覆盖 40 个已索引文件）：事件 `40 / 0 / 40`（先移除再新增），最终 40 行可见但哈希全部是旧值——覆盖保存之后元数据和缩略图不更新，而不是初版推断的“照片消失”。普通改名（`watch-rename`）在 Windows 上工作正常：旧路径标记缺失、新路径在库，40/40。
+
+**LA-PERF-012 实测补充**
+`perm`（数据集里放一个当前进程读不了的目录）：目录从未入库时 `walk_error` 事件 0 条、扫描“成功”结束，20 个文件被静默跳过；目录入库后变为不可读时，一次重扫把 20/20 行标记为缺失（文件其实都还在）。
 
 ### 4.3 任务书 C2 清单逐项结论
 
@@ -256,6 +278,8 @@ Debouncer 实际行为（依赖源码 `notify-debouncer-full-0.7.0/src/lib.rs`�
 | thumbnail cache cold cleanup 是否全量读元信息并排序 | Confirmed，且持全局锁 | LA-PERF-018 |
 | Sidecar sharp 依赖安全审计是否纳入 CI | Confirmed 未纳入 | LA-PERF-024 |
 | DB pool 是否被 scan/thumbnail/OCR 同时耗尽 | Unverified，需基准与池等待计数 | LA-PERF-033 |
+| Windows 上内容修改事件是否被处理 | Confirmed 否（`Modify(Any)` 无对应分支，实测 0 事件） | LA-PERF-036 |
+| 写入中的文件是否会在写完前被索引 | Confirmed（3/3 次以中途状态入库） | LA-PERF-037 |
 
 ## 5. 基准与验证命令
 
@@ -271,12 +295,30 @@ corepack pnpm exec playwright test tests/e2e/performance.spec.ts   # 前端虚�
 
 现有基准不覆盖：真实目录遍历、stat、EXIF、全文件哈希、缺失检测、watcher 事件、HEIC/RAW 路径、内存峰值。
 
-### 5.2 Step 1 需要新增
+### 5.2 新增：`import_bench`
 
-- 真实文件集生成器：1k / 10k / 50k / 100k，JPEG/PNG/WebP 原生合成，HEIC/AVIF/RAW 使用 `tests/assets/images/` 的真实样本（本机 16 个，46 MB）。
-- 导入基准：冷导入、无变化重扫、1% 内容修改、1% 新增/删除/改名；记录 wall time、files/s、MB/s、CPU 时间、峰值 RSS、哈希字节、DB 体积、各阶段 p50/p95/p99。
-- watcher 基准：突发创建、同路径重复事件、多路径事件、改名、写入中的文件、慢消费者、溢出后对账。
-- 缩略图基准：JPEG 成对 S+M、RAW 内嵌扫描、HEIC（sidecar）。
+真实文件集上的基准，调用生产代码本身（`run_scan`、`handle_watch_events`、缩略图流水线），只把事件出口换成内存实现：
+
+```bash
+cd src-tauri
+cargo bench --bench import_bench -- --help
+cargo bench --profile dev --bench import_bench -- <mode> ...   # 功能验证，复用 dev 产物
+```
+
+| 模式 | 度量 / 验证的内容 |
+|---|---|
+| `generate` | 生成数据集：JPEG / PNG / WebP 渲染编码并带合成 EXIF，HEIC / AVIF / RAW 复制 `tests/assets/images` 的真实样本；年/月/日嵌套，`--depth` 制造长路径 |
+| `stages` | 单线程阶段分解：遍历 + stat、EXIF、尺寸、哈希、写库、差异、缺失检测与标记、各格式缩略图（含 RAW 内嵌扫描与 sidecar），按格式给 p50 / p95 / p99 |
+| `cold` / `noop` / `modify` / `touch` / `churn` / `large` | 空库导入、无变化重扫、P% 内容修改、P% 只改 mtime、P% 新增/删除/改名、大文件 |
+| `perm` | 读不了的目录：遍历错误是否上报、是否被误标缺失 |
+| `thumbs` | 真实缩略图流水线为整个库生成 S + M（按生产的 5000 条一轮补全） |
+| `watch-register` | `watch()` 注册耗时与内存 |
+| `watch-burst` / `watch-overflow` | 突发创建、8 线程高速创建后的同步覆盖率与收敛时间 |
+| `watch-rename` / `watch-delete` / `watch-modify` / `watch-saveas` | 改名、删除、原地改写、写临时文件后改名覆盖 |
+| `watch-slowwrite` | 边写边读，多次试验统计最终状态过期的比例 |
+| `exif-probe` | 用生产解析器读单个文件，核对样本 |
+
+所有模式输出墙钟、CPU 时间、读写字节、峰值 RSS、吞吐；`--json` 输出单行 JSON。生成器在清单与规格不一致、或目录里已有非基准内容时拒绝写入，不会把合成文件写进用户自己的照片目录。
 
 ### 5.3 每步验证
 
@@ -293,12 +335,13 @@ cd ../sidecar && npm ci && npm audit --audit-level=high && node test/smoke.js
 2. **外置盘 / 网络盘 / WSL**：exFAT 的 file id 与 mtime 精度、SMB 上的 RDCW 可靠性、WSL2 路径的通知缺失都需要实机；当前代码对“根目录离线”没有任何状态区分。
 3. **既有 finding 的边界**：LA-FS-01（grant 复验）并入本专项 Step 2；LA-FS-02（永久删除语义）、LA-DEP-01/02（依赖升级）与性能无直接关系，保持独立立项；LA-CI-01 并入 Step 6。
 4. **产品语义待确认**：(a) 缩略图补全是否应该在后台把整个图库补完（会长时间占用 CPU），还是只补“最近导入 + 可见区域”；(b) 是否需要新增“后台工作强度”用户设置；(c) 旧库中已经存在的空哈希行是否需要一次修复扫描。
-5. **基准环境**：D: 盘剩余 64 GB，100k 文件集必须使用小尺寸合成图；无法在不使用管理员工具的情况下清空 Windows 文件缓存，冷/热页缓存状态会在结果中如实标注。
+5. **基准环境**：D: 盘 NTFS，基准数据集放在被 gitignore 的 `src-tauri/target/la-bench/` 下；`src-tauri/target` 已占约 20 GB（dev profile），bench profile 需要另建一套产物，100k 文件集必须使用小尺寸合成图。无法在不使用管理员工具的情况下清空 Windows 文件缓存，冷/热页缓存状态会在结果中如实标注。
 6. **文档漂移**：README 与 CLAUDE.md 的队列容量、迁移版本（v7 vs v8）、CONTRIBUTING 的 Rust 版本（1.77 vs 1.90）与代码不一致，另提交修正。
 
 ## 7. 止血建议（不在本阶段实施）
 
-调查中未发现会直接造成原图损坏或越权读取的问题；下面两项属于“数据正确性会静默变坏”，优先级最高，将在 Step 2 首先处理：
+调查中未发现会直接造成原图损坏或越权读取的问题；下面三项属于“数据正确性会静默变坏”，优先级最高，将在 Step 2 首先处理：
 
 1. **LA-PERF-002 + LA-PERF-005**：把 watcher 事件当作“路径提示”——对所有事件中的全部路径重新 stat，存在的路径一律走统一的核对逻辑，不依赖重命名配对和扩展名过滤的顺序。
-2. **LA-PERF-004**：rescan 事件、通道满、监听错误都把对应根目录标为“需要对账”，由对账补偿丢失的事件。
+2. **LA-PERF-036 + LA-PERF-037**：`map_event` 把 `Modify(Any)` 也当作 `Modified`（否则 Windows 上内容修改完全不可见）；对 Create / Modify 提示的路径先等文件稳定（大小在短时间内不再变化）再读，读之前重新 stat，读之后与 stat 结果对不上就重新排队，而不是把中途状态写进库。
+3. **LA-PERF-004**：rescan 事件、通道满、监听错误都把对应根目录标为“需要对账”，由对账补偿丢失的事件。
