@@ -34,7 +34,7 @@ use crate::thumbnail::{
 };
 use r2d2_sqlite::SqliteConnectionManager;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 // ─────────────────────────────────────────────────────────
@@ -166,6 +166,9 @@ pub struct AppState {
 
     /// 本地 OCR 运行时：模型状态、引擎与后台调度器开关。
     pub ocr: Arc<crate::ocr::scheduler::OcrRuntime>,
+
+    /// 当前扫描的取消句柄（有扫描在进行时才有）。ScanGuard 在扫描结束时清空。
+    pub scan_control: ScanControlSlot,
 }
 
 impl AppState {
@@ -262,7 +265,26 @@ impl AppState {
                 runtime.set_max_image_side(startup_settings.ocr_max_image_side);
                 runtime
             },
+            scan_control: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// 请求取消正在进行的扫描；给了 `folder` 时只取消扫描该目录的任务。
+    ///
+    /// 取消是协作式的：扫描线程在当前批次处理完之后停下，已经入库的行保留。
+    /// 返回是否确有扫描被取消。
+    pub fn cancel_scan(&self, folder: Option<&str>) -> bool {
+        let slot = self
+            .scan_control
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match slot.as_ref() {
+            Some(control) if folder.is_none_or(|folder| control.folder() == folder) => {
+                control.cancel();
+                true
+            }
+            _ => false,
+        }
     }
 
     /// 当前图库数据版本。
@@ -919,6 +941,52 @@ pub struct ScanStatus {
     pub progress: Option<serde_json::Value>,
 }
 
+/// 一次扫描的协作式取消句柄。
+///
+/// `run_scan` 在每个批次之间检查它。取消后扫描在当前批次处理完就停：已经
+/// 入库的行保留（它们是读到的文件的真实状态），没读到的部分不做任何判定。
+#[derive(Clone, Debug, Default)]
+pub struct ScanControl {
+    /// 被扫描的目录（入库用的写法）。后台对账这类不对外报告的任务留空。
+    folder: String,
+    /// 对外报告进度时用的任务 id；不对外报告的任务为空。
+    task_id: String,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl ScanControl {
+    pub fn new(folder: impl Into<String>) -> Self {
+        Self {
+            folder: folder.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_task_id(mut self, task_id: impl Into<String>) -> Self {
+        self.task_id = task_id.into();
+        self
+    }
+
+    pub fn folder(&self) -> &str {
+        &self.folder
+    }
+
+    pub fn task_id(&self) -> &str {
+        &self.task_id
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+/// 当前扫描的取消句柄所在的槽位；ScanGuard 在扫描结束时清空。
+pub type ScanControlSlot = Arc<Mutex<Option<ScanControl>>>;
+
 /// 扫描任务的独占占用权（D-02）。
 ///
 /// 扫描状态曾经是「先检查 is_scanning，释放锁，再做别的事，最后重新加锁
@@ -926,15 +994,20 @@ pub struct ScanStatus {
 /// 互相覆盖 ScanStatus 并重复写入同一批照片。
 ///
 /// 现在把「检查 + 置位」放进同一个临界区，由这个 RAII 守卫持有占用权：
-/// 守卫析构时自动复位 `is_scanning`，因此扫描正常结束、提前 return、
-/// 线程 panic 都不会让状态永久卡在「扫描中」。
+/// 守卫析构时自动复位 `is_scanning` 并撤下取消句柄，因此扫描正常结束、
+/// 提前 return、线程 panic 都不会让状态永久卡在「扫描中」。
 pub struct ScanGuard {
     status: Arc<Mutex<ScanStatus>>,
+    control: ScanControlSlot,
 }
 
 impl ScanGuard {
-    /// 原子地占用扫描槽位；已有扫描在进行时返回 `None`。
-    pub fn try_acquire(status: &Arc<Mutex<ScanStatus>>) -> Option<Self> {
+    /// 原子地占用扫描槽位并登记本次扫描的取消句柄；已有扫描在进行时返回 `None`。
+    pub fn try_acquire(
+        status: &Arc<Mutex<ScanStatus>>,
+        control: &ScanControlSlot,
+        scan: ScanControl,
+    ) -> Option<Self> {
         let mut guard = status.lock().unwrap_or_else(|p| p.into_inner());
         if guard.is_scanning {
             return None;
@@ -943,8 +1016,10 @@ impl ScanGuard {
             is_scanning: true,
             ..ScanStatus::default()
         };
+        *control.lock().unwrap_or_else(|p| p.into_inner()) = Some(scan);
         Some(Self {
             status: Arc::clone(status),
+            control: Arc::clone(control),
         })
     }
 
@@ -958,6 +1033,7 @@ impl Drop for ScanGuard {
     fn drop(&mut self) {
         let mut guard = self.status.lock().unwrap_or_else(|p| p.into_inner());
         guard.is_scanning = false;
+        *self.control.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 }
 

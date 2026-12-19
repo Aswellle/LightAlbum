@@ -27,7 +27,7 @@ use light_album_lib::ocr::scheduler::OcrRuntime;
 use light_album_lib::scanner::differ;
 use light_album_lib::scanner::walker::{FileEntry, FileWalker, BATCH_SIZE};
 use light_album_lib::scanner::watcher::{create_watcher, unwatch_folder, watch_folder};
-use light_album_lib::state::{handle_watch_events, ScanStatus};
+use light_album_lib::state::{handle_watch_events, ScanControl, ScanStatus};
 use light_album_lib::thumbnail::pipeline::{self, ThumbnailPipeline};
 use light_album_lib::thumbnail::sidecar::SidecarHandle;
 use light_album_lib::thumbnail::{cache, encoder, raw_preview, ThumbSize};
@@ -363,7 +363,7 @@ fn run_scan(pool: support::DbPool, sink: &CountingSink, root: &str) -> Delta {
             ocr,
             sink,
             root.to_string(),
-            "import-bench".into(),
+            ScanControl::default(),
         );
     });
     delta

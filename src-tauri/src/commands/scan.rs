@@ -43,7 +43,7 @@ use crate::error::AppError;
 use crate::metadata::{exif as exif_meta, hasher};
 use crate::scanner::sync::photo_record;
 use crate::scanner::{differ, walker::FileWalker};
-use crate::state::{AppState, DbPool, ScanGuard, ScanStatus};
+use crate::state::{AppState, DbPool, ScanControl, ScanGuard, ScanStatus};
 use crate::thumbnail::pipeline;
 use rayon::prelude::*;
 use serde::Serialize;
@@ -339,7 +339,12 @@ pub async fn import_scan(
     // D-02：检查与置位必须在同一临界区完成。原实现先检查、放锁、写库、
     // 再重新加锁置位，两个并发请求都能通过检查并各自启动一个后台扫描。
     // ScanGuard 持有占用权，析构时自动复位，异常退出也不会卡住扫描状态。
-    let scan_guard = ScanGuard::try_acquire(&state.scan_status).ok_or(AppError::ScanInProgress)?;
+    // 同一个临界区里登记本次扫描的取消句柄。
+    let task_id = Uuid::new_v4().to_string();
+    let control = ScanControl::new(path.clone()).with_task_id(task_id.clone());
+    let scan_guard =
+        ScanGuard::try_acquire(&state.scan_status, &state.scan_control, control.clone())
+            .ok_or(AppError::ScanInProgress)?;
 
     {
         let conn = state.conn()?;
@@ -354,8 +359,6 @@ pub async fn import_scan(
 
     // S-01：不再为图库根目录做 asset 协议授权——照片走 la-photo:// 的
     // 资源能力 URL，与文件系统路径无关。
-
-    let task_id = Uuid::new_v4().to_string();
 
     let _ = app.emit(
         "scan:started",
@@ -389,7 +392,6 @@ pub async fn import_scan(
     let ocr = Arc::clone(&state.ocr);
     let sink = TauriScanSink(app.clone());
     let path_clone = path.clone();
-    let task_clone = task_id.clone();
 
     // Bugfix-C：run_scan 是纯同步函数（BatchIterator 非 Send，不能跨 .await）
     // 通过 spawn_blocking 在独立线程池执行，不阻塞 tokio 工作线程
@@ -404,7 +406,7 @@ pub async fn import_scan(
             ocr,
             &sink,
             path_clone,
-            task_clone,
+            control,
         );
         if let Some(pipeline) = pipeline {
             pipeline::enqueue_pending_all(&pipeline, &db);
@@ -412,6 +414,21 @@ pub async fn import_scan(
     });
 
     Ok(initial_progress)
+}
+
+/// 请求取消正在进行的扫描。
+///
+/// 取消是协作式的：扫描线程在当前批次（最多 200 个文件）处理完之后停下，
+/// 随后照常发出 `scan:completed`（`cancelled = true`）和已入库部分的
+/// `library:changed`。已经入库的照片保留；没读到的部分不会被当成“已消失”。
+/// 返回是否确有扫描被取消。
+#[tauri::command]
+pub async fn import_scan_cancel(state: State<'_, AppState>) -> Result<bool, AppError> {
+    let cancelled = state.cancel_scan(None);
+    if cancelled {
+        tracing::info!("[Scan] Cancellation requested");
+    }
+    Ok(cancelled)
 }
 
 // ─────────────────────────────────────────────────────────
@@ -423,6 +440,10 @@ const MAX_TRACKED_UNREADABLE: usize = 1000;
 
 /// 同步扫描核心。事件通过 `sink` 发出，不依赖 Tauri 运行时，可直接在基准与
 /// 集成测试中调用。
+///
+/// `control` 是本次扫描的取消句柄（也带着对外报告进度用的任务 id）：每个批次
+/// 之间检查一次。取消后不再读新的批次，也不做缺失检测——没看完整个目录，
+/// 不能判定任何文件消失。
 pub fn run_scan(
     db: DbPool,
     scan_status: Arc<std::sync::Mutex<ScanStatus>>,
@@ -430,7 +451,7 @@ pub fn run_scan(
     ocr: Arc<crate::ocr::scheduler::OcrRuntime>,
     sink: &dyn ScanSink,
     path: String,
-    task_id: String,
+    control: ScanControl,
 ) {
     let start = Instant::now();
     let folder = PathBuf::from(&path);
@@ -454,7 +475,14 @@ pub fn run_scan(
     tracing::info!("[Scan] {path}: streaming discovery started");
 
     // walker.walk() 返回同步迭代器，整个循环无 .await，无 Send 问题
+    let mut cancelled = false;
     for batch_result in walker.walk(std::slice::from_ref(&folder)) {
+        // 协作式取消：每个批次之间检查一次，当前批次（最多 200 个文件）处理完才停。
+        if control.is_cancelled() {
+            cancelled = true;
+            tracing::info!("[Scan] {path}: cancelled after {total_indexed} file(s)");
+            break;
+        }
         let entries = match batch_result {
             Ok(e) => e,
             Err(e) => {
@@ -749,7 +777,7 @@ pub fn run_scan(
         if force_emit {
             last_emit = now;
             let progress = ScanProgress {
-                task_id: task_id.clone(),
+                task_id: control.task_id().to_string(),
                 folder: path.clone(),
                 phase: ScanPhase::Indexing,
                 discovered: total_discovered,
@@ -777,7 +805,10 @@ pub fn run_scan(
     //
     // 扫描不完整时，没读到的位置之下的行不参与判定（见 gone_from_disk）。读不了的
     // 位置多到没有全部记下来时，无法知道哪些行该跳过，整体不做缺失判定。
-    if unreadable_count as usize > MAX_TRACKED_UNREADABLE {
+    // 被取消的扫描没有看完整个目录：同样不判定任何文件消失。
+    if cancelled {
+        tracing::info!("[Scan] {path}: cancelled; skipping missing detection");
+    } else if unreadable_count as usize > MAX_TRACKED_UNREADABLE {
         tracing::error!(
             "[Scan] {path}: {unreadable_count} unreadable paths; skipping missing detection"
         );
@@ -834,21 +865,24 @@ pub fn run_scan(
     }
 
     // ── 更新 watched_folders 统计 ──
-    if let Ok(conn) = db.get() {
-        let photo_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM photos WHERE folder_path = ?1 AND is_deleted = 0",
-                rusqlite::params![path],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
-        let _ = conn.execute(
-            "UPDATE watched_folders \
-             SET last_scan_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), \
-                 photo_count  = ?1 \
-             WHERE path = ?2",
-            rusqlite::params![photo_count, path],
-        );
+    // 取消的扫描不算一次完整的扫描，不记 last_scan_at。
+    if !cancelled {
+        if let Ok(conn) = db.get() {
+            let photo_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM photos WHERE folder_path = ?1 AND is_deleted = 0",
+                    rusqlite::params![path],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            let _ = conn.execute(
+                "UPDATE watched_folders \
+                 SET last_scan_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), \
+                     photo_count  = ?1 \
+                 WHERE path = ?2",
+                rusqlite::params![photo_count, path],
+            );
+        }
     }
 
     {
@@ -879,7 +913,7 @@ pub fn run_scan(
         total_updated,
         errors: unreadable_count,
         duration_ms,
-        cancelled: false,
+        cancelled,
     };
     sink.completed(&outcome, revision);
 
@@ -897,7 +931,7 @@ mod tests {
     };
     use crate::db::schema;
     use crate::ocr::scheduler::OcrRuntime;
-    use crate::state::DbPool;
+    use crate::state::{DbPool, ScanControl, ScanGuard};
     use std::path::PathBuf;
     use std::sync::atomic::AtomicU64;
     use std::sync::{Arc, Mutex};
@@ -908,6 +942,8 @@ mod tests {
         outcomes: Mutex<Vec<ScanOutcome>>,
         changes: Mutex<Vec<LibraryChange>>,
         walk_errors: Mutex<Vec<(String, String)>>,
+        /// 设置之后，收到第一份进度就请求取消这个句柄。
+        cancel_on_progress: Mutex<Option<ScanControl>>,
     }
 
     impl RecordingSink {
@@ -922,7 +958,12 @@ mod tests {
     }
 
     impl ScanSink for RecordingSink {
-        fn progress(&self, _progress: &ScanProgress) {}
+        fn progress(&self, _progress: &ScanProgress) {
+            // 测试用：收到第一份进度就请求取消，模拟用户在扫描途中按下取消。
+            if let Some(control) = self.cancel_on_progress.lock().unwrap().as_ref() {
+                control.cancel();
+            }
+        }
 
         fn walk_error(&self, path: &str, error: &str) {
             self.walk_errors
@@ -969,7 +1010,6 @@ mod tests {
             }
         }
 
-        /// 写一个文件，返回它入库时使用的路径文本。
         /// 写一个文件（相对路径用 `/` 分隔），返回它入库时使用的路径文本。
         /// 逐段拼接，得到的是原生分隔符——扫描器入库用的就是这种写法。
         fn write(&self, relative: &str, bytes: &[u8]) -> String {
@@ -989,6 +1029,10 @@ mod tests {
         }
 
         fn scan(&self) -> ScanOutcome {
+            self.scan_with(ScanControl::default())
+        }
+
+        fn scan_with(&self, control: ScanControl) -> ScanOutcome {
             run_scan(
                 self.pool.clone(),
                 Arc::new(Mutex::new(ScanStatus::default())),
@@ -996,7 +1040,7 @@ mod tests {
                 Arc::new(OcrRuntime::new(false)),
                 self.sink.as_ref(),
                 self.root_text(),
-                "test-scan".into(),
+                control,
             );
             self.outcomes().pop().expect("scan:completed")
         }
@@ -1173,6 +1217,93 @@ mod tests {
         assert_eq!(h.row_folder(&a), h.root_text());
         assert_eq!(h.sink.last_change().modified, std::slice::from_ref(&a));
     }
+
+    #[test]
+    fn a_cancelled_scan_indexes_only_what_it_saw_and_judges_nothing_missing() {
+        let h = Harness::new();
+        // 一个已经入库、但在这次扫描开始前就已经不在磁盘上的文件：取消的扫描
+        // 没有看完整个目录，不能把它标成缺失。
+        let gone = h.write("gone.jpg", b"g");
+        h.scan();
+        std::fs::remove_file(&gone).unwrap();
+
+        // 超过一个批次（200 个）才会跨批次：第一批处理完发出进度，这时请求取消。
+        let paths: Vec<String> = (0..205)
+            .map(|i| h.write(&format!("img-{i:04}.jpg"), b"x"))
+            .collect();
+        let control = ScanControl::new(h.root_text());
+        *h.sink.cancel_on_progress.lock().unwrap() = Some(control.clone());
+        let outcome = h.scan_with(control);
+
+        assert!(outcome.cancelled);
+        // 第一批（200 个）入库；第二批没读。
+        assert_eq!(outcome.total_new, 200);
+        let indexed = paths
+            .iter()
+            .filter(|path| h.row(path) == Some((true, None)))
+            .count();
+        assert_eq!(indexed, 200);
+        // 中断时读不到的 gone.jpg 保持可见。
+        assert_eq!(h.row(&gone), Some((true, None)));
+        // 已入库的部分仍然通知前端，而且只有新增、没有“缺失”。
+        let change = h.sink.last_change();
+        assert_eq!(change.added_total, 200);
+        assert_eq!(change.removed_total, 0);
+    }
+
+    #[test]
+    fn a_scan_cancelled_before_it_starts_reads_nothing() {
+        let h = Harness::new();
+        h.write("a.jpg", b"a");
+
+        let control = ScanControl::new(h.root_text());
+        control.cancel();
+        let outcome = h.scan_with(control);
+
+        assert!(outcome.cancelled);
+        assert_eq!((outcome.total_new, outcome.errors), (0, 0));
+        assert_eq!(h.sink.changes.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn cancelling_one_folder_leaves_another_alone() {
+        let control = ScanControl::new("/photos/a");
+        let slot = Arc::new(Mutex::new(None));
+        let status = Arc::new(Mutex::new(ScanStatus::default()));
+
+        // 没有扫描在进行：什么都不取消。
+        assert!(!cancel_via(&slot, None));
+        assert!(!cancel_via(&slot, Some("/photos/a")));
+
+        let guard =
+            ScanGuard::try_acquire(&status, &slot, control.clone()).expect("the scan slot is free");
+        // 已有扫描在跑时槽位不能再被占用，句柄也不会被换掉。
+        assert!(
+            ScanGuard::try_acquire(&status, &slot, ScanControl::new("/photos/other")).is_none()
+        );
+        // 别的目录的扫描不受影响；本目录的扫描被取消。
+        assert!(!cancel_via(&slot, Some("/photos/ab")));
+        assert!(!control.is_cancelled());
+        assert!(cancel_via(&slot, Some("/photos/a")));
+        assert!(control.is_cancelled());
+
+        // 占用权释放时撤下句柄、放开槽位。
+        drop(guard);
+        assert!(slot.lock().unwrap().is_none());
+        assert!(ScanGuard::try_acquire(&status, &slot, ScanControl::new("/photos/b")).is_some());
+    }
+
+    /// 与 `AppState::cancel_scan` 相同的判定，作用在一个独立的槽位上。
+    fn cancel_via(slot: &crate::state::ScanControlSlot, folder: Option<&str>) -> bool {
+        let slot = slot.lock().unwrap();
+        match slot.as_ref() {
+            Some(control) if folder.is_none_or(|folder| control.folder() == folder) => {
+                control.cancel();
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────
@@ -1247,6 +1378,8 @@ pub async fn folders_remove(
     // F-03：先注销 watcher
     let folder_path = PathBuf::from(&path);
     state.unregister_watch(&folder_path);
+    // 正在扫描这个文件夹的任务先停下：它都要被移出了，没必要继续读。
+    state.cancel_scan(Some(&path));
 
     let conn = state.conn()?;
     conn.execute(

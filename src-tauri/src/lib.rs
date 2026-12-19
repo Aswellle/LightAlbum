@@ -59,6 +59,7 @@ pub fn run() {
             // ── 扫描 ──────────────────────────────────────
             commands::scan::import_pick_folder,
             commands::scan::import_scan,
+            commands::scan::import_scan_cancel,
             commands::scan::import_scan_status,
             commands::scan::folders_list,
             commands::scan::folders_remove,
@@ -225,6 +226,15 @@ pub fn run() {
             tracing::info!("LightAlbum started. Data: {}", state_arc.data_dir.display());
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("Error while running LightAlbum");
+        .build(tauri::generate_context!())
+        .expect("Error while building LightAlbum")
+        .run(|app_handle, event| {
+            // 退出时把后台任务收住：正在进行的扫描在当前批次之后停下，
+            // watcher 停止监听（丢弃后通道关闭，消费线程自行退出）。
+            if let tauri::RunEvent::Exit = event {
+                let state = app_handle.state::<AppState>();
+                state.cancel_scan(None);
+                state.stop_watcher();
+            }
+        });
 }
