@@ -55,7 +55,7 @@ impl SyncDelta {
         self.touched.push(path.to_string());
     }
 
-    fn note_ignored(&mut self, path: &str) {
+    pub(crate) fn note_ignored(&mut self, path: &str) {
         if self.ignored.len() < IGNORED_SAMPLES {
             self.ignored.push(path.to_string());
         }

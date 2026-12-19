@@ -440,6 +440,7 @@ impl AppState {
             sink: Arc::new(crate::commands::scan::TauriScanSink(app)),
             revision: Arc::clone(&self.revision),
             ingress,
+            stats: Arc::new(consumer::ConsumerStats::default()),
         };
         if let Err(e) = std::thread::Builder::new()
             .name("watch-consumer".into())

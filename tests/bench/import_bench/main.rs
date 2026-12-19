@@ -24,7 +24,7 @@ use light_album_lib::db::photo::{self, NewPhoto};
 use light_album_lib::metadata::{exif, hasher};
 use light_album_lib::ocr::scheduler::OcrRuntime;
 use light_album_lib::scanner::budget::{default_threads, ReadBudget, DEFAULT_READ_PERMITS};
-use light_album_lib::scanner::consumer::{self, WatchContext};
+use light_album_lib::scanner::consumer::{self, ConsumerStats, WatchContext};
 use light_album_lib::scanner::differ;
 use light_album_lib::scanner::walker::{FileEntry, FileWalker, BATCH_SIZE};
 use light_album_lib::scanner::watcher::{create_watcher, unwatch_folder, watch_folder};
@@ -57,7 +57,7 @@ const PENDING_WHERE: &str =
 const HELP: &str = "\
 模式
   generate            生成文件集（其它模式缺文件集时会自动生成）
-  stages              单线程阶段分解：遍历 / EXIF / 尺寸 / 哈希 / 写库 / 差异 / 缺失 / 缩略图
+  stages              单线程阶段分解：遍历 / 完整读取 / EXIF / 尺寸 / 哈希 / 写库 / 差异 / 缺失 / 缩略图
   cold                空库导入
   noop                无变化重扫
   modify   [--pct P]  改写 P% 文件内容后重扫（重复运行请递增 --generation）
@@ -698,6 +698,18 @@ fn mode_stages(args: &Args) -> BenchResult<()> {
             line.trim_end_matches(", "),
         );
     };
+    // 生产环境里读一个新文件的完整流程：等稳定、打开一次、EXIF + 尺寸 + 哈希、
+    // 读完复查（scanner::sync::read_stable）。下面三项各开各的句柄，只用来拆分
+    // 成本；导入时真正走的是这一项。
+    stage("read", &mut |path| {
+        matches!(
+            light_album_lib::scanner::sync::read_stable(
+                path,
+                light_album_lib::scanner::sync::inspect,
+            ),
+            light_album_lib::scanner::sync::Stable::Read(_, _)
+        )
+    });
     stage("exif", &mut |path| exif::extract(path).is_ok());
     stage("dims", &mut |path| {
         let mut data = exif::ExifData::default();
@@ -1512,6 +1524,7 @@ fn mode_watch(args: &Args) -> BenchResult<()> {
     watch_folder(&mut watcher, &watch_root).map_err(|e| e.to_string())?;
     // 入口持有通道的发送端：不放开它，消费线程不会因为 watcher 被丢弃而退出。
     let stop_ingress = Arc::clone(&ingress);
+    let consumer_stats = Arc::new(ConsumerStats::default());
     let consumer = {
         let ctx = WatchContext {
             db: pool.clone(),
@@ -1520,6 +1533,7 @@ fn mode_watch(args: &Args) -> BenchResult<()> {
             sink: Arc::new(sink.clone()),
             revision,
             ingress,
+            stats: Arc::clone(&consumer_stats),
         };
         std::thread::spawn(move || consumer::run(rx, ctx))
     };
@@ -1557,6 +1571,22 @@ fn mode_watch(args: &Args) -> BenchResult<()> {
     let _ = consumer.join();
     let outcome = outcome?;
     let delta = after.since(&before, total);
+
+    // 消费线程把时间花在了哪里。读取是并行的，那几项是各线程用时之和。
+    for (key, micros) in [
+        ("consumer_classify_s", &consumer_stats.classify_us),
+        ("consumer_settle_s", &consumer_stats.settle_us),
+        ("consumer_open_s", &consumer_stats.open_us),
+        ("consumer_read_s", &consumer_stats.read_us),
+        ("consumer_db_s", &consumer_stats.db_us),
+        ("consumer_removed_s", &consumer_stats.removed_us),
+    ] {
+        report.secs(key, Duration::from_micros(micros.load(Ordering::Relaxed)));
+    }
+    let read = consumer_stats.read.load(Ordering::Relaxed);
+    let applied = consumer_stats.applied.load(Ordering::Relaxed);
+    report.add("consumer_read_files", read, read);
+    report.add("consumer_applied", applied, applied);
 
     let coverage = outcome.achieved as f64 / outcome.expected.max(1) as f64 * 100.0;
     report.add("expected", outcome.expected, outcome.expected);

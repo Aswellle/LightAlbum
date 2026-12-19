@@ -3,8 +3,9 @@
 // watcher 提示的消费循环，以及提示丢失之后的对账。
 //
 // 消费线程逐组处理入口通道里的提示：同一路径只留最后一条，等文件稳定
-// （settle.rs）之后逐个核对（sync.rs），一组结束统一推进 revision、发一次
-// library:changed。提示只说明“这个路径可能变了”，事实以处理时的 stat 与文件
+// （settle.rs）之后核对（sync.rs）——文件读取在读取预算里并行（budget.rs），
+// 写库留在消费线程上按提示的顺序做——一组结束统一推进 revision、发一次
+// library:changed。各阶段的用时累计在 `ConsumerStats` 里，基准与诊断读取。提示只说明“这个路径可能变了”，事实以处理时的 stat 与文件
 // 内容为准：提示说“没了”但文件还在，照样按“还在”核对，反过来也一样。
 // 出现与消失的提示对任何路径都会发：一个新出现的目录里可能有整棵照片树，
 // 而里面的文件不会再有各自的事件。
@@ -19,9 +20,13 @@
 // 库不一致时才发 `library:changed`，所以对账本身对前端是静默的。
 
 use crate::commands::scan::{run_scan, LibraryChange, ScanOutcome, ScanProgress, ScanSink};
+use crate::metadata::exif::ExifData;
 use crate::ocr::scheduler::OcrRuntime;
+use crate::scanner::budget::ReadBudget;
 use crate::scanner::settle::{self, Stamp};
-use crate::scanner::sync::{self, confirm_removed, sync_present, SyncDelta, WatchedRoots};
+use crate::scanner::sync::{
+    self, apply_present, confirm_removed, SyncDelta, SyncOutcome, WatchedRoots,
+};
 use crate::scanner::watcher::{FsChange, ReconcileScope, WatchIngress};
 use crate::state::{store_revision, DbPool, ScanControl, ScanStatus};
 use crate::thumbnail::pipeline::ThumbnailPipeline;
@@ -66,6 +71,42 @@ pub struct WatchContext {
     pub sink: Arc<dyn ScanSink>,
     pub revision: Arc<AtomicU64>,
     pub ingress: Arc<WatchIngress>,
+    /// 消费线程把时间花在了哪里（累计值）。
+    pub stats: Arc<ConsumerStats>,
+}
+
+/// 消费线程各阶段的累计用时（微秒）与计数。并行读取的阶段是各线程用时之和。
+#[derive(Debug, Default)]
+pub struct ConsumerStats {
+    /// 给提示分类：逐个 stat、判断是不是支持的格式。
+    pub classify_us: AtomicU64,
+    /// 等文件稳定。
+    pub settle_us: AtomicU64,
+    /// 打开文件，含被拒绝的尝试（有人开着它写）。
+    pub open_us: AtomicU64,
+    /// 读 EXIF、尺寸、哈希，以及读完后的复查。
+    pub read_us: AtomicU64,
+    /// 和库里的行比较、落盘。
+    pub db_us: AtomicU64,
+    /// 确认消失的路径。
+    pub removed_us: AtomicU64,
+    /// 走过“打开 + 读取”的路径数。
+    pub read: AtomicU64,
+    /// 写过库的路径数。
+    pub applied: AtomicU64,
+}
+
+/// 把从 `started` 到现在的用时记到统计里。
+fn add_us(total: &AtomicU64, started: Instant) {
+    total.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+/// 一个等过稳定的路径读取之后的结果。
+struct ReadDone {
+    path: PathBuf,
+    /// 归属的监听根（入库用的原始写法）。
+    folder: String,
+    outcome: sync::Stable<(ExifData, String)>,
 }
 
 /// 后台线程：消费入口通道里的提示，直到通道关闭（watcher 被丢弃）。
@@ -166,6 +207,7 @@ impl Consumer {
         let mut to_settle: Vec<PathBuf> = Vec::new();
         let mut gone: Vec<PathBuf> = Vec::new();
         let mut dirs: Vec<PathBuf> = Vec::new();
+        let classify_started = Instant::now();
         for change in &latest {
             let path = change.path();
             if let FsChange::Removed(_) = change {
@@ -194,14 +236,25 @@ impl Consumer {
             }
         }
 
+        add_us(&self.ctx.stats.classify_us, classify_started);
+
         // 新出现的目录：里面的文件不会再有各自的事件（整棵树移入、解压），交给对账。
         if !dirs.is_empty() {
             self.reconcile
                 .request(ReconcileScope::Under(dirs), &mut self.roots);
         }
 
-        let settled =
-            settle::wait_stable(&to_settle, settle::SETTLE_INTERVAL, settle::SETTLE_MAX_WAIT);
+        let settled = {
+            let started = Instant::now();
+            let settled =
+                settle::wait_stable(&to_settle, settle::SETTLE_INTERVAL, settle::SETTLE_MAX_WAIT);
+            add_us(&self.ctx.stats.settle_us, started);
+            settled
+        };
+
+        // 已经稳定的路径：先在消费线程上确认归属的监听根（查缓存，不做文件 I/O），
+        // 再把文件读取并行放出去。写库留在消费线程上按提示的顺序做。
+        let mut due: Vec<(PathBuf, Stamp, String)> = Vec::new();
         for path in &to_settle {
             // 到上限还在写：这一轮不读，稍后再试。
             if settled.is_unstable(path) {
@@ -213,31 +266,67 @@ impl Consumer {
                 gone.push(path.to_path_buf());
                 continue;
             };
-            match sync_present(
-                &self.ctx.db,
-                &mut self.roots,
-                path,
-                stamp,
-                self.ctx.pipeline.as_deref(),
-                &mut delta,
-            ) {
-                Ok(sync::SyncOutcome::Applied) | Ok(sync::SyncOutcome::Outside) => {
-                    self.retry.forget(path);
+            // 不在任何监听根之下：读都不读。
+            let Some(folder) = self.roots.folder_for(path) else {
+                delta.note_ignored(&path.to_string_lossy());
+                self.retry.forget(path);
+                continue;
+            };
+            due.push((path.clone(), stamp, folder));
+        }
+
+        for read in self.read_files(due) {
+            let path = read.path;
+            match read.outcome {
+                sync::Stable::Read(content, stamp) => {
+                    let started = Instant::now();
+                    let outcome = apply_present(
+                        &self.ctx.db,
+                        &path,
+                        &read.folder,
+                        stamp,
+                        content,
+                        self.ctx.pipeline.as_deref(),
+                        &mut delta,
+                    );
+                    add_us(&self.ctx.stats.db_us, started);
+                    match outcome {
+                        Ok(SyncOutcome::Applied) => {
+                            self.ctx.stats.applied.fetch_add(1, Ordering::Relaxed);
+                            self.retry.forget(&path);
+                        }
+                        Ok(SyncOutcome::Outside) => self.retry.forget(&path),
+                        Ok(SyncOutcome::Unstable) => self.defer(&path),
+                        Ok(SyncOutcome::Vanished) => gone.push(path),
+                        Err(e) => {
+                            // 写库出错。路径已经没了：按“没了”确认。
+                            if settle::is_gone(&path) {
+                                gone.push(path);
+                            } else {
+                                tracing::debug!(
+                                    "Watcher: {} could not be written: {e}",
+                                    path.display()
+                                );
+                                self.defer(&path);
+                            }
+                        }
+                    }
                 }
-                Ok(sync::SyncOutcome::Unstable) => self.defer(path),
-                Ok(sync::SyncOutcome::Vanished) => gone.push(path.to_path_buf()),
-                Err(e) => {
-                    // 读不了，或者读写期间又变了。读的时候文件没了：按“没了”确认。
-                    if settle::is_gone(path) {
-                        gone.push(path.to_path_buf());
+                sync::Stable::Unstable => self.defer(&path),
+                sync::Stable::Vanished => gone.push(path),
+                sync::Stable::Failed(error) => {
+                    // 读不了。读的时候文件没了：按“没了”确认。
+                    if settle::is_gone(&path) {
+                        gone.push(path);
                     } else {
-                        tracing::debug!("Watcher: {} could not be read: {e}", path.display());
-                        self.defer(path);
+                        tracing::debug!("Watcher: {} could not be read: {error}", path.display());
+                        self.defer(&path);
                     }
                 }
             }
         }
 
+        let removed_started = Instant::now();
         for path in &gone {
             match confirm_removed(&self.ctx.db, path, &mut delta) {
                 Ok(_) => self.retry.forget(path),
@@ -247,6 +336,8 @@ impl Consumer {
                 }
             }
         }
+
+        add_us(&self.ctx.stats.removed_us, removed_started);
 
         let waiting = self.retry.len();
         if waiting > 0 {
@@ -267,6 +358,30 @@ impl Consumer {
                 &mut self.roots,
             );
         }
+    }
+
+    /// 在读取预算里并行打开、读取一批已经稳定的路径，结果与输入顺序一致。
+    ///
+    /// 每个路径占一个读取槽位，罩住打开、读取、关闭与读完后的复查。内存有界：
+    /// 结果里每个路径只有元数据与哈希，一批的大小受入口容量的限制。
+    fn read_files(&self, due: Vec<(PathBuf, Stamp, String)>) -> Vec<ReadDone> {
+        let budget = ReadBudget::shared();
+        let stats = Arc::clone(&self.ctx.stats);
+        budget.map(due, move |(path, before, folder)| {
+            let _slot = budget.read_slot();
+            let started = Instant::now();
+            let opened = sync::open_stable(&path, before);
+            add_us(&stats.open_us, started);
+            let started = Instant::now();
+            let outcome = sync::read_opened(&path, opened, sync::inspect);
+            add_us(&stats.read_us, started);
+            stats.read.fetch_add(1, Ordering::Relaxed);
+            ReadDone {
+                path,
+                folder,
+                outcome,
+            }
+        })
     }
 
     fn publish(&self, delta: SyncDelta) {
@@ -797,6 +912,7 @@ mod tests {
         root: PathBuf,
         probe: Arc<Probe>,
         ingress: Arc<WatchIngress>,
+        stats: Arc<ConsumerStats>,
         thread: Option<std::thread::JoinHandle<()>>,
         // 目录必须比连接池活得久。
         _dir: tempfile::TempDir,
@@ -828,6 +944,7 @@ mod tests {
             let (tx, rx) = mpsc::sync_channel(64);
             let probe = Arc::new(Probe::default());
             let ingress = Arc::new(WatchIngress::new(tx.clone()));
+            let stats = Arc::new(ConsumerStats::default());
             let ctx = WatchContext {
                 db: db.clone(),
                 pipeline: None,
@@ -835,6 +952,7 @@ mod tests {
                 sink: probe.clone(),
                 revision: Arc::new(AtomicU64::new(0)),
                 ingress: Arc::clone(&ingress),
+                stats: Arc::clone(&stats),
             };
             let thread = std::thread::spawn(move || run_with(rx, ctx, tuning));
             Self {
@@ -843,6 +961,7 @@ mod tests {
                 root,
                 probe,
                 ingress,
+                stats,
                 thread: Some(thread),
                 _dir: dir,
             }
@@ -1002,6 +1121,57 @@ mod tests {
             .unwrap();
         app.send(vec![modified(&path)]);
         app.assert_no_more_changes(3);
+        app.stop();
+    }
+
+    #[test]
+    fn a_batch_of_new_files_is_indexed_in_hint_order() {
+        // 读取是并行的，图库变化的顺序仍要和提示一致。
+        let app = Running::start_library(Tuning::default());
+        let paths: Vec<PathBuf> = (0..40)
+            .map(|i| {
+                let name = format!("p{i:02}.jpg");
+                app.write(&name, format!("photo {i}").as_bytes())
+            })
+            .collect();
+        app.send(paths.iter().map(|path| created(path)).collect());
+
+        let (change, revision) = app.change(0);
+        assert_eq!(revision, 1);
+        assert_eq!(
+            change.added,
+            paths.iter().map(|path| text(path)).collect::<Vec<_>>()
+        );
+        assert!(change.modified.is_empty() && change.removed.is_empty());
+        app.until(|| app.visible_rows() == 40, "forty photos");
+        app.stop();
+    }
+
+    #[test]
+    fn time_spent_in_each_phase_is_recorded() {
+        let app = Running::start_library(Tuning::default());
+        for i in 0..4 {
+            let path = app.write(&format!("p{i}.jpg"), format!("photo {i}").as_bytes());
+            app.send(vec![created(&path)]);
+        }
+        app.until(|| app.visible_rows() == 4, "four photos");
+
+        let stats = &app.stats;
+        assert_eq!(
+            stats.read.load(Ordering::Relaxed),
+            4,
+            "one open + read per path"
+        );
+        assert_eq!(stats.applied.load(Ordering::Relaxed), 4);
+        for phase in [
+            &stats.classify_us,
+            &stats.settle_us,
+            &stats.open_us,
+            &stats.read_us,
+            &stats.db_us,
+        ] {
+            assert!(phase.load(Ordering::Relaxed) > 0, "every phase takes time");
+        }
         app.stop();
     }
 
