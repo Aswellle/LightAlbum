@@ -7,7 +7,11 @@
 // 更糟：哈希会对不上任何真实内容，之后“内容是否变化”的判断全部失真。
 //
 // 等待有上限：到上限仍在变化的路径返回为“未稳定”，调用方这一轮不读它，
-// 稍后（或者在下一条提示到来时）再试。
+// 稍后（或者在下一条提示到来时）再试。有人开着句柄写的路径同样直接返回为
+// “未稳定”，不在这一批里干等。
+//
+// 最后一次修改离现在足够久的路径不用等：扫描一个旧图库时不该为每个文件
+// 多停一个采样间隔。
 //
 // 这里也提供 `is_gone`：判断“文件是不是真的没了”的唯一口径，扫描的缺失检测
 // 和 watcher 的删除确认共用，两边的结论才一致。
@@ -31,6 +35,12 @@ pub const SETTLE_WINDOW_MAX: Duration = Duration::from_secs(2);
 /// 假设的慢速写入速度（字节 / 秒）：按它写完这个文件要多久，就要求文件保持
 /// 不变多久。
 const SLOW_WRITER_BYTES_PER_SEC: f64 = 50.0 * 1024.0 * 1024.0;
+
+/// 判断“最后一次修改离现在足够久”时多让出的余量。
+///
+/// 有的文件系统 mtime 只有秒级精度（exFAT、FAT、HFS+）：写入发生在这一秒的
+/// 末尾，读出来的时间戳却指向这一秒的开头，看起来比实际早了将近一秒。
+const MTIME_SLACK: Duration = Duration::from_secs(1);
 
 /// 一个文件要保持不变多久才算写完。
 ///
@@ -75,6 +85,21 @@ pub fn is_gone(path: &Path) -> bool {
         fs::symlink_metadata(path),
         Err(e) if e.kind() == io::ErrorKind::NotFound
     )
+}
+
+/// 最后一次修改是否已经远超过这个路径的稳定窗口。
+///
+/// 只是“不用再观察”的依据，不是“稳定”的结论：Windows 上有人开着句柄写时
+/// 大小和时间戳可能迟迟不更新，所以复查时照样确认没有写句柄。
+/// 取不到 mtime、或者 mtime 在未来，一律当作刚刚改过。
+fn untouched_for(stamp: Stamp, interval: Duration) -> bool {
+    let Some(modified) = stamp.modified else {
+        return false;
+    };
+    let Ok(age) = SystemTime::now().duration_since(modified) else {
+        return false;
+    };
+    age >= stable_window(stamp.len, interval) + MTIME_SLACK
 }
 
 /// 是否还有别的进程开着这个文件写。
@@ -142,7 +167,14 @@ pub fn wait_stable(paths: &[PathBuf], interval: Duration, max_wait: Duration) ->
     let mut watching: HashMap<PathBuf, (Stamp, Instant)> = HashMap::new();
     for path in paths {
         if let Ok(stamp) = Stamp::of(path) {
-            watching.insert(path.clone(), (stamp, started));
+            // 最后一次修改离现在足够久的路径不必再观察一个窗口：第一轮复查通过就算稳定。
+            let window = stable_window(stamp.len, interval);
+            let since = if untouched_for(stamp, interval) {
+                started.checked_sub(window + max_wait).unwrap_or(started)
+            } else {
+                started
+            };
+            watching.insert(path.clone(), (stamp, since));
         }
     }
 
@@ -177,10 +209,9 @@ pub fn wait_stable(paths: &[PathBuf], interval: Duration, max_wait: Duration) ->
                 Ok(stamp) if stamp == before => {
                     // 大小与 mtime 都没变。目录不需要再看；文件还要确认没有进程开着它写。
                     if !stamp.is_dir && is_held_open_for_write(&path) {
-                        // 写的人还开着它：重新计时，下个窗口再确认。
-                        if let Some(entry) = watching.get_mut(&path) {
-                            entry.1 = now;
-                        }
+                        // 写的人还开着它：这一轮不读。调用方有自己的重试，不在这一批里干等。
+                        settled.unstable.insert(path.clone());
+                        watching.remove(&path);
                     } else {
                         settled.stamps.insert(path.clone(), stamp);
                         watching.remove(&path);
@@ -323,6 +354,105 @@ mod tests {
 
         assert!(!settled.stamps.contains_key(&path));
         assert!(!settled.is_unstable(&path));
+    }
+
+    /// 把文件的 mtime 推到过去。
+    fn modified_ago(path: &Path, ago: Duration) {
+        let then = SystemTime::now() - ago;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(then)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_path_untouched_for_a_while_is_stable_without_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.jpg");
+        fs::write(&path, b"archived").unwrap();
+        modified_ago(&path, Duration::from_secs(3600));
+
+        let started = Instant::now();
+        let settled = wait_stable(
+            std::slice::from_ref(&path),
+            SETTLE_INTERVAL,
+            SETTLE_MAX_WAIT,
+        );
+
+        assert!(
+            started.elapsed() < SETTLE_INTERVAL,
+            "an untouched path was still made to wait"
+        );
+        assert_eq!(settled.stamps.get(&path), Some(&Stamp::of(&path).unwrap()));
+    }
+
+    #[test]
+    fn a_freshly_written_path_is_still_observed_for_a_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.jpg");
+        fs::write(&path, b"just written").unwrap();
+        let interval = Duration::from_millis(200);
+
+        let started = Instant::now();
+        let settled = wait_stable(std::slice::from_ref(&path), interval, SETTLE_MAX_WAIT);
+
+        assert!(
+            started.elapsed() >= interval,
+            "a fresh path was not observed"
+        );
+        assert!(settled.stamps.contains_key(&path));
+    }
+
+    #[test]
+    fn only_an_old_enough_timestamp_skips_the_wait() {
+        let mut stamp = Stamp {
+            len: 1,
+            // 刚过窗口、但不到余量：秒级精度的文件系统上这可能是一秒内写的。
+            modified: Some(SystemTime::now() - SETTLE_INTERVAL - Duration::from_millis(500)),
+            is_dir: false,
+        };
+        assert!(!untouched_for(stamp, SETTLE_INTERVAL));
+
+        stamp.modified = Some(SystemTime::now() - SETTLE_WINDOW_MAX - MTIME_SLACK);
+        assert!(untouched_for(stamp, SETTLE_INTERVAL));
+
+        // 时间在未来（时钟不一致、exFAT 的本地时间）：不信任。
+        stamp.modified = Some(SystemTime::now() + Duration::from_secs(3600));
+        assert!(!untouched_for(stamp, SETTLE_INTERVAL));
+
+        // 取不到 mtime。
+        stamp.modified = None;
+        assert!(!untouched_for(stamp, SETTLE_INTERVAL));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_untouched_path_someone_still_writes_is_not_stable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("edited.jpg");
+        let mut writer = fs::File::create(&path).unwrap();
+        writer.write_all(b"new content").unwrap();
+        writer.flush().unwrap();
+        modified_ago(&path, Duration::from_secs(3600));
+
+        // 时间戳很旧，但写的人开着句柄：时间戳可能只是还没更新。
+        let settled = wait_stable(
+            std::slice::from_ref(&path),
+            SETTLE_INTERVAL,
+            SETTLE_MAX_WAIT,
+        );
+        assert!(settled.is_unstable(&path));
+        assert!(!settled.stamps.contains_key(&path));
+
+        drop(writer);
+        let settled = wait_stable(
+            std::slice::from_ref(&path),
+            SETTLE_INTERVAL,
+            SETTLE_MAX_WAIT,
+        );
+        assert!(settled.stamps.contains_key(&path));
     }
 
     #[test]
