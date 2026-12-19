@@ -41,6 +41,7 @@ use crate::db::photo as photo_db;
 use crate::db::photo::NewPhoto;
 use crate::error::AppError;
 use crate::metadata::{exif as exif_meta, hasher};
+use crate::scanner::sync::photo_record;
 use crate::scanner::{differ, walker::FileWalker};
 use crate::state::{AppState, DbPool, ScanGuard, ScanStatus};
 use crate::thumbnail::pipeline;
@@ -497,47 +498,24 @@ pub fn run_scan(
         let to_update = diff.to_update;
 
         // ── 新文件：并行提取 EXIF + 批量 INSERT ──
+        // 行的字段由 scanner::sync::photo_record 构造，与 watcher 的同步走同一个定义。
         let new_photos: Vec<NewPhoto> = to_add
             .par_iter()
             .filter_map(|entry| {
-                let file_path = entry.path.to_string_lossy().to_string();
                 let mut exif = exif_meta::extract(&entry.path).unwrap_or_default();
                 exif_meta::enrich_dimensions(&mut exif, &entry.path);
                 // 哈希失败时留空：pipeline 会跳过空 hash，后续扫描/监听
                 // 还能重新计算。绝不能伪造随机 UUID —— 那会生成永远无法
                 // 命中、也无法清理的缩略图键，并破坏内容去重。
                 let hash = hasher::hash_file(&entry.path).unwrap_or_default();
-                let ext = entry
-                    .path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("unknown");
-                let created_at = exif
-                    .created_at
-                    .unwrap_or_else(|| entry.modified_at.format("%Y-%m-%dT%H:%M:%SZ").to_string());
-                Some(NewPhoto {
-                    file_path,
-                    file_name: entry.file_name.clone(),
-                    file_size: entry.file_size as i64,
-                    file_hash: hash,
-                    width: exif.width.unwrap_or(0) as i32,
-                    height: exif.height.unwrap_or(0) as i32,
-                    orientation: exif.orientation,
-                    format: exif_meta::normalize_format(ext).to_string(),
-                    created_at,
-                    modified_at: entry.modified_at.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-                    folder_path: path.clone(),
-                    gps_lat: exif.gps_lat,
-                    gps_lng: exif.gps_lng,
-                    camera_make: exif.camera_make,
-                    camera_model: exif.camera_model,
-                    lens_model: exif.lens_model,
-                    focal_length: exif.focal_length,
-                    aperture: exif.aperture,
-                    shutter_speed: exif.shutter_speed,
-                    iso: exif.iso,
-                    exposure_comp: exif.exposure_comp,
-                })
+                Some(photo_record(
+                    &entry.path,
+                    entry.file_size,
+                    entry.modified_at,
+                    &exif,
+                    hash,
+                    path.clone(),
+                ))
             })
             .collect();
 
@@ -598,6 +576,8 @@ pub fn run_scan(
         }
 
         // F-06：to_update 并行 EXIF 提取（rayon），单次 pool.get() 批量 UPDATE
+        // 闭包里的 `path` 是单个文件的路径；归属的监听根是外层的扫描根。
+        let scan_root = path.clone();
         let outcomes: Vec<UpdatedFile> = to_update
             .par_iter()
             .filter_map(|entry| {
@@ -634,34 +614,14 @@ pub fn run_scan(
 
                 let mut exif = exif_meta::extract(&entry.path).unwrap_or_default();
                 exif_meta::enrich_dimensions(&mut exif, &entry.path);
-                let ext = entry
-                    .path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("unknown");
-                Some(UpdatedFile::Metadata(Box::new(NewPhoto {
-                    file_path: path.clone(),
-                    file_name: entry.file_name.clone(),
-                    file_size: entry.file_size as i64,
+                Some(UpdatedFile::Metadata(Box::new(photo_record(
+                    &entry.path,
+                    entry.file_size,
+                    entry.modified_at,
+                    &exif,
                     file_hash,
-                    width: exif.width.unwrap_or(0) as i32,
-                    height: exif.height.unwrap_or(0) as i32,
-                    orientation: exif.orientation,
-                    format: exif_meta::normalize_format(ext).to_string(),
-                    created_at: exif.created_at.unwrap_or_else(|| modified_at.clone()),
-                    modified_at,
-                    folder_path: path.clone(),
-                    gps_lat: exif.gps_lat,
-                    gps_lng: exif.gps_lng,
-                    camera_make: exif.camera_make,
-                    camera_model: exif.camera_model,
-                    lens_model: exif.lens_model,
-                    focal_length: exif.focal_length,
-                    aperture: exif.aperture,
-                    shutter_speed: exif.shutter_speed,
-                    iso: exif.iso,
-                    exposure_comp: exif.exposure_comp,
-                })))
+                    scan_root.clone(),
+                ))))
             })
             .collect();
 
@@ -1054,6 +1014,19 @@ mod tests {
                 )
                 .ok()
         }
+
+        /// 一行归属的监听根（folder_path）。
+        fn row_folder(&self, file_path: &str) -> String {
+            self.pool
+                .get()
+                .unwrap()
+                .query_row(
+                    "SELECT folder_path FROM photos WHERE file_path = ?1",
+                    [file_path],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        }
     }
 
     #[test]
@@ -1172,6 +1145,30 @@ mod tests {
         assert_eq!(h.row(&nested), Some((true, None)));
         assert_eq!(h.sink.changes.lock().unwrap().len(), 1);
         assert_eq!(h.outcomes().len(), 2);
+    }
+
+    #[test]
+    fn rows_always_belong_to_the_scan_root() {
+        let h = Harness::new();
+        let a = h.write("sub/a.jpg", b"first");
+
+        let first = h.scan();
+        assert_eq!(first.total_new, 1);
+        assert_eq!(h.row_folder(&a), h.root_text());
+
+        // 内容变化后更新元数据：归属仍是扫描根，不是文件自己的路径。
+        std::fs::write(&a, b"second, longer").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&a)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        let second = h.scan();
+        assert_eq!(second.total_updated, 1);
+        assert_eq!(h.row_folder(&a), h.root_text());
+        assert_eq!(h.sink.last_change().modified, std::slice::from_ref(&a));
     }
 }
 
