@@ -14,6 +14,7 @@
 //   - 对 HEIC/RAW 等大文件，写入完成事件可能延迟，debounce 时间适当延长
 
 use crate::error::Result;
+use notify::event::{ModifyKind, RenameMode};
 use notify::{RecommendedWatcher, RecursiveMode};
 use notify_debouncer_full::{new_debouncer, DebounceEventResult, Debouncer, RecommendedCache};
 use std::path::PathBuf;
@@ -62,51 +63,61 @@ pub fn create_watcher(debounce_ms: u64) -> Result<(FsWatcher, mpsc::Receiver<Vec
     Ok((debouncer, rx))
 }
 
-/// 把 notify 事件映射为内部变更（过滤非图片文件）。
-fn map_event(event: &notify::Event) -> Vec<FsChange> {
-    let paths: Vec<PathBuf> = event
-        .paths
-        .iter()
-        .filter(|p| crate::scanner::is_supported(p))
-        .cloned()
-        .collect();
-    if paths.is_empty() {
-        return Vec::new();
-    }
+/// 一个路径在事件里对应的变化。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hint {
+    Created,
+    Modified,
+    Removed,
+}
 
-    match event.kind {
-        notify::EventKind::Create(_) => vec![FsChange::Created(paths[0].clone())],
-        // 重命名：旧路径要标记缺失，新路径要重新索引。
-        // 只处理第一个路径会让改名后的照片永久留在旧路径上。
-        notify::EventKind::Modify(notify::event::ModifyKind::Name(
-            notify::event::RenameMode::Both,
-        )) => {
-            let mut changes = Vec::with_capacity(2);
-            if let Some(from) = paths.first() {
-                changes.push(FsChange::Removed(from.clone()));
-            }
-            if let Some(to) = paths.get(1) {
-                changes.push(FsChange::Created(to.clone()));
-            }
-            changes
-        }
-        notify::EventKind::Modify(notify::event::ModifyKind::Name(
-            notify::event::RenameMode::From,
-        )) => vec![FsChange::Removed(paths[0].clone())],
-        notify::EventKind::Modify(notify::event::ModifyKind::Name(
-            notify::event::RenameMode::To,
-        )) => vec![FsChange::Created(paths[0].clone())],
-        // 无法判断方向时只刷新元数据，避免误删有效记录。
-        notify::EventKind::Modify(notify::event::ModifyKind::Name(_)) => {
-            vec![FsChange::Modified(paths[0].clone())]
-        }
-        notify::EventKind::Modify(notify::event::ModifyKind::Data(_))
-        | notify::EventKind::Modify(notify::event::ModifyKind::Metadata(_)) => {
-            vec![FsChange::Modified(paths[0].clone())]
-        }
-        notify::EventKind::Remove(_) => vec![FsChange::Removed(paths[0].clone())],
+/// 把 notify 事件映射为路径提示：事件里的每个路径各出一条，顺序与事件一致。
+/// 不是图片格式的路径不出提示。
+///
+/// 先按位置映射、再按格式过滤。重命名事件的 paths 是 `[旧路径, 新路径]`；
+/// 如果先过滤再配对，`x.part → x.jpg` 会变成对 `x.jpg` 的 Removed，
+/// 编辑器“写临时文件再改名覆盖已索引的照片”也是这种情况。
+///
+/// 所有“修改”类事件一律当作 Modified：Windows 后端对内容和属性修改只发
+/// `Modify(Any)`（notify `src/windows.rs`），区分不出数据和属性变化；
+/// 漏掉它，已入库文件的原地修改在 Windows 上就完全不可见。
+fn map_event(event: &notify::Event) -> Vec<FsChange> {
+    let per_path = |hint: Hint| event.paths.iter().map(move |_| hint).collect::<Vec<Hint>>();
+    let hints: Vec<Hint> = match &event.kind {
+        notify::EventKind::Create(_) => per_path(Hint::Created),
+        // 重命名：旧路径要确认消失，新路径要（重新）索引。
+        notify::EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => event
+            .paths
+            .iter()
+            .enumerate()
+            .map(|(index, _)| {
+                if index == 0 {
+                    Hint::Removed
+                } else {
+                    Hint::Created
+                }
+            })
+            .collect(),
+        notify::EventKind::Modify(ModifyKind::Name(RenameMode::From)) => per_path(Hint::Removed),
+        notify::EventKind::Modify(ModifyKind::Name(RenameMode::To)) => per_path(Hint::Created),
+        // 数据 / 属性修改、Windows 的 Any，以及方向不明的 Name(Any)：按位置重新核对。
+        notify::EventKind::Modify(_) => per_path(Hint::Modified),
+        notify::EventKind::Remove(_) => per_path(Hint::Removed),
+        // 分不出类型的变化同样只说明“这个路径可能变了”。
+        notify::EventKind::Any => per_path(Hint::Modified),
         _ => Vec::new(),
-    }
+    };
+
+    hints
+        .into_iter()
+        .zip(event.paths.iter())
+        .filter(|(_, path)| crate::scanner::is_supported(path))
+        .map(|(hint, path)| match hint {
+            Hint::Created => FsChange::Created(path.clone()),
+            Hint::Modified => FsChange::Modified(path.clone()),
+            Hint::Removed => FsChange::Removed(path.clone()),
+        })
+        .collect()
 }
 
 /// 开始监听一个文件夹（递归）
@@ -130,7 +141,7 @@ pub fn unwatch_folder(watcher: &mut FsWatcher, path: &PathBuf) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notify::event::{ModifyKind, RenameMode};
+    use notify::event::CreateKind;
     use notify::{Event, EventKind};
 
     fn event(kind: EventKind, paths: &[&str]) -> Event {
@@ -141,6 +152,21 @@ mod tests {
         }
     }
 
+    /// 每条提示的“种类:路径”，路径里的分隔符统一成 `/` 便于比较。
+    fn names(changes: &[FsChange]) -> Vec<String> {
+        changes
+            .iter()
+            .map(|change| {
+                let (kind, path) = match change {
+                    FsChange::Created(path) => ("C", path),
+                    FsChange::Modified(path) => ("M", path),
+                    FsChange::Removed(path) => ("R", path),
+                };
+                format!("{kind}:{}", path.to_string_lossy().replace('\\', "/"))
+            })
+            .collect()
+    }
+
     #[test]
     fn rename_both_emits_removed_then_created() {
         let changes = map_event(&event(
@@ -148,8 +174,7 @@ mod tests {
             &["/photos/old.jpg", "/photos/new.jpg"],
         ));
 
-        assert!(matches!(&changes[0], FsChange::Removed(p) if p.ends_with("old.jpg")));
-        assert!(matches!(&changes[1], FsChange::Created(p) if p.ends_with("new.jpg")));
+        assert_eq!(names(&changes), ["R:/photos/old.jpg", "C:/photos/new.jpg"]);
     }
 
     #[test]
@@ -170,9 +195,80 @@ mod tests {
     #[test]
     fn non_image_events_are_filtered() {
         let changes = map_event(&event(
-            EventKind::Create(notify::event::CreateKind::File),
+            EventKind::Create(CreateKind::File),
             &["/photos/notes.txt"],
         ));
+        assert!(changes.is_empty());
+    }
+
+    #[test]
+    fn temp_file_renamed_over_indexed_photo_targets_the_photo() {
+        // 编辑器保存：IMG.jpg.savetmp → IMG.jpg。旧路径不是图片格式，
+        // 过滤之后剩下的仍然是对新路径的 Created，而不是对它的 Removed。
+        let changes = map_event(&event(
+            EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+            &["/photos/IMG_001.jpg.savetmp", "/photos/IMG_001.jpg"],
+        ));
+        assert_eq!(names(&changes), ["C:/photos/IMG_001.jpg"]);
+    }
+
+    #[test]
+    fn partial_download_renamed_to_jpg_is_indexed() {
+        // 相机 / 下载工具：x.part → x.jpg。
+        let changes = map_event(&event(
+            EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+            &["/photos/x.part", "/photos/x.jpg"],
+        ));
+        assert_eq!(names(&changes), ["C:/photos/x.jpg"]);
+    }
+
+    #[test]
+    fn photo_renamed_to_non_image_is_removed() {
+        // 反过来：IMG.jpg → IMG.jpg.deleted。
+        let changes = map_event(&event(
+            EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+            &["/photos/IMG_001.jpg", "/photos/IMG_001.jpg.deleted"],
+        ));
+        assert_eq!(names(&changes), ["R:/photos/IMG_001.jpg"]);
+    }
+
+    #[test]
+    fn windows_modify_any_is_a_modification() {
+        // notify 的 Windows 后端对内容和属性修改只发 Modify(Any)。
+        let changes = map_event(&event(
+            EventKind::Modify(ModifyKind::Any),
+            &["/photos/IMG_001.jpg"],
+        ));
+        assert_eq!(names(&changes), ["M:/photos/IMG_001.jpg"]);
+    }
+
+    #[test]
+    fn direction_unknown_rename_refreshes_metadata() {
+        let changes = map_event(&event(
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+            &["/photos/IMG_001.jpg"],
+        ));
+        assert_eq!(names(&changes), ["M:/photos/IMG_001.jpg"]);
+    }
+
+    #[test]
+    fn untyped_change_refreshes_the_path() {
+        let changes = map_event(&event(EventKind::Any, &["/photos/IMG_001.jpg"]));
+        assert_eq!(names(&changes), ["M:/photos/IMG_001.jpg"]);
+    }
+
+    #[test]
+    fn every_path_in_an_event_is_mapped() {
+        let changes = map_event(&event(
+            EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Any)),
+            &["/photos/a.jpg", "/photos/b.png", "/photos/c.txt"],
+        ));
+        assert_eq!(names(&changes), ["M:/photos/a.jpg", "M:/photos/b.png"]);
+    }
+
+    #[test]
+    fn meta_events_produce_no_hints() {
+        let changes = map_event(&event(EventKind::Other, &["/photos/IMG_001.jpg"]));
         assert!(changes.is_empty());
     }
 }
