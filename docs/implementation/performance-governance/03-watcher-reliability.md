@@ -89,16 +89,24 @@ notify 在事件线程上做两件事：**先**挂起下一个请求，**再**�
 
 ## 4. 实测
 
-完整数字与运行条件见 `07-performance-results/`。要点（Windows；同一台机器）：
+完整数字与运行条件见 `07-performance-results/bb2be9a.md`。下表是两个二进制（bench profile）在
+同一台 Windows 机器上按场景交替运行的结果：
 
-| 场景 | 基线 `af1fc49` | 修复后 |
+| 场景 | 基线 `af1fc49` | 修复后 `bb2be9a` |
 |---|---|---|
-| watch-register，10 009 个文件 | 3.03 s（bench profile） | 毫秒级，与文件数无关 |
-| watch-modify 500 | 0 / 500，哈希不更新 | 500 / 500 |
-| watch-saveas 500 | 0 / 500 | 500 / 500 |
-| watch-overflow，8 线程写入 | 51.8%，300 s 内不收敛 | 100% |
-| watch-slowwrite，5 × 200 MB | 5 / 5 落库为半截状态 | 0 / 5 过期 |
-| watch-treein，整棵树移入 | 不支持（没有事件） | 100% |
+| watch-register，10 009 个文件 | 2.12 s | **1.5 ms**，与文件数无关 |
+| watch-modify 500 | 0 / 500，哈希不更新，30 s 内不收敛 | 500 / 500，1.1 s 收敛 |
+| watch-saveas 500 | 0 / 500，30 s 内不收敛 | 500 / 500，1.2 s 收敛 |
+| watch-rename 500 | 56% / 72%，60 s 内不收敛 | 100%，2.1 s 收敛 |
+| watch-delete 500 | 500 / 500 | 500 / 500（0.73 → 0.84 s） |
+| watch-overflow，8 线程写入 10 000 个文件 | 49.5%，300 s 内不收敛 | **97.2%**，300 s 内仍有 278 个未入库 |
+| watch-burst，1 线程写入 3 000 个文件 | 100%，3.35 s 收敛 | 100%，**7.08 s 收敛（变慢）** |
+| watch-slowwrite，5 × 200 MB | 5 / 5 落库为半截状态 | 0 / 5 过期，6.4 s 收敛 |
+| watch-treein，整棵树移入 3 000 个文件 | 没有这个场景（不产生提示） | 100%，3.1 s 收敛 |
+
+没有做到的两项：overflow 没有在 300 s 内收敛，burst 的收敛时间翻倍。两者的共同点是消费线程
+对每个路径的核实是串行的（overflow 里平均 32 个路径/秒）；单次核实慢在哪一步还没有单独测量，
+处理办法见 `07-performance-results/bb2be9a.md` 的“回退与不足”。
 
 归因实验（dev profile，只改一处：是否带文件 id 缓存，同一场景前后各一次）：
 
