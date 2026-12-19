@@ -1,6 +1,7 @@
 // src-tauri/src/scanner/mod.rs
 pub mod differ;
 pub mod settle;
+pub mod sync;
 pub mod walker;
 pub mod watcher;
 
