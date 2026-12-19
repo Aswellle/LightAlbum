@@ -31,17 +31,21 @@ notify（Windows：ReadDirectoryChangesW，16 KB 缓冲）
   一组 = 通道里已经等着的全部提示 + 到期的重试；同一个路径只留最后一条
   ├─ Removed：路径确实不在 → confirm_removed；其实还在 → 当作存在的路径处理
   ├─ 存在：目录 → 请求对它所在的监听根对账（整棵树移入时里面的文件没有事件）
-  │        图片 → wait_stable → sync_present（与库里的行比对）
+  │        图片 → wait_stable（整组一起等）→ 确认归属的监听根
+  │               → 读取预算里并行打开、读取（每个路径一个读取槽位，结果按提示顺序）
+  │               → 消费线程上逐个 apply_present（与库里的行比对、落库）
   │        其它文件 → 忽略
   ├─ 不存在：confirm_removed（一行，或者一个目录之下全部可见的行）
   └─ 这一轮处理不了（还在写、读不了、数据库出错）→ 重试队列
        1 s 起逐次翻倍到 30 s；按路径去重，容量 10 000；新提示到达时旧的重试作废；
        放不下的转成对账
   一组结束：OCR 入队、revision + 1、发一次 library:changed
+  各阶段用时累计在 ConsumerStats（分类 / 等稳定 / 打开 / 读取 / 写库 / 确认消失）
 
 对账（Reconciler）
   单独线程，同一时刻只有一个；两次开始之间至少 30 s；范围取请求的并集
   离线的监听根跳过并保留请求；消费线程退出时取消（扫描在当前批次之后停下）
+  对账的扫描与消费线程的读取共用同一份读取预算
 ```
 
 涉及的文件：
@@ -49,9 +53,11 @@ notify（Windows：ReadDirectoryChangesW，16 KB 缓冲）
 | 文件 | 职责 |
 |---|---|
 | `scanner/watcher.rs` | 创建 debouncer；把 notify 事件翻译成提示；`WatchIngress`（有界入口 + 对账请求） |
-| `scanner/consumer.rs` | 消费循环、重试队列、对账调度 |
-| `scanner/settle.rs` | 稳定性检测：`wait_stable`、`is_gone`、`is_held_open_for_write` |
-| `scanner/sync.rs` | 单个路径与磁盘的核对：`sync_present`、`confirm_removed`、共用的读取步骤 `read_stable` |
+| `scanner/consumer.rs` | 消费循环、重试队列、对账调度、各阶段计时（`ConsumerStats`） |
+| `scanner/settle.rs` | 稳定性检测：`wait_stable`（只看大小与时间戳）、`is_gone` |
+| `scanner/source.rs` | 读一个源文件：只打开一个句柄，Windows 上以拒绝写入的共享方式打开（02 §1.3） |
+| `scanner/budget.rs` | 读取预算：专用线程池 + 读取槽位 |
+| `scanner/sync.rs` | 单个路径与磁盘的核对：`read_present`、`apply_present`、`sync_present`、`confirm_removed`，共用的读取步骤 |
 | `state.rs` | `start_watcher` / `stop_watcher`：创建、接线、停止 |
 
 ## 3. 逐项修复
@@ -62,7 +68,8 @@ notify（Windows：ReadDirectoryChangesW，16 KB 缓冲）
 | LA-PERF-002 | 先按扩展名过滤再按位置配对，`x.part → x.jpg` 变成 `Removed(x.jpg)`；一个事件只取第一个路径 | 先按位置确定每个路径的提示、再过滤；事件里的每个路径都出提示 | `3329d5a` |
 | LA-PERF-007 | debouncer 的文件 id 缓存在 `watch()` 时遍历整棵树、逐个打开文件；每个 Create 事件再打开一次，都发生在 notify 的事件线程上 | 改用 `NoCache`。重命名不再配对：新旧路径各出一条提示，消费端分别核对 | `c1e670f` |
 | LA-PERF-005 | `Created` 命中已索引路径时直接跳过，内容被替换也不更新 | 提示一律走 `sync_present` 与磁盘比对 | `3e64d59`、`e32c9de` |
-| LA-PERF-037 | 文件还在写就读，落库的是中途的大小和前缀哈希 | 读取前等文件稳定，读完再 `stat` 比对，有人开着写句柄就不算数 | `d6fe5eb`、`e0765ea`、`e32c9de` |
+| LA-PERF-037 | 文件还在写就读，落库的是中途的大小和前缀哈希 | 读取前等文件稳定，读完再 `stat` 比对；Windows 上句柄以拒绝写入的共享方式打开，有人开着写就打不开 | `d6fe5eb`、`e0765ea`、`e32c9de`、`fec569c` |
+| — | 消费线程对每个路径的核实一个接一个（stat、打开、读取、写库），8 线程写入时平均 32 个路径/秒；每个文件要打开五次 | 文件读取在读取预算里并行，写库保持单线程按提示顺序；各阶段计时（`ConsumerStats`） | `fec569c`、`6502976` |
 | LA-PERF-003 | 单消费线程直接读；`Modified` 分支持着数据库连接做 I/O | 读取期间不持有数据库连接；处理不了的进重试队列 | `3e64d59`、`e32c9de` |
 | LA-PERF-006 | 每个事件读全表 `watched_folders`；字符串前缀把 `/Photos-Backup` 算进 `/Photos` | `WatchedRoots` 缓存（5 秒刷新），按路径组件匹配 | `3e64d59` |
 | LA-PERF-027 | 删除提示对未索引的路径也推进 revision、发事件 | `confirm_removed` 只对可见的行（或目录之下的行）生效 | `3e64d59` |
