@@ -86,34 +86,46 @@ export function useEventBus(): void {
       }),
 
       // ── scan:completed ────────────────────────────────────
-      listenTyped('scan:completed', ({ folder, totalNew, totalUpdated, durationMs, revision }) => {
-        setScanProgress(null)
-        setIsScanning(false)
+      listenTyped(
+        'scan:completed',
+        ({ folder, totalNew, totalUpdated, durationMs, revision, errors = 0, cancelled = false }) => {
+          setScanProgress(null)
+          setIsScanning(false)
 
-        router.handleEvent({
-          version: 1,
-          type: 'scan:completed',
-          seq: nextSeq(),
-          // 不要在 EventRouter 之前写入 revision，否则它永远看不到
-          // “incoming > latest + 1”的缺口分支。
-          revision: revision ?? 0,
-          emittedAt: Date.now(),
-          payload: { folder, totalNew, totalUpdated, durationMs },
-        })
+          router.handleEvent({
+            version: 1,
+            type: 'scan:completed',
+            seq: nextSeq(),
+            // 不要在 EventRouter 之前写入 revision，否则它永远看不到
+            // “incoming > latest + 1”的缺口分支。
+            revision: revision ?? 0,
+            emittedAt: Date.now(),
+            payload: { folder, totalNew, totalUpdated, durationMs, errors, cancelled },
+          })
 
-        const sec = (durationMs / 1000).toFixed(1)
-        // 扫描是后台任务，完成时间不可控。用户正在看图或刚刚删除照片时，
-        // 不再用 toast 覆盖内容区；扫描结果仍会通过照片列表刷新体现。
-        const previewOpen = usePreviewController.getState().isOpen
-        if (
-          (totalNew > 0 || totalUpdated > 0) &&
-          !previewOpen &&
-          shouldNotifyScanComplete()
-        ) {
-          toast.success(`扫描完成：新增 ${totalNew} 张，更新 ${totalUpdated} 张（用时 ${sec}s）`)
-        }
-        console.info(`[Scan] Completed: ${folder} — new=${totalNew} updated=${totalUpdated}`)
-      }),
+          if (errors > 0) {
+            // 扫描不完整：读不了的位置之下的照片没有被索引，也不会被标记为缺失。
+            console.warn(`[Scan] ${errors} path(s) could not be read in ${folder}`)
+          }
+
+          const sec = (durationMs / 1000).toFixed(1)
+          // 扫描是后台任务，完成时间不可控。用户正在看图或刚刚删除照片时，
+          // 不再用 toast 覆盖内容区；扫描结果仍会通过照片列表刷新体现。
+          const previewOpen = usePreviewController.getState().isOpen
+          if (!previewOpen && shouldNotifyScanComplete()) {
+            const summary = `新增 ${totalNew} 张，更新 ${totalUpdated} 张（用时 ${sec}s）`
+            if (cancelled) {
+              toast.info(`扫描已取消：${summary}`)
+            } else if (errors > 0) {
+              // 不完整的扫描不能报成成功。
+              toast.warning(`扫描完成，${errors} 处无法读取：${summary}`)
+            } else if (totalNew > 0 || totalUpdated > 0) {
+              toast.success(`扫描完成：${summary}`)
+            }
+          }
+          console.info(`[Scan] Completed: ${folder} — new=${totalNew} updated=${totalUpdated}`)
+        },
+      ),
 
       // ── scan:error ────────────────────────────────────────
       listenTyped('scan:error', ({ path, error }) => {
@@ -148,22 +160,31 @@ export function useEventBus(): void {
       }),
 
       // ── library:changed ───────────────────────────────────
-      listenTyped('library:changed', ({ added, modified, removed, revision }) => {
-        console.info(
-          `[Library] Changed — added:${added.length} modified:${modified.length} removed:${removed.length}`,
-        )
-        router.handleEvent({
-          version: 1,
-          type: 'library:changed',
-          seq: nextSeq(),
-          revision: revision ?? 0,
-          emittedAt: Date.now(),
-          payload: { added, modified, removed },
-        })
-        if (removed.length > 0) {
-          console.warn(`[Library] ${removed.length} files removed from disk`)
-        }
-      }),
+      listenTyped(
+        'library:changed',
+        ({ added, modified, removed, revision, addedCount, modifiedCount, removedCount }) => {
+          // 数量以 Rust 侧给出的完整计数为准；变化很多时数组只带前一部分路径。
+          const counts = [
+            addedCount ?? added.length,
+            modifiedCount ?? modified.length,
+            removedCount ?? removed.length,
+          ]
+          console.info(
+            `[Library] Changed — added:${counts[0]} modified:${counts[1]} removed:${counts[2]}`,
+          )
+          router.handleEvent({
+            version: 1,
+            type: 'library:changed',
+            seq: nextSeq(),
+            revision: revision ?? 0,
+            emittedAt: Date.now(),
+            payload: { added, modified, removed, addedCount, modifiedCount, removedCount },
+          })
+          if (counts[2] > 0) {
+            console.warn(`[Library] ${counts[2]} files removed from disk`)
+          }
+        },
+      ),
 
       // ── photo:updated ─────────────────────────────────────
       listenTyped('photo:updated', ({ photoId, fields, patch }) => {

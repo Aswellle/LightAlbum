@@ -1,6 +1,8 @@
 //! 基准与生产代码之间的支撑代码：连接池、事件出口、sidecar 运行时。
 
-use light_album_lib::commands::scan::{ScanProgress, ScanSink};
+use light_album_lib::commands::scan::{
+    completed_payload, library_change_payload, LibraryChange, ScanOutcome, ScanProgress, ScanSink,
+};
 use light_album_lib::thumbnail::pipeline::ThumbnailSink;
 use rusqlite::Connection;
 use std::path::Path;
@@ -140,41 +142,28 @@ impl ScanSink for CountingSink {
         push_sample(&self.count().walk_error_samples, format!("{path}: {error}"));
     }
 
-    fn completed(
-        &self,
-        _folder: &str,
-        _total_new: u64,
-        _total_updated: u64,
-        _duration_ms: u64,
-        _revision: u64,
-    ) {
+    fn completed(&self, outcome: &ScanOutcome, revision: u64) {
+        if let Ok(bytes) = serde_json::to_vec(&completed_payload(outcome, revision)) {
+            self.count()
+                .payload_bytes
+                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        }
         self.count().completed.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn library_changed(
-        &self,
-        added: &[String],
-        modified: &[String],
-        removed: &[String],
-        revision: u64,
-    ) {
-        let payload = serde_json::json!({
-            "added":    added,
-            "modified": modified,
-            "removed":  removed,
-            "revision": revision,
-        });
-        let bytes = serde_json::to_vec(&payload)
+    fn library_changed(&self, change: &LibraryChange, revision: u64) {
+        let bytes = serde_json::to_vec(&library_change_payload(change, revision))
             .map(|b| b.len() as u64)
             .unwrap_or(0);
         let c = self.count();
         c.payload_bytes.fetch_add(bytes, Ordering::Relaxed);
+        // 数量取完整计数：事件里的路径明细有上限，不代表变化总数。
         c.added_paths
-            .fetch_add(added.len() as u64, Ordering::Relaxed);
+            .fetch_add(change.added_total, Ordering::Relaxed);
         c.modified_paths
-            .fetch_add(modified.len() as u64, Ordering::Relaxed);
+            .fetch_add(change.modified_total, Ordering::Relaxed);
         c.removed_paths
-            .fetch_add(removed.len() as u64, Ordering::Relaxed);
+            .fetch_add(change.removed_total, Ordering::Relaxed);
         c.library_changed.fetch_add(1, Ordering::Relaxed);
         c.revisions.store(revision, Ordering::Relaxed);
     }

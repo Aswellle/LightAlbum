@@ -50,6 +50,10 @@ export interface LibraryChangedPayload {
   added: string[]
   modified: string[]
   removed: string[]
+  /** 真实变化数量；变化很多时上面对应的数组只带前一部分路径 */
+  addedCount?: number
+  modifiedCount?: number
+  removedCount?: number
 }
 
 export interface AlbumUpdatedPayload {
@@ -75,6 +79,10 @@ export interface ScanCompletedPayload {
   totalNew: number
   totalUpdated: number
   durationMs: number
+  /** 读取失败的目录或文件数；大于 0 表示这次扫描不完整 */
+  errors?: number
+  /** 扫描被取消：totalNew / totalUpdated 只统计到取消为止 */
+  cancelled?: boolean
 }
 
 export interface RevisionGapPayload {

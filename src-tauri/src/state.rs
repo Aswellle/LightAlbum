@@ -857,7 +857,17 @@ pub fn handle_watch_events(
         if !added_paths.is_empty() || !modified_paths.is_empty() || !removed_paths.is_empty() {
             let revision = revision.fetch_add(1, Ordering::SeqCst) + 1;
             store_revision(&db, revision);
-            sink.library_changed(&added_paths, &modified_paths, &removed_paths, revision);
+            let mut change = crate::commands::scan::LibraryChange::default();
+            for path in added_paths {
+                change.push_added(path);
+            }
+            for path in modified_paths {
+                change.push_modified(path);
+            }
+            for path in removed_paths {
+                change.push_removed(path);
+            }
+            sink.library_changed(&change, revision);
         }
     }
 

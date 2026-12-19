@@ -30,6 +30,12 @@
 //   修复：收集新增/更新/缺失文件的路径字符串，改为数组格式 emit，
 //   与 watcher 路径保持一致，消除双格式分歧。
 //   同时 folders_remove 的 library:changed 也统一为空数组格式。
+//
+// 事件载荷（LibraryChange / ScanOutcome）：
+//   library:changed 的路径明细有上限，首次导入十万张照片不再把 13 MB 的路径
+//   塞进一个事件；真实数量放在 addedCount / modifiedCount / removedCount 里，
+//   前端据此决定局部更新还是整体刷新。scan:completed 带 errors / cancelled，
+//   不完整的扫描不会在前端显示成成功。
 
 use crate::db::photo as photo_db;
 use crate::db::photo::NewPhoto;
@@ -82,6 +88,83 @@ pub struct WatchedFolder {
 }
 
 // ─────────────────────────────────────────────────────────
+//  扫描结果类型
+// ─────────────────────────────────────────────────────────
+
+/// `library:changed` 里路径明细的上限（三类合计）。
+///
+/// 前端收到超过 2000 条路径就整体刷新照片视图，不再逐条解析，所以明细带到这里
+/// 为止就够用；首次导入十万张照片时全部带上约 13 MB。真实数量由 `*_total` 给出。
+pub const LIBRARY_EVENT_PATH_CAP: usize = 2000;
+
+/// 一批图库变化：路径明细有上限，`*_total` 始终是真实数量。
+#[derive(Debug, Default, Clone)]
+pub struct LibraryChange {
+    pub added: Vec<String>,
+    pub modified: Vec<String>,
+    pub removed: Vec<String>,
+    pub added_total: u64,
+    pub modified_total: u64,
+    pub removed_total: u64,
+}
+
+impl LibraryChange {
+    pub fn push_added(&mut self, path: String) {
+        self.added_total += 1;
+        if self.detail_len() < LIBRARY_EVENT_PATH_CAP {
+            self.added.push(path);
+        }
+    }
+
+    pub fn push_modified(&mut self, path: String) {
+        self.modified_total += 1;
+        if self.detail_len() < LIBRARY_EVENT_PATH_CAP {
+            self.modified.push(path);
+        }
+    }
+
+    pub fn push_removed(&mut self, path: String) {
+        self.removed_total += 1;
+        if self.detail_len() < LIBRARY_EVENT_PATH_CAP {
+            self.removed.push(path);
+        }
+    }
+
+    fn detail_len(&self) -> usize {
+        self.added.len() + self.modified.len() + self.removed.len()
+    }
+
+    /// 三类变化的总数。
+    pub fn total(&self) -> u64 {
+        self.added_total + self.modified_total + self.removed_total
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total() == 0
+    }
+
+    /// 明细是否完整（没有被上限截断）。
+    pub fn is_complete(&self) -> bool {
+        self.detail_len() as u64 == self.total()
+    }
+}
+
+/// 一次扫描的收尾信息，即 `scan:completed` 的载荷。
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanOutcome {
+    pub folder: String,
+    pub total_new: u64,
+    pub total_updated: u64,
+    /// 读取失败的目录或文件数。大于 0 表示这次扫描不完整：没读到的目录
+    /// 之下的照片不会被标记为缺失。
+    pub errors: u64,
+    pub duration_ms: u64,
+    /// 扫描被取消：`total_*` 只统计到取消为止。
+    pub cancelled: bool,
+}
+
+// ─────────────────────────────────────────────────────────
 //  扫描事件出口
 // ─────────────────────────────────────────────────────────
 
@@ -92,24 +175,37 @@ pub struct WatchedFolder {
 pub trait ScanSink: Send + Sync {
     fn progress(&self, progress: &ScanProgress);
     fn walk_error(&self, path: &str, error: &str);
-    fn completed(
-        &self,
-        folder: &str,
-        total_new: u64,
-        total_updated: u64,
-        duration_ms: u64,
-        revision: u64,
-    );
-    fn library_changed(
-        &self,
-        added: &[String],
-        modified: &[String],
-        removed: &[String],
-        revision: u64,
-    );
+    fn completed(&self, outcome: &ScanOutcome, revision: u64);
+    fn library_changed(&self, change: &LibraryChange, revision: u64);
 }
 
-/// 把扫描事件转发为 Tauri 事件，载荷字段与此前逐处 `app.emit` 的写法一致。
+/// `scan:completed` 的载荷。
+pub fn completed_payload(outcome: &ScanOutcome, revision: u64) -> serde_json::Value {
+    serde_json::json!({
+        "folder":       outcome.folder,
+        "totalNew":     outcome.total_new,
+        "totalUpdated": outcome.total_updated,
+        "errors":       outcome.errors,
+        "durationMs":   outcome.duration_ms,
+        "cancelled":    outcome.cancelled,
+        "revision":     revision,
+    })
+}
+
+/// `library:changed` 的载荷。`*Count` 是真实数量；对应的数组可能只带了一部分路径。
+pub fn library_change_payload(change: &LibraryChange, revision: u64) -> serde_json::Value {
+    serde_json::json!({
+        "added":        change.added,
+        "modified":     change.modified,
+        "removed":      change.removed,
+        "addedCount":   change.added_total,
+        "modifiedCount": change.modified_total,
+        "removedCount": change.removed_total,
+        "revision":     revision,
+    })
+}
+
+/// 把扫描事件转发为 Tauri 事件。
 pub struct TauriScanSink(pub AppHandle);
 
 impl ScanSink for TauriScanSink {
@@ -127,42 +223,16 @@ impl ScanSink for TauriScanSink {
         );
     }
 
-    fn completed(
-        &self,
-        folder: &str,
-        total_new: u64,
-        total_updated: u64,
-        duration_ms: u64,
-        revision: u64,
-    ) {
-        let _ = self.0.emit(
-            "scan:completed",
-            serde_json::json!({
-                "folder":       folder,
-                "totalNew":     total_new,
-                "totalUpdated": total_updated,
-                "durationMs":   duration_ms,
-                "revision":     revision,
-            }),
-        );
+    fn completed(&self, outcome: &ScanOutcome, revision: u64) {
+        let _ = self
+            .0
+            .emit("scan:completed", completed_payload(outcome, revision));
     }
 
-    fn library_changed(
-        &self,
-        added: &[String],
-        modified: &[String],
-        removed: &[String],
-        revision: u64,
-    ) {
-        let _ = self.0.emit(
-            "library:changed",
-            serde_json::json!({
-                "added":    added,
-                "modified": modified,
-                "removed":  removed,
-                "revision": revision,
-            }),
-        );
+    fn library_changed(&self, change: &LibraryChange, revision: u64) {
+        let _ = self
+            .0
+            .emit("library:changed", library_change_payload(change, revision));
     }
 }
 
@@ -364,9 +434,8 @@ pub fn run_scan(
     let mut total_discovered: u64 = 0;
     let mut last_emit = start; // 初始化为 start，首批 force_emit 判断用
 
-    // Phase-A：收集新增/更新文件路径，用于末尾 library:changed 数组格式 emit
-    let mut added_paths: Vec<String> = Vec::new();
-    let mut modified_paths: Vec<String> = Vec::new();
+    // 本扫描造成的图库变化：明细有上限，数量完整（见 LibraryChange）。
+    let mut change = LibraryChange::default();
 
     // 流式遍历：不再为了精确总数先完整遍历一次目录树。
     // 进度显示「已发现 / 已索引」，扫描结束后再报告最终总数。
@@ -472,9 +541,8 @@ pub fn run_scan(
             };
             total_new += inserted;
             total_indexed += inserted;
-            // Phase-A：收集新增路径
             for p in &new_photos {
-                added_paths.push(p.file_path.clone());
+                change.push_added(p.file_path.clone());
             }
         }
 
@@ -612,12 +680,29 @@ pub fn run_scan(
                 Ok(n) => {
                     total_updated += n as u64;
                     total_indexed += n as u64;
-                    // Phase-A：收集更新路径
                     for p in &updated_photos {
-                        modified_paths.push(p.file_path.clone());
+                        change.push_modified(p.file_path.clone());
                     }
                 }
                 Err(e) => tracing::error!("[Scan] update_metadata_batch error: {e}"),
+            }
+        }
+
+        // OCR：仅为新增 / 内容变化的照片入队（启用时）。按批入队，不必在内存里
+        // 攒下整个扫描的路径；每批入队是幂等的，语义与扫描结束时一次入队相同。
+        if ocr.is_enabled() && !(new_photos.is_empty() && updated_photos.is_empty()) {
+            let paths: Vec<String> = new_photos
+                .iter()
+                .chain(updated_photos.iter())
+                .map(|p| p.file_path.clone())
+                .collect();
+            match db.get() {
+                Ok(conn) => {
+                    if let Err(e) = crate::ocr::queue::enqueue_paths(&conn, &paths) {
+                        tracing::warn!("[Scan] OCR enqueue failed: {e}");
+                    }
+                }
+                Err(e) => tracing::error!("[Scan] DB pool during OCR enqueue: {e}"),
             }
         }
 
@@ -690,38 +775,28 @@ pub fn run_scan(
             vec![]
         }
     };
-    // Phase-A：收集缺失文件的路径（从 DB 查询 file_path），用于数组格式 emit
-    let removed_paths: Vec<String> = if !missing_ids.is_empty() {
+    if !missing_ids.is_empty() {
         tracing::info!(
             "[Scan] {path}: {} files missing from disk",
             missing_ids.len()
         );
         match db.get() {
-            Err(e) => {
-                tracing::error!("[Scan] DB pool during soft-delete: {e}");
-                vec![]
-            }
+            Err(e) => tracing::error!("[Scan] DB pool during soft-delete: {e}"),
             Ok(conn) => {
-                let mut paths: Vec<String> = Vec::with_capacity(missing_ids.len());
                 for id in &missing_ids {
-                    if let Ok(Some(p)) = photo_db::get_by_id(&conn, id) {
-                        paths.push(p.file_path);
-                    }
+                    let Ok(Some(p)) = photo_db::get_by_id(&conn, id) else {
+                        continue;
+                    };
+                    // 不能调用 soft_delete：那会写入 deleted_at，把“文件暂时
+                    // 不可达”当成用户主动删除，30 天后回收站清理会永久删除
+                    // 原文件。mark_missing 保持 deleted_at = NULL，可被重新扫描
+                    // 复活，也不会进入回收站自动清理。
+                    let _ = photo_db::mark_missing(&conn, &p.file_path);
+                    change.push_removed(p.file_path);
                 }
-                // 不能调用 soft_delete：那会写入 deleted_at，把“文件暂时
-                // 不可达”当成用户主动删除，30 天后回收站清理会永久删除
-                // 原文件。mark_missing 保持 deleted_at = NULL，可被重新扫描
-                // 复活，也不会进入回收站自动清理。
-                for missing_path in &paths {
-                    let _ = photo_db::mark_missing(&conn, missing_path);
-                }
-                paths
             }
         }
-    } else {
-        Vec::new()
-    };
-
+    }
     // ── 更新 watched_folders 统计 ──
     if let Ok(conn) = db.get() {
         let photo_count: i64 = conn
@@ -754,37 +829,77 @@ pub fn run_scan(
          errors={total_errors} ({duration_ms}ms)"
     );
 
-    let revision =
-        if !added_paths.is_empty() || !modified_paths.is_empty() || !removed_paths.is_empty() {
-            let next = revision.fetch_add(1, Ordering::SeqCst) + 1;
-            crate::state::store_revision(&db, next);
-            next
-        } else {
-            revision.load(Ordering::SeqCst)
-        };
+    let revision = if change.is_empty() {
+        revision.load(Ordering::SeqCst)
+    } else {
+        let next = revision.fetch_add(1, Ordering::SeqCst) + 1;
+        crate::state::store_revision(&db, next);
+        next
+    };
 
-    sink.completed(&path, total_new, total_updated, duration_ms, revision);
+    let outcome = ScanOutcome {
+        folder: path.clone(),
+        total_new,
+        total_updated,
+        errors: total_errors,
+        duration_ms,
+        cancelled: false,
+    };
+    sink.completed(&outcome, revision);
 
-    // OCR：仅为本次扫描新增/内容变化的照片入队（启用时）。
-    if ocr.is_enabled() && (!added_paths.is_empty() || !modified_paths.is_empty()) {
-        let mut paths = added_paths.clone();
-        paths.extend(modified_paths.iter().cloned());
-        if let Ok(conn) = db.get() {
-            if let Err(e) = crate::ocr::queue::enqueue_paths(&conn, &paths) {
-                tracing::warn!("[Scan] OCR enqueue failed: {e}");
-            }
+    // 没有变化时不发 library:changed：前端对空事件本来也不做任何处理。
+    if !change.is_empty() {
+        sink.library_changed(&change, revision);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{library_change_payload, LibraryChange, LIBRARY_EVENT_PATH_CAP};
+
+    #[test]
+    fn change_keeps_a_bounded_detail_and_exact_counts() {
+        let mut change = LibraryChange::default();
+        for i in 0..(LIBRARY_EVENT_PATH_CAP as u64 + 500) {
+            change.push_added(format!("/photos/added-{i}.jpg"));
         }
+        change.push_removed("/photos/gone.jpg".into());
+
+        // 明细总数不超过上限，三类数量都是真实值。
+        assert_eq!(change.added.len(), LIBRARY_EVENT_PATH_CAP);
+        assert!(change.added_total > LIBRARY_EVENT_PATH_CAP as u64);
+        assert_eq!(change.added_total, LIBRARY_EVENT_PATH_CAP as u64 + 500);
+        assert_eq!(change.removed_total, 1);
+        assert!(change.removed.is_empty());
+        assert!(!change.is_complete());
+        assert!(!change.is_empty());
+
+        let payload = library_change_payload(&change, 7);
+        assert_eq!(payload["addedCount"], change.added_total);
+        assert_eq!(payload["removedCount"], 1);
+        assert_eq!(payload["revision"], 7);
+        let detail: Vec<String> = serde_json::from_value(payload["added"].clone()).unwrap();
+        assert_eq!(detail.len(), LIBRARY_EVENT_PATH_CAP);
     }
 
-    // Phase-A：library:changed 统一使用数组格式（与 watcher 保持一致）
-    // 消除 eventBus.ts 中 `any` workaround 的必要性
-    sink.library_changed(&added_paths, &modified_paths, &removed_paths, revision);
+    #[test]
+    fn small_change_carries_every_path() {
+        let mut change = LibraryChange::default();
+        change.push_added("/photos/a.jpg".into());
+        change.push_modified("/photos/b.jpg".into());
+
+        assert!(change.is_complete());
+        assert_eq!(change.total(), 2);
+        let payload = library_change_payload(&change, 1);
+        assert_eq!(payload["modified"][0], "/photos/b.jpg");
+        assert_eq!(payload["modifiedCount"], 1);
+        assert!(LibraryChange::default().is_empty());
+    }
 }
 
 // ─────────────────────────────────────────────────────────
 //  import_scan_status / folders_list / folders_remove
 // ─────────────────────────────────────────────────────────
-
 /// Return current scan status (whether a scan is in progress).
 ///
 /// Returns `{ isScanning: bool, progress: null }`. Poll from the frontend if
@@ -797,7 +912,6 @@ pub async fn import_scan_status(state: State<'_, AppState>) -> Result<serde_json
         "progress":   null,
     }))
 }
-
 /// List all watched folders ordered by `added_at` ascending.
 ///
 /// Returns `[{ path, addedAt, lastScanAt, photoCount }]`.
@@ -830,7 +944,6 @@ pub async fn folders_list(state: State<'_, AppState>) -> Result<Vec<WatchedFolde
         .collect::<std::result::Result<_, _>>()?;
     Ok(folders)
 }
-
 // Fix: folders_remove 改为扁平参数，与 import_scan 等其他命令保持一致。
 // 原实现使用 params: RemoveFolderParams 结构体参数，Tauri 2 要求
 // 前端调用时传 { params: { path, deletePhotos } }，但前端实际传的是
@@ -853,23 +966,19 @@ pub async fn folders_remove(
     // F-03：先注销 watcher
     let folder_path = PathBuf::from(&path);
     state.unregister_watch(&folder_path);
-
     let conn = state.conn()?;
     conn.execute(
         "DELETE FROM watched_folders WHERE path = ?1",
         rusqlite::params![path],
     )?;
-
     if delete_photos == Some(true) {
         // 私密相册照片不随文件夹移除进入回收站：该操作没有相册令牌，
         // 且回收站到期后会永久删除原文件。
         let affected = crate::db::photo::soft_delete_folder(&conn, &path, false)?;
         tracing::info!("[Folders] Soft-deleted {affected} photos from {path}");
     }
-
     // 文件夹被移除本身也是图库结构变化
     let revision = state.bump_revision();
-
     // Phase-A：空数组格式（与 watcher 保持一致）
     let _ = app.emit(
         "library:changed",
@@ -880,6 +989,5 @@ pub async fn folders_remove(
             "revision": revision,
         }),
     );
-
     Ok(())
 }

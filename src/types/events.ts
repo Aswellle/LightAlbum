@@ -16,6 +16,10 @@ export interface ScanCompletedPayload {
   durationMs: number
   /** 扫描完成后图库数据版本；无变化时与上一个事件相同 */
   revision?: number
+  /** 读取失败的目录或文件数；大于 0 表示这次扫描不完整 */
+  errors?: number
+  /** 扫描被取消：totalNew / totalUpdated 只统计到取消为止 */
+  cancelled?: boolean
 }
 export interface ScanErrorPayload     { path: string; error: string }
 export interface ThumbReadyPayload    { photoId: string; size: 's' | 'm' | 'l' | 'xl' }
@@ -32,6 +36,10 @@ export interface LibraryChangedPayload {
   removed:  string[]
   /** 本批变化后的图库数据版本 */
   revision?: number
+  /** 真实变化数量；变化很多时上面对应的数组只带前一部分路径 */
+  addedCount?: number
+  modifiedCount?: number
+  removedCount?: number
 }
 
 export interface PhotoUpdatedPayload {
