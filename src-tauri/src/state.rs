@@ -569,10 +569,12 @@ impl AppState {
         read_settings_file(&self.data_dir)
     }
 
+    /// 写设置文件：先写同目录下的临时文件并落盘，再原子地换掉旧文件。
     pub fn save_settings(&self, settings: &AppSettings) -> Result<()> {
         let path = self.data_dir.join("settings.json");
         let raw = serde_json::to_string_pretty(settings)?;
-        std::fs::write(&path, raw)?;
+        let temporary = self.data_dir.join("settings.json.tmp");
+        replace_file(&temporary, &path, raw.as_bytes())?;
         Ok(())
     }
 
@@ -860,5 +862,54 @@ impl Default for AppSettings {
             ocr_enabled: false,
             ocr_max_image_side: 2048,
         }
+    }
+}
+
+/// 用 `bytes` 替换 `path` 的内容：先写同目录下的 `temporary`，落盘后再改名过去。
+///
+/// 以前设置是直接往 `settings.json` 里写的：写到一半崩溃或者磁盘满，会留下一个截断
+/// 的 JSON，下次启动解析失败就静默回退成默认设置。同一个卷上的改名是原子的，旧文件
+/// 要么原样留着，要么被完整的新文件换掉。失败时临时文件留着（下次覆盖），旧文件不受
+/// 影响。
+fn replace_file(
+    temporary: &std::path::Path,
+    path: &std::path::Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    let mut file = std::fs::File::create(temporary)?;
+    std::io::Write::write_all(&mut file, bytes)?;
+    // 内容先落盘再改名：否则掉电之后可能名字换过去了，内容还是旧的。
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(temporary, path)
+}
+
+#[cfg(test)]
+mod settings_file_tests {
+    use super::replace_file;
+
+    /// 旧文件被完整的新内容换掉，上次留下的临时文件被复用，最后不留临时文件。
+    #[test]
+    fn a_file_is_replaced_whole_and_no_temporary_file_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let temporary = dir.path().join("settings.json.tmp");
+        std::fs::write(&path, b"{\"old\": true}").unwrap();
+        std::fs::write(&temporary, b"{\"half").unwrap();
+
+        replace_file(&temporary, &path, b"{\"new\": false}").unwrap();
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"new\": false}");
+        assert!(!temporary.exists());
+    }
+
+    /// 目录不存在时返回错误，不创建任何文件。
+    #[test]
+    fn a_missing_directory_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nope");
+
+        assert!(replace_file(&missing.join("a.tmp"), &missing.join("a.json"), b"x").is_err());
+        assert!(!missing.exists());
     }
 }
