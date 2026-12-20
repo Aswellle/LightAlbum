@@ -117,51 +117,103 @@ fn node_modules_of(sharp_dir: &Path) -> PathBuf {
 
 /// 暂存目录里的 sharp 布局是否与源目录一致。
 ///
-/// 比较两边各自的平台包（`@img/sharp-<platform>`）。旧版本（sharp 0.32）的运行时是
+/// 比较两边各自可用的运行时（见 [`runtime_packages`]）。旧版本（sharp 0.32）的运行时是
 /// `build/Release` 加版本化的 `vendor/`，没有平台包，这样的暂存目录必须被判定为过期
 /// 并重拷——否则升级后的用户会一直带着一份新进程加载不了的运行时。
 fn sharp_layout_matches(src: &Path, staged: &Path) -> bool {
-    let packages = platform_packages(src);
-    !packages.is_empty() && packages == platform_packages(staged)
+    let packages = runtime_packages(src);
+    !packages.is_empty() && packages == runtime_packages(staged)
 }
 
-/// `sharp/node_modules/@img/` 下的平台包：每个是 `<包名>/<原生模块文件名>`。
+/// 运行时目录 `sharp/node_modules/@img/` 下，当前平台上加载 sharp 所需的包。
 ///
-/// 一个能用的平台包是 `lib/` 里恰好一个 `.node`，加上至少一个动态库；其余的不算。
-/// 原生模块的文件名带着 sharp 的版本（`sharp-win32-x64-0.35.6.node`），所以它一变，
-/// 布局就被判定为不同。
-fn platform_packages(sharp_dir: &Path) -> Vec<String> {
+/// 每个是 `<平台包>/<原生模块>+<libvips 动态库>`，两项都是相对 `@img/` 的路径，只列出
+/// 缺了就加载不了的那一个文件：
+///
+/// - 原生模块：平台包 `@img/sharp-<platform>` 的 `lib/` 里恰好一个 `.node`。文件名带着
+///   sharp 的版本（`sharp-win32-x64-0.35.6.node`），所以 sharp 升级后这里的结果会变，
+///   旧的暂存目录随之被判定为过期。
+/// - libvips：Windows 上它就在平台包自己的 `lib/` 里（`libvips-42.dll`）；Linux 与 macOS
+///   上平台包里只有 `.node`，动态库在相邻的另一个包 `@img/sharp-libvips-<platform>` 的
+///   `lib/` 里（`libvips-cpp.so.8.18.8` / `libvips-cpp.8.18.8.dylib`）。
+///
+/// 哪一项不满足，那个平台包就不算可用。返回值按包名排序。
+fn runtime_packages(sharp_dir: &Path) -> Vec<String> {
+    runtime_packages_for(sharp_dir, cfg!(windows))
+}
+
+/// [`runtime_packages`]，由调用方说明按哪种布局找 libvips：`windows_layout` 为真时在
+/// 平台包自己的 `lib/` 里找，否则在相邻的 `@img/sharp-libvips-<platform>` 包里找。
+/// 测试用它在任一台机器上覆盖两种平台。
+fn runtime_packages_for(sharp_dir: &Path, windows_layout: bool) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     let Ok(entries) = fs::read_dir(node_modules_of(sharp_dir).join("@img")) else {
         return found;
     };
     for entry in entries.flatten() {
         let package = entry.path();
-        let Some(name) = package.file_name().and_then(|n| n.to_str()) else {
+        let Some(native) = only_file_with(&package.join("lib"), ".node") else {
             continue;
         };
-        let Ok(lib) = fs::read_dir(package.join("lib")) else {
+        let Some(libvips) = libvips_library(&package, windows_layout) else {
             continue;
         };
-        let (mut native, mut shared) = (Vec::new(), 0usize);
-        for file in lib.flatten() {
-            let file_name = file.file_name();
-            let file_name = file_name.to_string_lossy();
-            if file_name.ends_with(".node") {
-                native.push(file_name.into_owned());
-            } else if [".dll", ".so", ".dylib"]
-                .iter()
-                .any(|ext| file_name.ends_with(ext))
-            {
-                shared += 1;
-            }
-        }
-        if let ([native_name], 1..) = (native.as_slice(), shared) {
-            found.push(format!("{name}/{native_name}"));
-        }
+        found.push(format!(
+            "{}/{}+{}",
+            package_file_name(&package),
+            native,
+            libvips
+        ));
     }
     found.sort();
     found
+}
+
+/// 目录的最后一项名字；读不出来时为 `None`。
+fn package_file_name(package: &Path) -> String {
+    package
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// `dir` 里恰好一个以 `suffix` 结尾的文件时，返回它的文件名。
+fn only_file_with(dir: &Path, suffix: &str) -> Option<String> {
+    let mut matches = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|file| file.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(suffix));
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+/// `dir` 里第一个动态库（`.dll`、`.so`、`.dylib`，可以带版本号）的文件名。
+fn first_library_in(dir: &Path) -> Option<String> {
+    fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|file| file.file_name().to_string_lossy().into_owned())
+        .find(|name| {
+            [".dll", ".so", ".dylib"]
+                .iter()
+                .any(|ext| name.ends_with(ext) || name.contains(&format!("{ext}.")))
+        })
+}
+
+/// 平台包所需的 libvips 动态库，写成相对 `@img/` 的路径；找不到时为 `None`。
+///
+/// Windows 布局：与 `.node` 同在平台包的 `lib/` 里。其它平台：相邻的
+/// `@img/sharp-libvips-<platform>/lib/`，`.node` 按自带的搜索路径找到它，所以两个包
+/// 必须并排放着。
+fn libvips_library(package: &Path, windows_layout: bool) -> Option<String> {
+    let name = package_file_name(package);
+    if windows_layout {
+        return first_library_in(&package.join("lib")).map(|file| format!("{name}/lib/{file}"));
+    }
+    let libvips = format!("sharp-libvips-{}", name.strip_prefix("sharp-")?);
+    first_library_in(&package.with_file_name(&libvips).join("lib"))
+        .map(|file| format!("{libvips}/lib/{file}"))
 }
 
 /// 递归复制目录（sharp/node_modules/@img/sharp-<platform>/ 是多层目录）。
@@ -452,7 +504,7 @@ impl SidecarHandle {
     fn resolve_runtime(&self, bin_path: &Path) -> Result<Runtime> {
         let bin_dir = bin_path.parent().unwrap_or_else(|| Path::new("."));
         let beside = bin_dir.join(RUNTIME_DIR);
-        if !platform_packages(&beside).is_empty() {
+        if !runtime_packages(&beside).is_empty() {
             return Ok(Runtime {
                 bin: bin_path.to_path_buf(),
                 sharp_dir: beside,
@@ -469,7 +521,7 @@ impl SidecarHandle {
 
         let Some(sharp_src) = candidates
             .into_iter()
-            .find(|path| !platform_packages(path).is_empty())
+            .find(|path| !runtime_packages(path).is_empty())
         else {
             return Err(AppError::Sidecar(format!(
                 "Sharp runtime not found next to {} or in the app resources. \
@@ -810,7 +862,12 @@ mod tests {
         );
     }
 
-    /// 在 `dir` 里造一个能用的平台包：`lib/` 里一个 `.node` 加一个动态库。
+    /// 在 `dir` 里造一个在两种平台上都算可用的运行时：
+    ///
+    /// - `@img/<package>/lib/<native>`，旁边再放一个 `libvips.dll`（Windows 布局）；
+    /// - `@img/sharp-libvips-<platform>/lib/libvips-cpp.so.8.18.8`（其它平台）。
+    ///
+    /// `package` 形如 `sharp-win32-x64`。
     fn make_platform_package(dir: &Path, package: &str, native: &str) -> PathBuf {
         let lib = dir
             .join("node_modules")
@@ -819,15 +876,23 @@ mod tests {
             .join("lib");
         fs::create_dir_all(&lib).unwrap();
         fs::write(lib.join(native), b"node").unwrap();
-        fs::write(
-            lib.join(if cfg!(windows) {
-                "libvips.dll"
-            } else {
-                "libvips.so"
-            }),
-            b"lib",
-        )
-        .unwrap();
+        fs::write(lib.join("libvips.dll"), b"dll").unwrap();
+        make_libvips_package(dir, package);
+        lib
+    }
+
+    /// 造 Linux / macOS 布局里的 libvips 包：`@img/sharp-libvips-<platform>/lib/`。
+    fn make_libvips_package(dir: &Path, platform_package: &str) -> PathBuf {
+        let lib = dir
+            .join("node_modules")
+            .join("@img")
+            .join(format!(
+                "sharp-libvips-{}",
+                platform_package.strip_prefix("sharp-").unwrap()
+            ))
+            .join("lib");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(lib.join("libvips-cpp.so.8.18.8"), b"so").unwrap();
         lib
     }
 
@@ -837,7 +902,7 @@ mod tests {
         let sharp_dir = root.path().join("sharp");
 
         // 什么都没有。
-        assert!(platform_packages(&sharp_dir).is_empty());
+        assert!(runtime_packages(&sharp_dir).is_empty());
 
         // 旧版本（sharp 0.32）的布局：build/Release 与 vendor/，没有平台包。
         fs::create_dir_all(sharp_dir.join("build/Release")).unwrap();
@@ -848,36 +913,36 @@ mod tests {
             b"so",
         )
         .unwrap();
-        assert!(platform_packages(&sharp_dir).is_empty());
+        assert!(runtime_packages(&sharp_dir).is_empty());
 
-        // 有 .node 没有动态库：加载时会缺依赖。
-        let lib = make_platform_package(&sharp_dir, "sharp-fake", "sharp-fake-0.35.6.node");
-        fs::remove_file(lib.join(if cfg!(windows) {
-            "libvips.dll"
-        } else {
-            "libvips.so"
-        }))
-        .unwrap();
-        assert!(platform_packages(&sharp_dir).is_empty());
-
-        // 两个 .node：不知道该加载哪一个。
-        fs::write(
-            lib.join(if cfg!(windows) {
-                "libvips.dll"
+        // 两种布局下，libvips 各在自己的位置才可用；缺了就加载不了。
+        for windows_layout in [true, false] {
+            let dir = root
+                .path()
+                .join(if windows_layout { "win" } else { "unix" });
+            let lib = make_platform_package(&dir, "sharp-win32-x64", "sharp-win32-x64-0.35.6.node");
+            let libvips = make_libvips_package(&dir, "sharp-win32-x64");
+            let expected = if windows_layout {
+                "sharp-win32-x64/sharp-win32-x64-0.35.6.node+sharp-win32-x64/lib/libvips.dll"
             } else {
-                "libvips.so"
-            }),
-            b"lib",
-        )
-        .unwrap();
-        fs::write(lib.join("sharp-fake-0.35.7.node"), b"node").unwrap();
-        assert!(platform_packages(&sharp_dir).is_empty());
-        fs::remove_file(lib.join("sharp-fake-0.35.7.node")).unwrap();
+                "sharp-win32-x64/sharp-win32-x64-0.35.6.node+sharp-libvips-win32-x64/lib/libvips-cpp.so.8.18.8"
+            };
+            assert_eq!(runtime_packages_for(&dir, windows_layout), [expected]);
 
-        assert_eq!(
-            platform_packages(&sharp_dir),
-            ["sharp-fake/sharp-fake-0.35.6.node"]
-        );
+            // 去掉这个布局下的 libvips：不可用。另一个布局的 libvips 还在，但不算数。
+            if windows_layout {
+                fs::remove_file(lib.join("libvips.dll")).unwrap();
+            } else {
+                fs::remove_file(libvips.join("libvips-cpp.so.8.18.8")).unwrap();
+            }
+            assert!(runtime_packages_for(&dir, windows_layout).is_empty());
+
+            // 两个 .node：不知道该加载哪一个。
+            fs::write(lib.join("sharp-win32-x64-0.35.7.node"), b"node").unwrap();
+            fs::write(lib.join("libvips.dll"), b"dll").unwrap();
+            fs::write(libvips.join("libvips-cpp.so.8.18.8"), b"so").unwrap();
+            assert!(runtime_packages_for(&dir, windows_layout).is_empty());
+        }
     }
 
     #[test]

@@ -29,12 +29,21 @@
 //            包名在运行时按平台拼出来，pkg 的静态分析跟不到；pkg 打包后的进程
 //            也只从内嵌文件系统加载模块，不会去可执行文件旁边的 node_modules 找。
 //            所以：
-//              1. pkg 只打包 JS。@img/sharp-<platform> 整个包复制到可执行文件
-//                 旁边的 node_modules/@img/ 下，随应用一起分发；
+//              1. pkg 只打包 JS。原生包复制到可执行文件旁边的 sharp/node_modules/@img/
+//                 下，随应用一起分发；
 //              2. Rust 侧启动 sidecar 时把 NODE_PATH 指向那个 node_modules，
 //                 pkg 的 bootstrap 会把 NODE_PATH 当作磁盘路径（已实测）。
-//            三个平台的做法完全一样，不再有「Windows 的 dll 在 build/Release 旁边、
-//            Unix 的 .so 在 vendor/<vips>/<plat>/lib 里」这种分叉。
+//
+//            原生包在各个平台上不是同一种结构：
+//              - Windows：@img/sharp-win32-x64 一个包就够，lib/ 里是 .node 和
+//                libvips-42.dll、libvips-cpp-*.dll；
+//              - Linux / macOS：@img/sharp-<platform> 的 lib/ 里**只有 .node**。
+//                libvips 在另一个包 @img/sharp-libvips-<platform> 的 lib/ 里
+//                （libvips-cpp.so.8.18.8 / libvips-cpp.8.18.8.dylib）。.node 自带几条
+//                相对于它自己所在目录的动态库搜索路径，只要两个包按 npm 的目录结构
+//                并排放着（同一个 node_modules/@img 下），其中一条就能命中，不需要
+//                LD_LIBRARY_PATH。打包脚本会按这些路径核对复制结果。
+//            两个包都要复制，缺一个运行时就加载不了。
 //
 // 用法：
 //   node scripts/bundle.js                   # 打包当前平台（自动检测）
@@ -46,11 +55,13 @@
 //
 // 输出：../src-tauri/binaries/sharp-worker-{triple}[.exe]
 //       ../src-tauri/binaries/sharp/node_modules/@img/sharp-{platform}/
+//       ../src-tauri/binaries/sharp/node_modules/@img/sharp-libvips-{platform}/   （非 Windows）
 //
-// 跨平台打包：每个目标平台都要有对应的 @img/sharp-<platform>。npm 默认只安装
-// 当前平台的那一个（可选依赖按 os / cpu 过滤），为别的平台打包前先装上它：
-//   npm install --no-save @img/sharp-linux-x64@0.35.6
-// 版本必须与 sharp 一致，脚本会核对。
+// 跨平台打包：每个目标平台都要有对应的 @img/sharp-<platform>（以及非 Windows 上的
+// @img/sharp-libvips-<platform>）。npm 默认只安装当前平台的（可选依赖按 os / cpu
+// 过滤），为别的平台打包前先装上它们：
+//   npm install --no-save @img/sharp-linux-x64@0.35.6 @img/sharp-libvips-linux-x64@1.3.5
+// 版本必须与 sharp 的可选依赖一致，脚本会核对。
 
 const { execFileSync } = require('child_process');
 const path = require('path');
@@ -67,33 +78,39 @@ const RUNTIME_DIR = path.join(BIN_DIR, 'sharp');
 // ── 平台目标配置 ──────────────────────────────────────────
 //
 // sharpPackage 是 sharp 在这个平台上 require 的包名（见 sharp/dist/sharp.cjs）。
+// libvipsPackage 是提供 libvips 动态库的包：Windows 上它已经包含在 sharpPackage 里，
+// 所以是 null；Linux / macOS 上是单独的一个包。
 // Linux 上 glibc 与 musl 是两个不同的包：Alpine 这类 musl 系统要用
-// @img/sharp-linuxmusl-x64。
+// @img/sharp-linuxmusl-x64 与 @img/sharp-libvips-linuxmusl-x64。
 
 const TARGETS = {
   win: {
-    pkgTarget:    'node20-win-x64',
-    tauriTriple:  'x86_64-pc-windows-msvc',
-    ext:          '.exe',
-    sharpPackage: '@img/sharp-win32-x64',
+    pkgTarget:      'node20-win-x64',
+    tauriTriple:    'x86_64-pc-windows-msvc',
+    ext:            '.exe',
+    sharpPackage:   '@img/sharp-win32-x64',
+    libvipsPackage: null,
   },
   mac_x64: {
-    pkgTarget:    'node20-macos-x64',
-    tauriTriple:  'x86_64-apple-darwin',
-    ext:          '',
-    sharpPackage: '@img/sharp-darwin-x64',
+    pkgTarget:      'node20-macos-x64',
+    tauriTriple:    'x86_64-apple-darwin',
+    ext:            '',
+    sharpPackage:   '@img/sharp-darwin-x64',
+    libvipsPackage: '@img/sharp-libvips-darwin-x64',
   },
   mac_arm64: {
-    pkgTarget:    'node20-macos-arm64',
-    tauriTriple:  'aarch64-apple-darwin',
-    ext:          '',
-    sharpPackage: '@img/sharp-darwin-arm64',
+    pkgTarget:      'node20-macos-arm64',
+    tauriTriple:    'aarch64-apple-darwin',
+    ext:            '',
+    sharpPackage:   '@img/sharp-darwin-arm64',
+    libvipsPackage: '@img/sharp-libvips-darwin-arm64',
   },
   linux: {
-    pkgTarget:    'node20-linux-x64',
-    tauriTriple:  'x86_64-unknown-linux-gnu',
-    ext:          '',
-    sharpPackage: '@img/sharp-linux-x64',
+    pkgTarget:      'node20-linux-x64',
+    tauriTriple:    'x86_64-unknown-linux-gnu',
+    ext:            '',
+    sharpPackage:   '@img/sharp-linux-x64',
+    libvipsPackage: '@img/sharp-libvips-linux-x64',
   },
 };
 
@@ -157,30 +174,71 @@ function checkPrereqs() {
 // sharp 的 dist/sharp.cjs 里写死了要加载的文件名（sharp-<platform>-<version>.node），
 // 版本对不上会在启动时找不到文件。
 
-function resolveSharpPlatform(packageName) {
-  const sharpVersion = require(path.join(ROOT_DIR, 'node_modules', 'sharp', 'package.json')).version;
+// sharp 的可选依赖里登记的版本：每个平台包都应该与它一致。
+function expectedVersion(packageName) {
+  const sharp = require(path.join(ROOT_DIR, 'node_modules', 'sharp', 'package.json'));
+  const pinned = (sharp.optionalDependencies || {})[packageName];
+  if (pinned) return pinned.replace(/^[\^=~]/, '');
+  // 不在可选依赖里的包（不该发生）：要求与 sharp 本身同版本。
+  return sharp.version;
+}
+
+// 找到一个已安装的包，并核对它的版本与 sharp 的可选依赖一致。
+function installedPackage(packageName) {
   const packageDir = path.join(ROOT_DIR, 'node_modules', ...packageName.split('/'));
   if (!fs.existsSync(packageDir)) {
+    const wanted = expectedVersion(packageName);
     return { error:
       `${packageName} is not installed. npm only installs the optional dependency ` +
       `for this machine's platform; before packaging another platform run\n` +
-      `    npm install --no-save ${packageName}@${sharpVersion}` };
+      `    npm install --no-save ${packageName}@${wanted}` };
   }
   const manifest = require(path.join(packageDir, 'package.json'));
-  if (manifest.version !== sharpVersion) {
+  const wanted = expectedVersion(packageName);
+  if (manifest.version !== wanted) {
     return { error:
-      `${packageName} is ${manifest.version} but sharp is ${sharpVersion}; ` +
-      `they must match. Run: npm install --no-save ${packageName}@${sharpVersion}` };
+      `${packageName} is ${manifest.version} but sharp expects ${wanted}; ` +
+      `they must match. Run: npm install --no-save ${packageName}@${wanted}` };
   }
-  // 原生模块和它依赖的动态库都在 lib/ 里，两者必须在同一个目录。
-  const libDir = path.join(packageDir, 'lib');
+  return { dir: packageDir, version: manifest.version };
+}
+
+// 平台包：lib/ 里必须恰好有一个 .node。
+function resolveSharpPlatform(packageName) {
+  const found = installedPackage(packageName);
+  if (found.error) return found;
+  const libDir = path.join(found.dir, 'lib');
   const natives = fs.existsSync(libDir)
     ? fs.readdirSync(libDir).filter((name) => name.endsWith('.node'))
     : [];
   if (natives.length !== 1) {
     return { error: `expected exactly one .node file under ${libDir}, found ${natives.length}` };
   }
-  return { dir: packageDir, version: manifest.version, native: natives[0] };
+  return { ...found, libDir, native: natives[0] };
+}
+
+// libvips 包（非 Windows）：lib/ 里必须至少有一个动态库。这个包是 .node 在运行时
+// 按自带的相对路径找到的，所以它必须与平台包并排放在同一个 node_modules/@img 下。
+function resolveLibvipsPackage(packageName) {
+  const found = installedPackage(packageName);
+  if (found.error) return found;
+  const libDir = path.join(found.dir, 'lib');
+  const libraries = fs.existsSync(libDir)
+    ? fs.readdirSync(libDir).filter((name) => /\.(so|dylib)(\.\d+)*$/.test(name))
+    : [];
+  if (libraries.length === 0) {
+    return { error: `expected a libvips shared library under ${libDir}, found none` };
+  }
+  return { ...found, libDir, libraries };
+}
+
+// 复制一个包到运行时目录的 node_modules 下，保持 npm 的目录结构。
+function copyIntoRuntime(packageDir) {
+  const relative = path.relative(path.join(ROOT_DIR, 'node_modules'), packageDir);
+  const dest = path.join(RUNTIME_DIR, 'node_modules', relative);
+  copyDirSync(packageDir, dest);
+  console.log(`    📁 Copied: sharp/node_modules/${relative.split(path.sep).join('/')} (${countFiles(dest)} files)`);
+  return dest;
 }
 
 // ── 打包单个平台 ──────────────────────────────────────────
@@ -205,12 +263,20 @@ function buildTarget(platformKey, pkgCommand) {
     console.error(`\n❌  ${platformPackage.error}`);
     return false;
   }
+  const libvipsPackage = cfg.libvipsPackage ? resolveLibvipsPackage(cfg.libvipsPackage) : null;
+  if (libvipsPackage && libvipsPackage.error) {
+    console.error(`\n❌  ${libvipsPackage.error}`);
+    return false;
+  }
 
   console.log(`\n📦  Building: ${binName}`);
   console.log(`    Target:   ${cfg.pkgTarget}`);
   console.log(`    Entry:    ${entryFile}`);
   console.log(`    Output:   ${outPath}`);
   console.log(`    Native:   ${cfg.sharpPackage}@${platformPackage.version} (${platformPackage.native})`);
+  if (libvipsPackage) {
+    console.log(`    libvips:  ${cfg.libvipsPackage}@${libvipsPackage.version} (${libvipsPackage.libraries.join(', ')})`);
+  }
 
   // ── 构建 pkg 命令 ────────────────────────────────────────
   //
@@ -259,9 +325,10 @@ function buildTarget(platformKey, pkgCommand) {
   //
   // pkg 无法把 .node 与动态库内嵌进可执行文件，sharp 又是按包名在运行时
   // require 它，所以这个包要原样放到磁盘上，由 Rust 侧通过 NODE_PATH 指过去
-  // （见文件头 v3.0.0）。包里的 lib/ 目录必须整个保留：Windows 的加载器在
-  // .node 所在目录找 dll；Unix 的 .node 自带 $ORIGIN 的 rpath，在同目录找 .so /
-  // .dylib。
+  // （见文件头 v3.0.0）。包里的 lib/ 目录必须整个保留：
+  //   - Windows 的加载器在 .node 所在的目录找 dll，它们就在平台包自己的 lib/ 里；
+  //   - Linux / macOS 的 .node 按自带的几条相对路径找 libvips（见下面 searchPaths），
+  //     所以 libvips 包必须与平台包并排放着，目录层级不能变。
   //
   // Tauri 的 resources 映射（tauri.conf.json: "binaries/sharp" → "sharp"）
   // 会把 BIN_DIR/sharp 整个目录放进安装包。
@@ -278,22 +345,49 @@ function buildTarget(platformKey, pkgCommand) {
   fs.writeFileSync(path.join(RUNTIME_DIR, '.gitkeep'), '');
 
   // 多个平台共用一个 sharp/ 目录：每个平台的包各占一个子目录，互不干扰。
-  const dest = path.join(RUNTIME_DIR, 'node_modules', ...cfg.sharpPackage.split('/'));
-  copyDirSync(platformPackage.dir, dest);
-  console.log(`    📁 Copied: sharp/node_modules/${cfg.sharpPackage} (${countFiles(dest)} files)`);
+  const platformDest = copyIntoRuntime(platformPackage.dir);
 
-  // 校验原生模块和它旁边的动态库都在：少了任何一个，安装后的 sidecar 都会在
-  // require 阶段退出、stdout 一行都不写（表现为「ping 超时」）。
-  const nativePath = path.join(dest, 'lib', platformPackage.native);
-  if (!fs.existsSync(nativePath)) {
-    console.error(`\n❌  sharp native module missing after copy: ${nativePath}`);
+  // 复制之后再校验一次。少了任何一样，安装后的 sidecar 都会在 require 阶段退出、
+  // stdout 一行都不写（表现为「ping 超时」）。
+  const nativeDir = path.join(platformDest, 'lib');
+  if (!fs.existsSync(path.join(nativeDir, platformPackage.native))) {
+    console.error(`\n❌  sharp native module missing after copy: ${path.join(nativeDir, platformPackage.native)}`);
     return false;
   }
-  const libDir = path.dirname(nativePath);
-  const shared = fs.readdirSync(libDir).filter((name) => /\.(dll|so|dylib)$/.test(name));
-  if (shared.length === 0) {
-    console.error(`\n❌  libvips libraries missing next to ${platformPackage.native} in ${libDir}`);
-    return false;
+  if (cfg.libvipsPackage) {
+    const libvipsDest = copyIntoRuntime(libvipsPackage.dir);
+    // .node 自带的动态库搜索路径是几条相对于它自己所在目录（$ORIGIN）的候选，其中两条
+    // 覆盖了 libvips 包与平台包并排放置的情况：
+    //   $ORIGIN/../../../node_modules/@img/sharp-libvips-<platform>/lib      npm 的标准布局
+    //   $ORIGIN/../../../../node_modules/@img/sharp-libvips-<platform>/lib    外面再包一层（本脚本：sharp/）
+    // 按这两条核对复制结果：至少一条要能找到每一个库。目录层级一变，运行时就找不到
+    // libvips，进程在 require 阶段退出、stdout 一行都不写。
+    const underScope = [...cfg.libvipsPackage.split('/'), 'lib'];
+    const searchPaths = [
+      path.resolve(nativeDir, '..', '..', '..', 'node_modules', ...underScope),
+      path.resolve(nativeDir, '..', '..', '..', '..', 'node_modules', ...underScope),
+    ];
+    for (const library of libvipsPackage.libraries) {
+      if (!fs.existsSync(path.join(libvipsDest, 'lib', library))) {
+        console.error(`\n❌  ${library} missing after copy under ${libvipsDest}`);
+        return false;
+      }
+      if (!searchPaths.some((dir) => fs.existsSync(path.join(dir, library)))) {
+        console.error(
+          `\n❌  ${library} is not where the native module looks for it. It searches:\n` +
+          searchPaths.map((dir) => `    ${dir}\n`).join('') +
+          `    Keep both packages side by side under the same node_modules/@img/.`
+        );
+        return false;
+      }
+    }
+  } else {
+    // Windows：动态库与 .node 在同一个 lib/ 目录里。
+    const shared = fs.readdirSync(nativeDir).filter((name) => /\.dll$/.test(name));
+    if (shared.length === 0) {
+      console.error(`\n❌  libvips libraries missing next to ${platformPackage.native} in ${nativeDir}`);
+      return false;
+    }
   }
 
   return true;
@@ -368,8 +462,9 @@ function main() {
     console.log('  📂  Expected directory layout:');
     console.log(`       ${BIN_DIR}`);
     console.log(`       ├── sharp-worker-{triple}[.exe]`);
-    console.log(`       └── sharp/`);
-    console.log(`           └── node_modules/@img/sharp-{platform}/lib/   ← .node 与 libvips（必须同目录）\n`);
+    console.log(`       └── sharp/node_modules/@img/`);
+    console.log(`           ├── sharp-{platform}/lib/             ← .node（Windows 上 dll 也在这里）`);
+    console.log(`           └── sharp-libvips-{platform}/lib/      ← libvips 的 .so / .dylib（非 Windows）\n`);
   }
 }
 
