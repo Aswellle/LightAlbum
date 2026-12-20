@@ -868,6 +868,41 @@ fn mode_stages(args: &Args) -> BenchResult<()> {
         }
     }
 
+    // 9b) 一对 S + M 的时间花在哪：解码 / 缩放 / 编码。常规格式，单线程，
+    //     与上面同样的样本；不写文件，所以这里的数字不含落盘与杀毒软件的开销。
+    for (ext, limit) in [("jpg", 40), ("png", 40), ("webp", 40)] {
+        let subset: Vec<&Path> = paths
+            .iter()
+            .filter(|(path, _)| ext_key(path) == ext)
+            .take(limit)
+            .map(|(path, _)| path.as_path())
+            .collect();
+        if subset.is_empty() {
+            continue;
+        }
+        let mut cost = encoder::PairCost::default();
+        let mut ok = 0usize;
+        for path in &subset {
+            if let Ok(part) = encoder::profile_pair(path, WEBP_QUALITY) {
+                cost.decode += part.decode;
+                cost.resize += part.resize;
+                cost.encode += part.encode;
+                ok += 1;
+            }
+        }
+        let ms = |spent: Duration| spent.as_secs_f64() * 1000.0 / ok.max(1) as f64;
+        let (decode, resize, encode) = (ms(cost.decode), ms(cost.resize), ms(cost.encode));
+        report.add(
+            &format!("thumb_cost_ms_{ext}"),
+            serde_json::json!({
+                "decode": decode.round(),
+                "resize": resize.round(),
+                "encode": encode.round(),
+            }),
+            format!("decode {decode:.1} / resize {resize:.1} / encode {encode:.1} ms ({ok} ok)"),
+        );
+    }
+
     // 10) Sidecar 缩略图（HEIC / AVIF）：首个请求包含子进程启动。
     for ext in ["heic", "avif"] {
         let subset: Vec<&Path> = paths

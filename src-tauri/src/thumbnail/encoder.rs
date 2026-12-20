@@ -26,12 +26,14 @@
 //   改用 ImageReader::open(source)?.with_guessed_format()?.decode()
 //   通过读取文件头魔数字节识别真实格式，不依赖扩展名。
 
-use crate::error::Result;
+use crate::error::{AppError, Result};
 use crate::mem_budget::{ByteBudget, Permit};
 use crate::thumbnail::ThumbSize;
 use image::metadata::Orientation;
 use image::{imageops::FilterType, DynamicImage, ImageDecoder, ImageReader};
+use std::borrow::Cow;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 /// native image crate 支持的格式扩展名
 pub const NATIVE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "tiff", "tif", "gif"];
@@ -104,13 +106,12 @@ fn too_large() -> crate::error::AppError {
 }
 
 /// 从文件容器读取 EXIF Orientation（1–8）。
+///
+/// JPEG 只读文件头：exif crate 在没有 EXIF 的 JPEG 上会把整个文件的图像数据读一遍，
+/// 只为确认“没有方向信息”。
 fn read_exif_orientation(source: &Path) -> Option<u8> {
     let file = std::fs::File::open(source).ok()?;
-    let mut reader = std::io::BufReader::new(file);
-    let exif = exif::Reader::new().read_from_container(&mut reader).ok()?;
-    exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)
-        .and_then(|field| field.value.get_uint(0))
-        .and_then(|value| u8::try_from(value).ok())
+    crate::metadata::exif::orientation_from(&mut std::io::BufReader::new(file))
 }
 
 /// 对内存中的 JPEG（RAW 内嵌预览）应用 EXIF 方向。
@@ -152,6 +153,14 @@ pub fn generate_thumbnails_pair_from_image(
     img: &DynamicImage,
     quality: u8,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
+    let (medium, small) = pair_images(img);
+    let bytes_m = encode_webp(&medium, quality)?;
+    let bytes_s = encode_webp(&small, quality)?;
+    Ok((bytes_s, bytes_m))
+}
+
+/// S/M 两档的位图：`([`ThumbSize::S`], [`ThumbSize::M`])`。
+fn pair_images(img: &DynamicImage) -> (DynamicImage, DynamicImage) {
     // 相机内嵌预览可能高达数千万像素；直接对原图做 Lanczos 缩放会占用
     // 大量 CPU。先用 box filter 快速缩到目标尺寸的 2 倍以内，再走原有的
     // Lanczos 裁切，视觉差异很小，但大图会快一个数量级。
@@ -160,11 +169,43 @@ pub fn generate_thumbnails_pair_from_image(
     // S/M 均用 cover（正方形），网格视图需要统一尺寸
     let medium = resize_cover(&prepared, ThumbSize::M.pixels());
     let small = resize_cover(&medium, ThumbSize::S.pixels());
+    (small, medium)
+}
 
-    let bytes_m = encode_webp(&medium, quality)?;
-    let bytes_s = encode_webp(&small, quality)?;
+/// 一对 S + M 缩略图的生成时间拆成三段（测量用）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PairCost {
+    /// 打开并解码（含读取 EXIF 方向）。
+    pub decode: Duration,
+    /// 预缩放、裁切缩放。
+    pub resize: Duration,
+    /// 两档的 WebP 编码。
+    pub encode: Duration,
+}
 
-    Ok((bytes_s, bytes_m))
+/// 测量一对 S + M 缩略图的时间花在哪一步。步骤与 [`generate_thumbnails_pair`] 相同
+/// （同一组函数），只是各自计时；不写文件。
+pub fn profile_pair(source: &Path, quality: u8) -> Result<PairCost> {
+    let started = Instant::now();
+    let (img, _permit) = open_image(source)?;
+    let decode = started.elapsed();
+
+    let started = Instant::now();
+    let (small, medium) = pair_images(&img);
+    let resize = started.elapsed();
+
+    let started = Instant::now();
+    let _ = (
+        encode_webp(&small, quality)?,
+        encode_webp(&medium, quality)?,
+    );
+    let encode = started.elapsed();
+
+    Ok(PairCost {
+        decode,
+        resize,
+        encode,
+    })
 }
 
 /// 从已解码图像生成单个尺寸缩略图（RAW 预览提取等场景复用）
@@ -183,12 +224,14 @@ pub fn generate_thumbnail_from_image(
 }
 
 /// 对超大图先做一次快速 box-filter 预缩放，避免 Lanczos 直接处理数千万像素。
-fn downscale_before_resize(img: &DynamicImage, target: u32) -> DynamicImage {
+///
+/// 不需要预缩放时借用原图：以前这里把整张图复制一份，12 MP 就是 48 MB 的分配与拷贝。
+fn downscale_before_resize(img: &DynamicImage, target: u32) -> Cow<'_, DynamicImage> {
     let limit = target.saturating_mul(2);
     if img.width() <= limit && img.height() <= limit {
-        return img.clone();
+        return Cow::Borrowed(img);
     }
-    img.thumbnail(limit, limit)
+    Cow::Owned(img.thumbnail(limit, limit))
 }
 
 // ─────────────────────────────────────────────────────────
@@ -253,12 +296,15 @@ fn resize_contain(img: &DynamicImage, target: u32) -> DynamicImage {
     img.resize(nw, nh, FilterType::Lanczos3)
 }
 
-/// WEBP 编码（使用 webp crate）
+/// WEBP 编码（使用 webp crate，有损，质量 0–100）
 fn encode_webp(img: &DynamicImage, quality: u8) -> Result<Vec<u8>> {
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
-    let encoder = webp::Encoder::from_rgba(&rgba, w, h);
-    let encoded = encoder.encode(quality as f32);
+    // `Encoder::encode` 在编码失败时 panic；这里把失败当作错误返回，由调用方决定
+    // 怎么处理。配置与它相同（有损、给定质量、其余默认）。
+    let encoded = webp::Encoder::from_rgba(&rgba, w, h)
+        .encode_simple(false, quality as f32)
+        .map_err(|e| AppError::Other(format!("WebP encoding failed: {e:?}")))?;
     Ok(encoded.to_vec())
 }
 
