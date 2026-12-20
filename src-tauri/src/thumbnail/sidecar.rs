@@ -20,6 +20,13 @@
 //     请求的进程卡在某个请求上、或者被这个请求弄崩时不重试：同一个请求再来一次
 //     多半还是这样，白等一个超时。进程照样杀掉，错误交给调用方
 //
+// 运行时布局（sharp 0.35 起）：
+//   sharp 可执行文件只打包了 JS。原生库在旁边的 sharp/node_modules/@img/ 下，由
+//   NODE_PATH 指过去——sharp 按平台名 require("@img/sharp-<platform>/sharp.node")，这个
+//   包名在运行时才拼出来，打包器跟不到，也不能内嵌进可执行文件。
+//     {sidecar 可执行文件}
+//     sharp/node_modules/@img/sharp-{platform}/lib/   ← .node 与 libvips 的动态库
+//
 // 协议：
 //   请求：{"cmd":"thumbnail","input":"/path","sizes":[200,600],"outputs":[...],"quality":85}\n
 //   响应：{"ok":true}\n  或  {"ok":false,"error":"..."}\n
@@ -100,42 +107,64 @@ fn wait_for_response(rx: &Receiver<String>, timeout: Duration) -> ResponseWait {
     }
 }
 
+/// 打包后的运行时所在的目录名（可执行文件旁边，与 tauri.conf.json 的 resources 映射一致）。
+const RUNTIME_DIR: &str = "sharp";
+
+/// `sharp` 运行时目录里供 `require` 用的那一层。
+fn node_modules_of(sharp_dir: &Path) -> PathBuf {
+    sharp_dir.join("node_modules")
+}
+
 /// 暂存目录里的 sharp 布局是否与源目录一致。
 ///
-/// 只比较「是否存在版本化的 vendor 子目录」这一条：这正是 sharp.node 的
-/// RPATH 依赖的层级。旧版本把 vendor 拍平成 `vendor/lib`，这样的暂存目录
-/// 必须被判定为过期并重拷。
+/// 比较两边各自的平台包（`@img/sharp-<platform>`）。旧版本（sharp 0.32）的运行时是
+/// `build/Release` 加版本化的 `vendor/`，没有平台包，这样的暂存目录必须被判定为过期
+/// 并重拷——否则升级后的用户会一直带着一份新进程加载不了的运行时。
 fn sharp_layout_matches(src: &Path, staged: &Path) -> bool {
-    if !staged.is_dir() {
-        return false;
-    }
-    // 源里有版本化 vendor，暂存里也必须有；反之亦然。
-    has_versioned_vendor(src) == has_versioned_vendor(staged)
-        && staged.join("build").join("Release").is_dir()
+    let packages = platform_packages(src);
+    !packages.is_empty() && packages == platform_packages(staged)
 }
 
-/// `sharp/vendor/<vips>/<platform>/lib` 是否存在。
-fn has_versioned_vendor(sharp_dir: &Path) -> bool {
-    let Ok(versions) = fs::read_dir(sharp_dir.join("vendor")) else {
-        return false;
+/// `sharp/node_modules/@img/` 下的平台包：每个是 `<包名>/<原生模块文件名>`。
+///
+/// 一个能用的平台包是 `lib/` 里恰好一个 `.node`，加上至少一个动态库；其余的不算。
+/// 原生模块的文件名带着 sharp 的版本（`sharp-win32-x64-0.35.6.node`），所以它一变，
+/// 布局就被判定为不同。
+fn platform_packages(sharp_dir: &Path) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let Ok(entries) = fs::read_dir(node_modules_of(sharp_dir).join("@img")) else {
+        return found;
     };
-    for version in versions.flatten() {
-        if !version.path().is_dir() {
-            continue;
-        }
-        let Ok(platforms) = fs::read_dir(version.path()) else {
+    for entry in entries.flatten() {
+        let package = entry.path();
+        let Some(name) = package.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        for platform in platforms.flatten() {
-            if platform.path().join("lib").is_dir() {
-                return true;
+        let Ok(lib) = fs::read_dir(package.join("lib")) else {
+            continue;
+        };
+        let (mut native, mut shared) = (Vec::new(), 0usize);
+        for file in lib.flatten() {
+            let file_name = file.file_name();
+            let file_name = file_name.to_string_lossy();
+            if file_name.ends_with(".node") {
+                native.push(file_name.into_owned());
+            } else if [".dll", ".so", ".dylib"]
+                .iter()
+                .any(|ext| file_name.ends_with(ext))
+            {
+                shared += 1;
             }
         }
+        if let ([native_name], 1..) = (native.as_slice(), shared) {
+            found.push(format!("{name}/{native_name}"));
+        }
     }
-    false
+    found.sort();
+    found
 }
 
-/// 递归复制目录（sharp/build/Release、sharp/vendor/<vips>/<platform>/ 都是多层目录）。
+/// 递归复制目录（sharp/node_modules/@img/sharp-<platform>/ 是多层目录）。
 fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst)
         .map_err(|e| AppError::Sidecar(format!("Failed to create {}: {e}", dst.display())))?;
@@ -157,6 +186,30 @@ fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// 可以启动的 sidecar，连同它加载原生库要用的 `sharp/` 目录。
+struct Runtime {
+    bin: PathBuf,
+    sharp_dir: PathBuf,
+}
+
+/// 把 `NODE_PATH` 设成 `node_modules` 的绝对路径，后面接上调用方原来已有的值。
+///
+/// 追加而不是覆盖：从终端启动应用做开发时，用户自己设置的 `NODE_PATH` 不该被抹掉。
+fn set_node_path(command: &mut Command, node_modules: &Path) {
+    let separator = if cfg!(windows) { ';' } else { ':' };
+    let added = node_modules.to_string_lossy().into_owned();
+    let key = std::ffi::OsStr::new("NODE_PATH");
+    let existing = command
+        .get_envs()
+        .find(|(name, _)| *name == key)
+        .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()));
+    let value = match existing {
+        Some(existing) if !existing.is_empty() => format!("{existing}{separator}{added}"),
+        _ => added,
+    };
+    command.env(key, value);
 }
 
 /// 动态解析 sidecar 二进制路径
@@ -323,14 +376,23 @@ impl SidecarHandle {
         // .node/.dll 需要从可执行文件旁边加载。Windows 的 resource_dir 与
         // exe 同目录；macOS/Linux 的 resources 在别处，因此这里按需把
         // sidecar + sharp/ 暂存到可写的数据目录后再启动。
-        let run_path = self.resolve_runtime(&bin_path)?;
+        let runtime = self.resolve_runtime(&bin_path)?;
 
-        tracing::info!("Spawning Sharp sidecar: {}", run_path.display());
+        tracing::info!(
+            "Spawning Sharp sidecar: {} (native modules under {})",
+            runtime.bin.display(),
+            node_modules_of(&runtime.sharp_dir).display()
+        );
 
-        let mut child = Command::new(&run_path)
+        let mut command = Command::new(&runtime.bin);
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        // sharp 从这里 require 它的平台包。pkg 打包后的进程只认 NODE_PATH 指向的磁盘
+        // 目录，不会自己去可执行文件旁边找。
+        set_node_path(&mut command, &node_modules_of(&runtime.sharp_dir));
+        let mut child = command
             .spawn()
             .map_err(|e| AppError::Sidecar(format!("Failed to spawn sidecar: {e}")))?;
 
@@ -379,26 +441,36 @@ impl SidecarHandle {
         Ok(())
     }
 
-    /// 返回可直接启动的 sidecar 路径。
+    /// 返回可直接启动的 sidecar，连同它旁边（或暂存目录里）的 `sharp/` 目录。
     ///
     /// 如果 `sharp/` 已经在 sidecar 旁边（Windows 安装版、开发版），直接使用；
     /// 否则从 Tauri resources 找到 `sharp/`，把二进制和运行时一起暂存到
     /// `{data_dir}/sidecar-runtime/`，保证两者始终同级。
-    fn resolve_runtime(&self, bin_path: &Path) -> Result<PathBuf> {
+    ///
+    /// 找不到可用的运行时直接报错。以前这一步不看运行时，进程启动后加载不了原生库、
+    /// stdout 一行都不写，用户要等到请求超时才看到失败。
+    fn resolve_runtime(&self, bin_path: &Path) -> Result<Runtime> {
         let bin_dir = bin_path.parent().unwrap_or_else(|| Path::new("."));
-        if bin_dir.join("sharp").is_dir() {
-            return Ok(bin_path.to_path_buf());
+        let beside = bin_dir.join(RUNTIME_DIR);
+        if !platform_packages(&beside).is_empty() {
+            return Ok(Runtime {
+                bin: bin_path.to_path_buf(),
+                sharp_dir: beside,
+            });
         }
 
         let mut candidates = Vec::new();
         if let Some(resource_dir) = &self.resource_dir {
-            candidates.push(resource_dir.join("sharp"));
-            candidates.push(resource_dir.join("binaries").join("sharp"));
+            candidates.push(resource_dir.join(RUNTIME_DIR));
+            candidates.push(resource_dir.join("binaries").join(RUNTIME_DIR));
         }
-        candidates.push(self.data_dir.join("sharp"));
-        candidates.push(self.data_dir.join("binaries").join("sharp"));
+        candidates.push(self.data_dir.join(RUNTIME_DIR));
+        candidates.push(self.data_dir.join("binaries").join(RUNTIME_DIR));
 
-        let Some(sharp_src) = candidates.into_iter().find(|path| path.is_dir()) else {
+        let Some(sharp_src) = candidates
+            .into_iter()
+            .find(|path| !platform_packages(path).is_empty())
+        else {
             return Err(AppError::Sidecar(format!(
                 "Sharp runtime not found next to {} or in the app resources. \
                  Reinstall LightAlbum or rebuild the sidecar with `node scripts/bundle.js`.",
@@ -414,14 +486,12 @@ impl SidecarHandle {
             .file_name()
             .ok_or_else(|| AppError::Sidecar("Invalid sidecar path".into()))?;
         let staged_bin = stage_dir.join(file_name);
-        let staged_sharp = stage_dir.join("sharp");
+        let staged_sharp = stage_dir.join(RUNTIME_DIR);
 
         let src_len = fs::metadata(bin_path).map(|m| m.len()).unwrap_or(0);
         let staged_len = fs::metadata(&staged_bin).map(|m| m.len()).unwrap_or(0);
-        // 除了二进制大小，还要确认暂存目录里的 sharp 布局与源一致。
-        // 旧版本把 vendor 拍平到 `vendor/lib`，这类暂存目录即使二进制没变
-        // 也必须重拷，否则升级后的用户会一直带着一个 Linux/macOS 上必然
-        // 崩溃的运行时（原生模块的 RPATH 指向 vendor/<vips>/<plat>/lib）。
+        // 除了二进制大小，还要确认暂存目录里的 sharp 与源是同一套平台包。旧版本留下的
+        // 暂存目录（sharp 0.32 的 build/ + vendor/）即使二进制没变也必须重拷。
         let needs_copy = staged_len != src_len || !sharp_layout_matches(&sharp_src, &staged_sharp);
 
         if needs_copy {
@@ -442,7 +512,10 @@ impl SidecarHandle {
             );
         }
 
-        Ok(staged_bin)
+        Ok(Runtime {
+            bin: staged_bin,
+            sharp_dir: staged_sharp,
+        })
     }
 
     // ── 发送请求并读取响应 ──────────────────────────────
@@ -737,75 +810,199 @@ mod tests {
         );
     }
 
-    #[test]
-    fn stages_sharp_runtime_beside_binary() {
-        let root = tempfile::tempdir().unwrap();
-        let data = root.path().join("data");
-        fs::create_dir_all(&data).unwrap();
+    /// 在 `dir` 里造一个能用的平台包：`lib/` 里一个 `.node` 加一个动态库。
+    fn make_platform_package(dir: &Path, package: &str, native: &str) -> PathBuf {
+        let lib = dir
+            .join("node_modules")
+            .join("@img")
+            .join(package)
+            .join("lib");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(lib.join(native), b"node").unwrap();
+        fs::write(
+            lib.join(if cfg!(windows) {
+                "libvips.dll"
+            } else {
+                "libvips.so"
+            }),
+            b"lib",
+        )
+        .unwrap();
+        lib
+    }
 
+    #[test]
+    fn a_platform_package_needs_its_native_module_and_its_libraries() {
+        let root = tempfile::tempdir().unwrap();
+        let sharp_dir = root.path().join("sharp");
+
+        // 什么都没有。
+        assert!(platform_packages(&sharp_dir).is_empty());
+
+        // 旧版本（sharp 0.32）的布局：build/Release 与 vendor/，没有平台包。
+        fs::create_dir_all(sharp_dir.join("build/Release")).unwrap();
+        fs::create_dir_all(sharp_dir.join("vendor/8.14.5/linux-x64/lib")).unwrap();
+        fs::write(sharp_dir.join("build/Release/fake.node"), b"node").unwrap();
+        fs::write(
+            sharp_dir.join("vendor/8.14.5/linux-x64/lib/libvips.so"),
+            b"so",
+        )
+        .unwrap();
+        assert!(platform_packages(&sharp_dir).is_empty());
+
+        // 有 .node 没有动态库：加载时会缺依赖。
+        let lib = make_platform_package(&sharp_dir, "sharp-fake", "sharp-fake-0.35.6.node");
+        fs::remove_file(lib.join(if cfg!(windows) {
+            "libvips.dll"
+        } else {
+            "libvips.so"
+        }))
+        .unwrap();
+        assert!(platform_packages(&sharp_dir).is_empty());
+
+        // 两个 .node：不知道该加载哪一个。
+        fs::write(
+            lib.join(if cfg!(windows) {
+                "libvips.dll"
+            } else {
+                "libvips.so"
+            }),
+            b"lib",
+        )
+        .unwrap();
+        fs::write(lib.join("sharp-fake-0.35.7.node"), b"node").unwrap();
+        assert!(platform_packages(&sharp_dir).is_empty());
+        fs::remove_file(lib.join("sharp-fake-0.35.7.node")).unwrap();
+
+        assert_eq!(
+            platform_packages(&sharp_dir),
+            ["sharp-fake/sharp-fake-0.35.6.node"]
+        );
+    }
+
+    #[test]
+    fn the_runtime_is_used_in_place_when_it_sits_beside_the_binary() {
+        let root = tempfile::tempdir().unwrap();
         let bin_dir = root.path().join("bin");
         fs::create_dir_all(&bin_dir).unwrap();
-        let bin = bin_dir.join(if cfg!(windows) {
-            "sharp-worker.exe"
-        } else {
-            "sharp-worker"
-        });
+        let bin = bin_dir.join("sharp-worker");
+        fs::write(&bin, b"fake-binary").unwrap();
+        make_platform_package(
+            &bin_dir.join("sharp"),
+            "sharp-fake",
+            "sharp-fake-0.35.6.node",
+        );
+
+        let handle = SidecarHandle::new(root.path().join("data"));
+
+        let runtime = handle.resolve_runtime(&bin).unwrap();
+        assert_eq!(runtime.bin, bin);
+        assert_eq!(runtime.sharp_dir, bin_dir.join("sharp"));
+    }
+
+    #[test]
+    fn the_runtime_is_staged_from_the_resources_when_it_is_not_beside_the_binary() {
+        // 安装版的 macOS / Linux：resources 不在可执行文件旁边。
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let bin_dir = root.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let bin = bin_dir.join("sharp-worker");
         fs::write(&bin, b"fake-binary").unwrap();
 
         let resources = root.path().join("resources");
-        fs::create_dir_all(resources.join("sharp/build/Release")).unwrap();
-        fs::write(resources.join("sharp/build/Release/fake.node"), b"node").unwrap();
+        make_platform_package(
+            &resources.join("sharp"),
+            "sharp-fake",
+            "sharp-fake-0.35.6.node",
+        );
 
         let mut handle = SidecarHandle::new(data.clone());
         handle.set_resource_dir(resources);
 
-        let run_path = handle.resolve_runtime(&bin).unwrap();
-        assert!(run_path.starts_with(data.join("sidecar-runtime")));
-        assert!(run_path.exists());
-        assert!(data
-            .join("sidecar-runtime/sharp/build/Release/fake.node")
+        let runtime = handle.resolve_runtime(&bin).unwrap();
+        let staged = data.join("sidecar-runtime");
+        assert!(runtime.bin.starts_with(&staged));
+        assert!(runtime.bin.exists());
+        assert!(node_modules_of(&runtime.sharp_dir)
+            .join("@img/sharp-fake/lib/sharp-fake-0.35.6.node")
             .exists());
 
         // 第二次解析复用暂存目录，不重复复制。
-        let run_path_again = handle.resolve_runtime(&bin).unwrap();
-        assert_eq!(run_path, run_path_again);
+        let again = handle.resolve_runtime(&bin).unwrap();
+        assert_eq!(runtime.bin, again.bin);
     }
 
     #[test]
-    fn versioned_vendor_layout_is_detected() {
+    fn a_missing_runtime_is_an_error_instead_of_a_timeout() {
         let root = tempfile::tempdir().unwrap();
-        let sharp_dir = root.path().join("sharp");
-        fs::create_dir_all(sharp_dir.join("vendor/8.14.5/linux-x64/lib")).unwrap();
-        fs::create_dir_all(sharp_dir.join("build/Release")).unwrap();
+        let bin_dir = root.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let bin = bin_dir.join("sharp-worker");
+        fs::write(&bin, b"fake-binary").unwrap();
+        // 只有旧版本的 build/ + vendor/，没有平台包。
+        fs::create_dir_all(bin_dir.join("sharp/build/Release")).unwrap();
 
-        assert!(has_versioned_vendor(&sharp_dir));
-
-        // 拍平布局（旧版本产物）不算版本化布局。
-        let flat = root.path().join("flat");
-        fs::create_dir_all(flat.join("vendor/lib")).unwrap();
-        fs::create_dir_all(flat.join("build/Release")).unwrap();
-        assert!(!has_versioned_vendor(&flat));
+        let handle = SidecarHandle::new(root.path().join("data"));
+        assert!(handle.resolve_runtime(&bin).is_err());
     }
 
     #[test]
-    fn flattened_vendor_layout_forces_a_restage() {
-        // 源是版本化布局，暂存目录是旧版本拍平出来的：必须判定为不一致，
-        // 否则升级后的用户会一直带着一个 Linux/macOS 上必然崩溃的运行时。
+    fn a_stale_staged_runtime_is_replaced() {
+        // 源里是当前的平台包，暂存目录里是旧版本（sharp 0.32 的 build/ + vendor/）
+        // 留下的：必须重拷，否则升级后的用户会一直带着一份新进程加载不了的运行时。
         let root = tempfile::tempdir().unwrap();
         let src = root.path().join("src");
-        fs::create_dir_all(src.join("vendor/8.14.5/linux-x64/lib")).unwrap();
-        fs::create_dir_all(src.join("build/Release")).unwrap();
+        make_platform_package(&src, "sharp-fake", "sharp-fake-0.35.6.node");
 
-        let staged = root.path().join("staged");
-        fs::create_dir_all(staged.join("vendor/lib")).unwrap();
-        fs::create_dir_all(staged.join("build/Release")).unwrap();
+        let stale = root.path().join("stale");
+        fs::create_dir_all(stale.join("build/Release")).unwrap();
+        assert!(!sharp_layout_matches(&src, &stale));
 
-        assert!(!sharp_layout_matches(&src, &staged));
+        // 同一个包、原生模块的版本不同（sharp 升级了）：也要重拷。
+        let other_version = root.path().join("other");
+        make_platform_package(&other_version, "sharp-fake", "sharp-fake-0.34.0.node");
+        assert!(!sharp_layout_matches(&src, &other_version));
 
-        // 布局一致时才复用。
-        let staged_ok = root.path().join("staged-ok");
-        fs::create_dir_all(staged_ok.join("vendor/8.14.5/linux-x64/lib")).unwrap();
-        fs::create_dir_all(staged_ok.join("build/Release")).unwrap();
-        assert!(sharp_layout_matches(&src, &staged_ok));
+        // 完全一致才复用。
+        let same = root.path().join("same");
+        make_platform_package(&same, "sharp-fake", "sharp-fake-0.35.6.node");
+        assert!(sharp_layout_matches(&src, &same));
+    }
+
+    #[test]
+    fn node_path_points_at_the_node_modules_of_the_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let modules = dir.path().join("sharp").join("node_modules");
+        fs::create_dir_all(&modules).unwrap();
+
+        let mut command = Command::new("unused");
+        set_node_path(&mut command, &modules);
+
+        assert_eq!(node_path_of(&command), modules.to_string_lossy());
+    }
+
+    #[test]
+    fn node_path_keeps_what_the_caller_already_set() {
+        let modules = Path::new("/app/sharp/node_modules");
+        let separator = if cfg!(windows) { ';' } else { ':' };
+
+        let mut command = Command::new("unused");
+        command.env("NODE_PATH", "/somewhere/else");
+        set_node_path(&mut command, modules);
+
+        assert_eq!(
+            node_path_of(&command),
+            format!("/somewhere/else{separator}/app/sharp/node_modules")
+        );
+    }
+
+    /// 进程环境里最终的 `NODE_PATH`。
+    fn node_path_of(command: &Command) -> String {
+        command
+            .get_envs()
+            .find(|(name, _)| *name == std::ffi::OsStr::new("NODE_PATH"))
+            .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+            .expect("NODE_PATH is set")
     }
 }
