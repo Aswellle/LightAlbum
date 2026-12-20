@@ -312,7 +312,9 @@ pub fn run(ctx: Context, stop: Arc<AtomicBool>) {
             }
         }
         for root in &plan.register {
-            // 先注销再注册：旧的监听还在的话停掉它，不在的话这一步什么都不做。
+            // 先注销再注册：旧的监听还在的话停掉它。它已经不在了时，Windows 上这一步
+            // 什么都不做，Linux 的 inotify 后端会报 “No watch was found”；两种情况下都
+            // 不影响后面的注册，所以结果不看作错误。
             let _ = ctx.handle.unregister(root);
             match ctx.handle.register(root) {
                 Ok(()) => tracing::info!("Watcher: {} is registered", root.display()),
@@ -643,8 +645,17 @@ mod tests {
 
         WatcherHandle::register(&shared, &root).unwrap();
         WatcherHandle::unregister(&shared, &root).unwrap();
-        // 没有注册过的路径：注销什么都不做，不算错。
-        WatcherHandle::unregister(&shared, &root).unwrap();
+        // 没有注册过的路径再注销一次：Windows 上什么都不做，Linux 的 inotify 后端会报
+        // “No watch was found”。看护线程的“先注销再注册”忽略这一次的结果，所以两种
+        // 行为下随后的注册都必须成功。
+        let again = WatcherHandle::unregister(&shared, &root);
+        if let Err(e) = &again {
+            assert!(
+                e.contains("No watch was found"),
+                "unwatching an unknown path failed for an unexpected reason: {e}"
+            );
+        }
+        WatcherHandle::register(&shared, &root).unwrap();
         assert!(
             WatcherHandle::register(&shared, &dir.path().join("nope")).is_err(),
             "a missing directory cannot be watched"
