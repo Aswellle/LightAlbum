@@ -14,7 +14,7 @@
   },
   "dependencies": {
     "heic-decode": "2.1.0",
-    "sharp": "0.32.6"
+    "sharp": "0.35.6"
   },
   "devDependencies": {
     "@yao-pkg/pkg": "^5.11.0"
@@ -27,13 +27,11 @@
       "node20-linux-x64"
     ],
     "assets": [
-      "node_modules/sharp/build/**/*",
-      "node_modules/sharp/lib/**/*",
-      "node_modules/sharp/vendor/**/*"
+      "node_modules/sharp/dist/**/*"
     ],
     "outputPath": "../../src-tauri/binaries"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20.9.0"
   }
 }
