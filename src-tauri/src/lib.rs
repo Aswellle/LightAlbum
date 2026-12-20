@@ -24,6 +24,7 @@ pub mod commands;
 pub mod db;
 pub mod error;
 pub mod folder_grant;
+pub mod mem_budget;
 pub mod metadata;
 pub mod ocr;
 pub mod photo_asset;

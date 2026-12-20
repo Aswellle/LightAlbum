@@ -124,6 +124,16 @@ name    = "import_bench"
 path = "../tests/bench/import_bench/main.rs"
 harness = false
 
+# 内存许可读物理内存总量（src/mem_budget.rs）
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_SystemInformation",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # import_bench 的进程资源计数（CPU 时间 / 峰值 RSS / 读写字节）
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.59", features = [

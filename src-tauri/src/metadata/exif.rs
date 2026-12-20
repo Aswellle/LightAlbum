@@ -13,8 +13,9 @@
 
 use super::jpeg::{self, ExifSegment};
 use crate::error::Result;
+use crate::mem_budget::ByteBudget;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Seek};
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
 
 // ─────────────────────────────────────────────────────────
@@ -83,10 +84,11 @@ pub fn extract_from<R: BufRead + Seek>(reader: &mut R) -> Result<ExifData> {
 /// 容器里的 Exif 数据；没有（或者容器不是认识的格式）时为 `None`。
 ///
 /// JPEG 只走文件头（见 [`super::jpeg`]）：exif crate 在没有 Exif 的 JPEG 上会把整个
-/// 文件的图像数据读一遍。其它容器（PNG、WebP、HEIF、TIFF 系与 RAW）、以及文件头
-/// 拿不准的 JPEG 照旧交给 exif crate。解析不了一律当作“没有元数据”，与原来一致。
+/// 文件的图像数据读一遍。TIFF 系文件整个读进内存之前先取内存许可（见 [`read_tiff`]）。
+/// 其它容器（PNG、WebP、HEIF、RAW）、以及文件头拿不准的 JPEG 照旧交给 exif crate。
+/// 解析不了一律当作“没有元数据”，与原来一致。
 fn read_exif<R: BufRead + Seek>(reader: &mut R) -> Result<Option<exif::Exif>> {
-    let mut signature = [0u8; 2];
+    let mut signature = [0u8; 4];
     match reader.read_exact(&mut signature) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
@@ -94,7 +96,7 @@ fn read_exif<R: BufRead + Seek>(reader: &mut R) -> Result<Option<exif::Exif>> {
     }
     reader.rewind()?;
     let parser = exif::Reader::new();
-    if signature == [0xFF, 0xD8] {
+    if signature[..2] == [0xFF, 0xD8] {
         let walked = jpeg::exif_segment(reader);
         reader.rewind()?;
         match walked {
@@ -104,7 +106,59 @@ fn read_exif<R: BufRead + Seek>(reader: &mut R) -> Result<Option<exif::Exif>> {
             Err(_) | Ok(ExifSegment::TooLarge) => {}
         }
     }
+    if signature == TIFF_LE || signature == TIFF_BE {
+        return read_tiff(reader, &parser, ByteBudget::shared(), MAX_TIFF_BYTES);
+    }
     Ok(parser.read_from_container(reader).ok())
+}
+
+/// TIFF 的小端 / 大端签名，与 exif crate 的判断一致（`tiff::is_tiff`）。
+const TIFF_LE: [u8; 4] = *b"II*\0";
+const TIFF_BE: [u8; 4] = *b"MM\0*";
+
+/// 整文件读取的上限。TIFF 系文件（TIFF、DNG、CR2、NEF、ARW……）的元数据要等整个
+/// 文件读进内存才能解析；几 GB 的拼接图不值得这样做：当作没有元数据，照片照常入库。
+const MAX_TIFF_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// TIFF 系文件：与 exif crate 的 `read_from_container` 做同样的事（整个文件读进内存，
+/// 再解析），只是读之前按文件大小取内存许可——同时读几个大文件时排队，不会一起把
+/// 内存占满；内存不够分配时当作没有元数据，不让进程崩掉。
+///
+/// 比 `limit` 大的文件不读。
+fn read_tiff<R: BufRead + Seek>(
+    reader: &mut R,
+    parser: &exif::Reader,
+    budget: &ByteBudget,
+    limit: u64,
+) -> Result<Option<exif::Exif>> {
+    let size = reader.seek(SeekFrom::End(0))?;
+    reader.rewind()?;
+    if size > limit {
+        tracing::warn!(
+            "No EXIF: the file has {size} bytes, more than the {limit} read for metadata"
+        );
+        return Ok(None);
+    }
+    let capacity = usize::try_from(size)
+        .map_err(|_| crate::error::AppError::Other("file too large to read".into()))?;
+    let _permit = budget.acquire(size);
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(capacity).is_err() {
+        tracing::warn!("No EXIF: cannot reserve {size} bytes for the file");
+        return Ok(None);
+    }
+    reader.read_to_end(&mut bytes)?;
+    Ok(parser.read_raw(bytes).ok())
+}
+
+/// 容器里的 EXIF Orientation（1–8）；没有时为 `None`。
+///
+/// 生成缩略图时按它旋转像素。与 [`extract_from`] 走同一条路：JPEG 只读文件头。
+pub fn orientation_from<R: BufRead + Seek>(reader: &mut R) -> Option<u8> {
+    let exif = read_exif(reader).ok().flatten()?;
+    exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+        .and_then(|field| field.value.get_uint(0))
+        .and_then(|value| u8::try_from(value).ok())
 }
 
 /// 把解析出来的字段整理成 [`ExifData`]。
@@ -389,7 +443,10 @@ pub fn normalize_format(ext: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{data_from, extract, extract_from, normalize_format, ExifData};
+    use super::{
+        data_from, extract, extract_from, normalize_format, orientation_from, read_tiff, ExifData,
+    };
+    use crate::mem_budget::ByteBudget;
     use std::fs::File;
     use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
     use std::path::Path;
@@ -551,6 +608,144 @@ mod tests {
         let sample = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/orientation-6.jpg");
         assert_eq!(extract(&sample).unwrap(), crate_extract(&sample));
+    }
+
+    /// TIFF 系与其它容器照旧交给 exif crate，结果必须与 crate 自己逐个一致（仓库里
+    /// 跟踪的样本只有一个，大量样本不在版本库里）。`LA_SAMPLE_DIR=<目录> cargo test
+    /// metadata`：目录里不是 JPEG 的文件逐个比对。
+    #[test]
+    fn tiff_based_and_other_samples_match_the_exif_crate() {
+        let Ok(dir) = std::env::var("LA_SAMPLE_DIR") else {
+            return;
+        };
+        let mut checked = 0usize;
+        let mut mismatches = Vec::new();
+        let mut stack = vec![std::path::PathBuf::from(dir)];
+        while let Some(dir) = stack.pop() {
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(_) => continue,
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let is_jpeg = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg")
+                });
+                if is_jpeg {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(&path) else {
+                    continue;
+                };
+                let mut ours = io::Cursor::new(bytes.as_slice());
+                let ours = extract_from(&mut ours);
+                let mut theirs = io::Cursor::new(bytes.as_slice());
+                let theirs = exif::Reader::new()
+                    .read_from_container(&mut theirs)
+                    .map(data_from)
+                    .unwrap_or_default();
+                checked += 1;
+                if !matches!(&ours, Ok(data) if *data == theirs) {
+                    mismatches.push(format!(
+                        "{}: ours {ours:?}, exif crate {theirs:?}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        assert!(
+            checked > 0,
+            "no sample found under {}",
+            std::env::var("LA_SAMPLE_DIR").unwrap()
+        );
+        assert!(
+            mismatches.is_empty(),
+            "{} of {checked} sample(s) disagree:\n{}",
+            mismatches.len(),
+            mismatches.join("\n")
+        );
+    }
+
+    /// 比上限还大的 TIFF 系文件不读：几个 GB 的文件只为读元数据就整个进内存，不值得。
+    #[test]
+    fn a_tiff_file_beyond_the_limit_is_not_read() {
+        let mut bytes = b"II*\0".to_vec();
+        bytes.extend(std::iter::repeat_n(0x5A, 1 << 20));
+        let mut reader = Counted::new(bytes);
+        let parser = exif::Reader::new();
+
+        let found = read_tiff(&mut reader, &parser, &ByteBudget::new(1 << 30), 1 << 10).unwrap();
+
+        assert!(found.is_none());
+        assert!(reader.read <= 16, "read {} bytes", reader.read);
+    }
+
+    /// 放得下的 TIFF 系文件照常解析；许可不小于池子总量时单独进行，不会卡住。
+    #[test]
+    fn a_tiff_file_is_parsed_even_in_a_tiny_budget() {
+        let mut reader = Counted::new(tiff());
+        let parser = exif::Reader::new();
+
+        let found = read_tiff(&mut reader, &parser, &ByteBudget::new(8), u64::MAX).unwrap();
+
+        let data = data_from(found.expect("the TIFF is parsed"));
+        assert_eq!(data.orientation, 6);
+        assert_eq!(reader.read, 88, "the whole file is read once");
+    }
+
+    /// 整个文件以 TIFF 头开头的照片（TIFF、DNG、各家的 RAW）走 [`read_tiff`]：结果与
+    /// exif crate 直接读同一个文件一致。
+    #[test]
+    fn a_tiff_file_gives_the_same_metadata_as_the_exif_crate() {
+        let (bytes, _) = jpeg_with(&[exif_app1()], 64);
+        let start = bytes
+            .windows(4)
+            .position(|window| window == b"II*\0")
+            .unwrap();
+        let tiff_bytes = bytes[start..].to_vec();
+
+        let mut ours = io::Cursor::new(tiff_bytes.as_slice());
+        let ours = extract_from(&mut ours).unwrap();
+        let mut theirs = io::Cursor::new(tiff_bytes.as_slice());
+        let theirs = exif::Reader::new()
+            .read_from_container(&mut theirs)
+            .map(data_from)
+            .unwrap_or_default();
+
+        assert_eq!(ours, theirs);
+        assert_eq!(theirs.orientation, 6);
+    }
+
+    #[test]
+    fn the_orientation_is_read_from_the_container() {
+        let (with, _) = jpeg_with(&[exif_app1()], 64);
+        assert_eq!(
+            orientation_from(&mut io::Cursor::new(with.as_slice())),
+            Some(6)
+        );
+        let (plain, _) = jpeg_with(&[], 64);
+        assert_eq!(
+            orientation_from(&mut io::Cursor::new(plain.as_slice())),
+            None
+        );
+        let (bytes, _) = jpeg_with(&[exif_app1()], 64);
+        let mut reader = io::Cursor::new(bytes.as_slice());
+        assert_eq!(
+            exif::Reader::new()
+                .read_from_container(&mut reader)
+                .ok()
+                .and_then(|exif| {
+                    exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+                        .and_then(|field| field.value.get_uint(0))
+                        .and_then(|value| u8::try_from(value).ok())
+                }),
+            Some(6),
+            "the exif crate agrees"
+        );
     }
 
     /// 其它容器照旧交给 exif crate：一张带 eXIf 块的 PNG 与一张普通的 PNG。

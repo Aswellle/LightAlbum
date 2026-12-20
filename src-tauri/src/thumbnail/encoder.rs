@@ -27,9 +27,10 @@
 //   通过读取文件头魔数字节识别真实格式，不依赖扩展名。
 
 use crate::error::Result;
+use crate::mem_budget::{ByteBudget, Permit};
 use crate::thumbnail::ThumbSize;
 use image::metadata::Orientation;
-use image::{imageops::FilterType, DynamicImage, ImageReader};
+use image::{imageops::FilterType, DynamicImage, ImageDecoder, ImageReader};
 use std::path::Path;
 
 /// native image crate 支持的格式扩展名
@@ -42,21 +43,64 @@ pub fn is_native_format(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// 单张图片允许的解码内存上限（按文件头里的尺寸估）。超过它的尺寸不是任何相机能
+/// 拍出来的，只会是损坏的文件头：解码器会按文件头里的尺寸一次性分配内存，必须在
+/// 解码之前拦下。
+pub const MAX_SINGLE_DECODE: u64 = 2 * 1024 * 1024 * 1024;
+
+/// 一张图解码后占多少内存：解码器按颜色类型报出的字节数，至少按每个像素 4 字节算。
+fn decode_bytes(width: u32, height: u32, native: u64) -> u64 {
+    native.max(u64::from(width) * u64::from(height) * 4)
+}
+
 /// 打开图片并按实际内容格式解码（不依赖扩展名），并应用 EXIF 方向。
 ///
 /// `image` 0.25 的 `ImageReader::decode()` 不会自动旋转/翻转像素；
 /// 手机竖拍照片（Orientation 5–8）如果不处理，缩略图会横躺。
-pub(crate) fn open_image(source: &Path) -> Result<DynamicImage> {
+///
+/// 返回的许可覆盖解码出来的位图：同时解码的位图总量因此受同一个内存预算约束
+/// （见 `mem_budget`）。调用方把它绑到一个变量上，位图还在用的时候不要丢。
+pub(crate) fn open_image(source: &Path) -> Result<(DynamicImage, Permit<'static>)> {
+    // EXIF 方向先读。TIFF 系文件读元数据要整个读进内存，自己也取内存许可：不能拿着
+    // 解码的许可再去等另一个，那样两个都等不到。
+    let orientation = read_exif_orientation(source).and_then(Orientation::from_exif);
+
     let reader = ImageReader::open(source)
         .map_err(|e| crate::error::AppError::Image(image::ImageError::IoError(e)))?
         .with_guessed_format()
         .map_err(|e| crate::error::AppError::Image(image::ImageError::IoError(e)))?;
 
-    let mut img = reader.decode().map_err(crate::error::AppError::Image)?;
-    if let Some(orientation) = read_exif_orientation(source).and_then(Orientation::from_exif) {
+    // 先看尺寸再解码：按文件头里的尺寸取内存许可，离谱的尺寸在分配内存之前拒绝。
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(crate::error::AppError::Image)?;
+    let (width, height) = decoder.dimensions();
+    let estimate = decode_bytes(width, height, decoder.total_bytes());
+    if estimate > MAX_SINGLE_DECODE {
+        return Err(too_large());
+    }
+    let permit = ByteBudget::shared().acquire(estimate);
+    // 与 `ImageReader::decode()` 相同的两道检查：输出缓冲不超过 image crate 默认的
+    // 512 MB，解码器自己的尺寸限制。
+    let mut limits = image::Limits::default();
+    limits
+        .reserve(decoder.total_bytes())
+        .map_err(crate::error::AppError::Image)?;
+    decoder
+        .set_limits(limits)
+        .map_err(crate::error::AppError::Image)?;
+
+    let mut img = DynamicImage::from_decoder(decoder).map_err(crate::error::AppError::Image)?;
+    if let Some(orientation) = orientation {
         img.apply_orientation(orientation);
     }
-    Ok(img)
+    Ok((img, permit))
+}
+
+fn too_large() -> crate::error::AppError {
+    crate::error::AppError::Image(image::ImageError::Limits(
+        image::error::LimitError::from_kind(image::error::LimitErrorKind::InsufficientMemory),
+    ))
 }
 
 /// 从文件容器读取 EXIF Orientation（1–8）。
@@ -92,14 +136,14 @@ pub(crate) fn apply_exif_orientation_bytes(bytes: &[u8], img: &mut DynamicImage)
 /// S/M 尺寸：resize_cover（正方形裁切，网格视图统一外观）
 /// L 尺寸  ：resize_contain（等比缩放不裁剪，保留原始宽高比供大图预览）
 pub fn generate_thumbnail(source: &Path, size: ThumbSize, quality: u8) -> Result<Vec<u8>> {
-    let img = open_image(source)?;
+    let (img, _permit) = open_image(source)?;
     generate_thumbnail_from_image(&img, size, quality)
 }
 
 /// 将两种尺寸一次解码、两次 resize，避免重复 IO
 /// S + M 均为网格用途，保持 resize_cover（正方形裁切）
 pub fn generate_thumbnails_pair(source: &Path, quality: u8) -> Result<(Vec<u8>, Vec<u8>)> {
-    let img = open_image(source)?;
+    let (img, _permit) = open_image(source)?;
     generate_thumbnails_pair_from_image(&img, quality)
 }
 
@@ -227,7 +271,31 @@ mod tests {
         // 2×1 JPEG，EXIF Orientation=6（顺时针 90°）；解码后应为 1×2。
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/orientation-6.jpg");
-        let image = open_image(&path).expect("decode oriented fixture");
+        let (image, _permit) = open_image(&path).expect("decode oriented fixture");
         assert_eq!((image.width(), image.height()), (1, 2));
+    }
+
+    /// 帧头里写着离谱尺寸的 JPEG：解码器会按它一次性分配内存，必须在解码之前拒绝。
+    #[test]
+    fn an_absurd_header_is_refused_before_anything_is_decoded() {
+        // SOI、SOF0（60000 × 60000，3 个分量）、SOS、EOI：没有任何扫描数据。
+        let mut bytes = vec![0xFF, 0xD8];
+        bytes.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08]);
+        bytes.extend_from_slice(&60_000u16.to_be_bytes());
+        bytes.extend_from_slice(&60_000u16.to_be_bytes());
+        bytes.extend_from_slice(&[0x03, 1, 0x11, 0, 2, 0x11, 1, 3, 0x11, 1]);
+        bytes.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x0C, 0x03]);
+        bytes.extend_from_slice(&[1, 0x00, 2, 0x00, 3, 0x00, 0x00, 0x3F, 0x00]);
+        bytes.extend_from_slice(&[0xFF, 0xD9]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("absurd.jpg");
+        std::fs::write(&path, bytes).unwrap();
+
+        let outcome = open_image(&path);
+
+        assert!(matches!(
+            outcome,
+            Err(crate::error::AppError::Image(image::ImageError::Limits(_)))
+        ));
     }
 }
