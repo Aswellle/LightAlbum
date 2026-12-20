@@ -888,16 +888,19 @@ fn process_task(
     update_db_thumbnails(db, &task.photo_id, &path_s, &path_m, large_path)?;
 
     // ── 更新缓存索引 ──
+    // 一次加锁记下这几档；超限时的逐出（包括扫描磁盘）由 cache 模块在锁外完成。
     {
-        let mut c = cache.lock().unwrap();
-        c.insert(&task.photo_id, ThumbSize::S.file_suffix(), path_s.clone());
-        c.insert(&task.photo_id, ThumbSize::M.file_suffix(), path_m.clone());
+        let mut sizes = vec![
+            (ThumbSize::S.file_suffix(), path_s.clone()),
+            (ThumbSize::M.file_suffix(), path_m.clone()),
+        ];
         if needs_large && path_l.exists() {
-            c.insert(&task.photo_id, ThumbSize::L.file_suffix(), path_l.clone());
+            sizes.push((ThumbSize::L.file_suffix(), path_l.clone()));
         }
         if needs_xl && path_xl.exists() {
-            c.insert(&task.photo_id, ThumbSize::Xl.file_suffix(), path_xl.clone());
+            sizes.push((ThumbSize::Xl.file_suffix(), path_xl.clone()));
         }
+        crate::thumbnail::cache::insert_sizes(cache, &task.photo_id, &sizes);
     }
 
     // ── 发送 thumb:ready 事件 ──

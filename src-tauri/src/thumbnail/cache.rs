@@ -14,13 +14,30 @@
 //   lru crate 内部用双向链表 + HashMap 实现 O(1) get/put/pop_lru。
 //   字节驱逐逻辑保持不变（pop_lru() 逐出最旧条目直到低于阈值）。
 //
-// API 不变：SharedCache / ThumbnailCache / new_shared / 所有方法签名均保持，
-// 其他模块无需改动。
+// 冷状态下的逐出：
+//   索引以 photo_id:size 为键，启动时无法从磁盘文件名反推 photo_id，所以每次启动
+//   之后索引都是空的（“冷”），只有磁盘总占用。占用超过上限、而索引里还没有可逐出
+//   的条目时，只能按修改时间删磁盘上最旧的文件。
+//   以前这发生在持有缓存锁的时候：每插入一张缩略图，就遍历、收集并排序整个缩略图
+//   目录，所有缩略图 worker 都在等它。现在：
+//   - 磁盘扫描在锁外进行，只保留最旧的一批候选（有上限），逐出直接从候选里取；
+//   - 删除按小批在锁内做，批与批之间放开锁；
+//   - 冷逐出同一时刻只有一个线程做，其它 worker 不等它；
+//   - 候选用完了还超限就再扫一次，直到降下来，或者磁盘上再没有本次运行之前写入
+//     的文件。
+//   只有本次运行开始之前就在磁盘上的文件才会成为候选：本次运行里写入的缩略图都在
+//   索引里，由 LRU 管理。
+//
+// 对外的是模块级函数：[`new_shared`]、[`insert_sizes`]、[`set_max_bytes`]、
+// [`rebuild_usage`]。会扫磁盘的三件事只在模块级提供，它们把扫描放在锁外；
+// `ThumbnailCache` 上不再有持锁扫描的版本。
 
 use lru::LruCache;
+use std::collections::{BinaryHeap, VecDeque};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, SystemTime};
 
 // ─────────────────────────────────────────────────────────
 //  常量
@@ -28,6 +45,21 @@ use std::sync::{Arc, Mutex};
 
 pub const DEFAULT_MAX_BYTES: u64 = 5 * 1024 * 1024 * 1024; // 5GB
 pub const MAX_INDEX_ENTRIES: usize = 100_000;
+/// 冷状态下最多记下多少个逐出候选（按修改时间最旧的一批）。用完了再扫一次磁盘。
+#[cfg(not(test))]
+const COLD_CANDIDATES: usize = 20_000;
+/// 测试里用小一点的上限：几个文件就能走到“候选用完再扫一次”。
+#[cfg(test)]
+const COLD_CANDIDATES: usize = 4;
+/// 冷逐出每批最多删多少个文件。删除在锁内做，批与批之间放开锁。
+#[cfg(not(test))]
+const COLD_EVICT_BATCH: usize = 64;
+/// 测试里一批只删 3 个：十几个文件就能走到“分几批删”。
+#[cfg(test)]
+const COLD_EVICT_BATCH: usize = 3;
+/// 文件的修改时间比“本次运行开始”早这么多，才算本次运行之前的文件。文件时间戳的
+/// 精度比系统时钟粗，刚写完的文件可能带着略早的时间戳。
+const SESSION_MARGIN: Duration = Duration::from_secs(2);
 
 // ─────────────────────────────────────────────────────────
 //  CacheEntry（不变）
@@ -37,6 +69,31 @@ pub const MAX_INDEX_ENTRIES: usize = 100_000;
 struct CacheEntry {
     path: PathBuf,
     size_bytes: u64,
+}
+
+/// 索引之外、可能需要逐出的一个磁盘文件：扫描时记下的大小与修改时间。
+///
+/// 逐出时再核对一次：对不上说明文件在扫描之后被重写（它现在是索引里的新条目），
+/// 不删。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ColdCandidate {
+    path: PathBuf,
+    size_bytes: u64,
+    modified: SystemTime,
+}
+
+impl Ord for ColdCandidate {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // BinaryHeap 是最大堆：修改时间最新的排在最前面，超过上限时先弹出它。
+        self.modified
+            .cmp(&other.modified)
+            .then_with(|| self.path.cmp(&other.path))
+    }
+}
+impl PartialOrd for ColdCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 // ─────────────────────────────────────────────────────────
@@ -53,6 +110,14 @@ pub struct ThumbnailCache {
     max_bytes: u64,
     /// 缩略图根目录（用于删除文件）
     thumb_dir: PathBuf,
+    /// 本次运行开始的时间。早于它的文件才会成为冷逐出的候选。
+    session_start: SystemTime,
+    /// 冷状态下的逐出候选，按修改时间从旧到新。
+    cold: VecDeque<ColdCandidate>,
+    /// 索引里没有可逐出的条目、候选也用完了，还需要一次冷逐出（见模块级 [`insert_sizes`]）。
+    pending_scan: bool,
+    /// 冷逐出的令牌：同一时刻只让一个线程做，见 [`evict_cold`]。
+    scan_turn: Arc<Mutex<()>>,
 }
 
 impl ThumbnailCache {
@@ -63,11 +128,20 @@ impl ThumbnailCache {
             used_bytes: 0,
             max_bytes,
             thumb_dir,
+            session_start: SystemTime::now(),
+            cold: VecDeque::new(),
+            pending_scan: false,
+            scan_turn: Arc::new(Mutex::new(())),
         }
     }
 
     fn key(photo_id: &str, size_suffix: &str) -> String {
         format!("{photo_id}:{size_suffix}")
+    }
+
+    /// 降到上限的九成为止：多逐出一截，免得每插一张都要再逐出一张。
+    fn target(&self) -> u64 {
+        (self.max_bytes as f64 * 0.90) as u64
     }
 
     // ── 查询（F-12 核心：get 从 O(N) → O(1)）──────────────
@@ -101,8 +175,11 @@ impl ThumbnailCache {
 
     // ── 写入（O(1)）──────────────────────────────────────
 
-    /// 记录新生成的缩略图（path 已写入磁盘）
-    pub fn insert(&mut self, photo_id: &str, size_suffix: &str, path: PathBuf) {
+    /// 记录新生成的缩略图（path 已写入磁盘）。
+    ///
+    /// 索引是冷的而磁盘又超了的时候，这里只登记一次冷逐出（[`Self::pending_scan`]），
+    /// 由调用方在锁外完成：见模块级的 [`insert_sizes`]。
+    fn insert(&mut self, photo_id: &str, size_suffix: &str, path: PathBuf) {
         let k = Self::key(photo_id, size_suffix);
 
         // 若已有旧条目，先移除以正确计算 used_bytes
@@ -130,8 +207,7 @@ impl ThumbnailCache {
     // ── 驱逐（LRU，O(1) per eviction）──────────────────
 
     fn evict_if_needed(&mut self, protected_key: &str) {
-        let target = (self.max_bytes as f64 * 0.90) as u64;
-        let protected_path = self.lru.peek(protected_key).map(|entry| entry.path.clone());
+        let target = self.target();
 
         while self.used_bytes > self.max_bytes {
             // 找到最旧且不是刚写入的条目。pop_lru 会移出条目；若恰好是
@@ -162,9 +238,9 @@ impl ThumbnailCache {
                     }
                 }
                 None => {
-                    // 索引里没有可逐出的条目（通常是启动时 rebuild_usage
-                    // 只统计了磁盘、没有填充 LRU）。退化为按 mtime 扫描磁盘。
-                    self.evict_oldest_from_disk(protected_path.as_deref(), target);
+                    // 索引里没有可逐出的条目（启动之后还没记下任何缩略图）：
+                    // 删磁盘上最旧的文件。
+                    self.evict_oldest_from_disk();
                     break;
                 }
             }
@@ -172,36 +248,42 @@ impl ThumbnailCache {
     }
 
     /// 索引为空时的兜底：按修改时间从旧到新删除磁盘文件。
-    fn evict_oldest_from_disk(&mut self, protected: Option<&Path>, target: u64) {
-        let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
-        let Ok(read) = std::fs::read_dir(&self.thumb_dir) else {
-            return;
-        };
-        for bucket in read.flatten() {
-            let bucket_path = bucket.path();
-            if !bucket_path.is_dir() {
-                continue;
-            }
-            let Ok(files_in_bucket) = std::fs::read_dir(&bucket_path) else {
-                continue;
-            };
-            for file in files_in_bucket.flatten() {
-                let path = file.path();
-                if !path.is_file() || protected == Some(path.as_path()) {
-                    continue;
-                }
-                let Ok(meta) = file.metadata() else { continue };
-                let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-                files.push((path, meta.len(), modified));
-            }
-        }
-        files.sort_by_key(|(_, _, modified)| *modified);
-        for (path, size, _) in files {
+    ///
+    /// 删除由 [`evict_cold`] 分批做、候选用完了还要扫磁盘，都不适合在锁内进行：
+    /// 这里只登记，等调用方在锁外完成。
+    fn evict_oldest_from_disk(&mut self) {
+        self.pending_scan = true;
+    }
+
+    /// 从候选里由旧到新删除，直到降到 `target` 以下，或者这一批
+    /// （[`COLD_EVICT_BATCH`] 个）用完。
+    fn evict_from_candidates(&mut self, target: u64) {
+        for _ in 0..COLD_EVICT_BATCH {
             if self.used_bytes <= target {
                 break;
             }
-            if std::fs::remove_file(&path).is_ok() {
-                self.used_bytes = self.used_bytes.saturating_sub(size);
+            let Some(candidate) = self.cold.pop_front() else {
+                break;
+            };
+            match std::fs::metadata(&candidate.path) {
+                // 扫描之后没人动过它：删掉。
+                Ok(meta)
+                    if meta.len() == candidate.size_bytes
+                        && meta.modified().ok() == Some(candidate.modified) =>
+                {
+                    if std::fs::remove_file(&candidate.path).is_ok() {
+                        self.used_bytes = self.used_bytes.saturating_sub(candidate.size_bytes);
+                    }
+                }
+                // 扫描之后被重写：现在是索引里的新条目，不删。它按新大小记在
+                // used_bytes 里，扫描时记下的旧大小不再对应任何文件。
+                Ok(_) => {
+                    self.used_bytes = self.used_bytes.saturating_sub(candidate.size_bytes);
+                }
+                // 已经不在了：扫描时记下的占用要扣掉。
+                Err(_) => {
+                    self.used_bytes = self.used_bytes.saturating_sub(candidate.size_bytes);
+                }
             }
         }
     }
@@ -234,7 +316,7 @@ impl ThumbnailCache {
     }
 
     /// 运行时调整缓存上限。上限降低时立即按 LRU 驱逐，直到回落到阈值内。
-    pub fn set_max_bytes(&mut self, max_bytes: u64) {
+    fn set_max_bytes(&mut self, max_bytes: u64) {
         self.max_bytes = max_bytes.max(1);
         if self.used_bytes > self.max_bytes {
             // 没有正在写入的条目，不需要保护任何 key。
@@ -253,32 +335,24 @@ impl ThumbnailCache {
         (self.used_bytes as f64 / self.max_bytes as f64 * 100.0).min(100.0)
     }
 
-    // ── 启动时重建索引（不变）────────────────────────────
+    /// 还有没有一次冷逐出没做完：索引是冷的、候选又不够，占用仍然超限。
+    fn pending_scan(&self) -> bool {
+        self.pending_scan
+    }
 
-    pub fn rebuild_usage(&mut self) {
-        // 索引以 photo_id:size 为键，无法从磁盘文件名反推 photo_id；
-        // 因此这里清空旧索引，只保留磁盘总占用。后续 insert 会重新填充，
-        // 超限时由 evict_oldest_from_disk 兜底。
+    /// 用一次磁盘扫描的结果更新状态：索引清空，占用为磁盘总量，候选为最旧的一批。
+    fn apply_scan(&mut self, scan: DiskScan) {
         self.lru.clear();
-        let mut total = 0u64;
-        if let Ok(read) = std::fs::read_dir(&self.thumb_dir) {
-            for bucket in read.flatten() {
-                let bucket_path = bucket.path();
-                if !bucket_path.is_dir() {
-                    continue;
-                }
-                if let Ok(files) = std::fs::read_dir(&bucket_path) {
-                    for file in files.flatten() {
-                        total += file.metadata().map(|m| m.len()).unwrap_or(0);
-                    }
-                }
-            }
-        }
-        self.used_bytes = total;
+        self.used_bytes = scan.total_bytes;
+        self.cold = scan.oldest;
+        self.pending_scan = false;
+    }
+
+    fn log_usage(&self) {
         tracing::info!(
             "ThumbnailCache: {} entries, {:.1} MB / {:.1} MB ({:.1}%)",
             self.entry_count(),
-            total as f64 / 1_048_576.0,
+            self.used_bytes as f64 / 1_048_576.0,
             self.max_bytes as f64 / 1_048_576.0,
             self.usage_percent(),
         );
@@ -286,62 +360,287 @@ impl ThumbnailCache {
 }
 
 // ─────────────────────────────────────────────────────────
-//  类型别名（不变）
+//  磁盘扫描（不持锁）
 // ─────────────────────────────────────────────────────────
 
+struct DiskScan {
+    total_bytes: u64,
+    /// 修改时间早于 `before` 的文件里最旧的一批，由旧到新。
+    oldest: VecDeque<ColdCandidate>,
+}
+
+/// 这个文件是不是在 `session_start` 之前（本次运行开始之前）写的。
+fn written_before_session(modified: SystemTime, session_start: SystemTime) -> bool {
+    // 扣不掉余量的时间戳没有意义，当作不是。
+    session_start
+        .checked_sub(SESSION_MARGIN)
+        .is_some_and(|limit| modified < limit)
+}
+
+/// 遍历缩略图目录：统计总占用，并找出 `before` 之前写入的、最旧的 `limit` 个文件。
+///
+/// 内存里只保留 `limit` 个候选，不随目录里的文件数增长。
+fn scan_disk(thumb_dir: &Path, before: SystemTime, limit: usize) -> DiskScan {
+    let mut total_bytes = 0u64;
+    let mut newest_first: BinaryHeap<ColdCandidate> = BinaryHeap::new();
+    let Ok(buckets) = std::fs::read_dir(thumb_dir) else {
+        return DiskScan {
+            total_bytes,
+            oldest: VecDeque::new(),
+        };
+    };
+    for bucket in buckets.flatten() {
+        let Ok(files) = std::fs::read_dir(bucket.path()) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let Ok(meta) = file.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            total_bytes += meta.len();
+            let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            if !written_before_session(modified, before) {
+                continue;
+            }
+            newest_first.push(ColdCandidate {
+                path: file.path(),
+                size_bytes: meta.len(),
+                modified,
+            });
+            if newest_first.len() > limit {
+                // 弹出的是最新的那个：留下的永远是最旧的 limit 个。
+                newest_first.pop();
+            }
+        }
+    }
+    let mut oldest: Vec<ColdCandidate> = newest_first.into_iter().collect();
+    oldest.sort();
+    DiskScan {
+        total_bytes,
+        oldest: oldest.into(),
+    }
+}
+
+// ─────────────────────────────────────────────────────────
+//  共享缓存上的操作：把磁盘扫描放在锁外
+// ─────────────────────────────────────────────────────────
+
+/// 类型别名（不变）
 pub type SharedCache = Arc<Mutex<ThumbnailCache>>;
 
 pub fn new_shared(thumb_dir: PathBuf, max_bytes: u64) -> SharedCache {
     Arc::new(Mutex::new(ThumbnailCache::new(thumb_dir, max_bytes)))
 }
 
+fn lock(shared: &SharedCache) -> MutexGuard<'_, ThumbnailCache> {
+    shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 刚才那一步登记了冷逐出：现在做（见 [`evict_cold`]）。
+fn settle(shared: &SharedCache) {
+    if lock(shared).pending_scan() {
+        evict_cold(shared);
+    }
+}
+
+/// 记录新生成的缩略图，必要时逐出旧文件。
+///
+/// 索引是冷的而磁盘又超了的时候，逐出需要一次磁盘扫描：扫描在锁外进行，其它
+/// worker 不用等它。
+pub fn insert_sizes(shared: &SharedCache, photo_id: &str, sizes: &[(&str, PathBuf)]) {
+    {
+        let mut cache = lock(shared);
+        for (size_suffix, path) in sizes {
+            cache.insert(photo_id, size_suffix, path.clone());
+        }
+    }
+    settle(shared);
+}
+
+/// 运行时调整缓存上限；需要磁盘扫描时同样放在锁外。
+pub fn set_max_bytes(shared: &SharedCache, max_bytes: u64) {
+    lock(shared).set_max_bytes(max_bytes);
+    settle(shared);
+}
+
+/// 重建索引：清空旧索引，统计磁盘占用，并记下最旧的一批候选。
+///
+/// 遍历在锁外进行，期间缩略图 worker 可以照常读写缓存。占用以扫描时的磁盘总量
+/// 为准；遍历期间新生成的缩略图算在总量里，但不在索引里，要等下次运行才会成为
+/// 逐出候选。
+pub fn rebuild_usage(shared: &SharedCache) {
+    let (thumb_dir, session_start) = {
+        let cache = lock(shared);
+        (cache.thumb_dir.clone(), cache.session_start)
+    };
+    let scan = scan_disk(&thumb_dir, session_start, COLD_CANDIDATES);
+    let mut cache = lock(shared);
+    cache.apply_scan(scan);
+    cache.log_usage();
+}
+
+/// 冷逐出：索引里没有可逐出的条目，从候选里由旧到新删磁盘文件，直到降下来；候选
+/// 用完了还超限就再扫一次磁盘（不持缓存锁），直到磁盘上再没有本次运行之前写入
+/// 的文件。删除按小批进行，每一批之间放开缓存锁。
+///
+/// 同一时刻只有一个线程做这件事：拿到令牌的那个会做到占用降下来为止，没拿到的
+/// 不等它，直接回去继续生成缩略图。
+fn evict_cold(shared: &SharedCache) {
+    let turn = lock(shared).scan_turn.clone();
+    let _turn = match turn.try_lock() {
+        Ok(turn) => turn,
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(TryLockError::WouldBlock) => return,
+    };
+    // 这一轮里候选是否非空、占用有没有变化：有候选却毫无变化，说明文件删不掉。
+    let (mut had_candidates, mut progressed) = (false, false);
+    loop {
+        {
+            let mut cache = lock(shared);
+            // 排在后面的线程进来时，前面的已经做完。
+            if !cache.pending_scan {
+                return;
+            }
+            let before = cache.used_bytes;
+            had_candidates |= !cache.cold.is_empty();
+            let target = cache.target();
+            cache.evict_from_candidates(target);
+            progressed |= cache.used_bytes != before;
+            if cache.used_bytes <= cache.max_bytes {
+                cache.pending_scan = false;
+                return;
+            }
+            if !cache.cold.is_empty() {
+                continue;
+            }
+        }
+        if had_candidates && !progressed {
+            // 有候选却一个都删不掉（被别的进程占着、没有权限）：再扫也是同一批文件。
+            let (over, max_bytes) = {
+                let mut cache = lock(shared);
+                cache.pending_scan = false;
+                (
+                    cache.used_bytes.saturating_sub(cache.max_bytes),
+                    cache.max_bytes,
+                )
+            };
+            tracing::warn!(
+                "Thumbnail cache is {over} bytes over the limit of {max_bytes}; \
+                 the oldest files could not be deleted"
+            );
+            return;
+        }
+        // 候选用完了还超限（或者还没有扫描过）：再扫一次，不持缓存锁。
+        let (thumb_dir, session_start) = {
+            let cache = lock(shared);
+            (cache.thumb_dir.clone(), cache.session_start)
+        };
+        let scan = scan_disk(&thumb_dir, session_start, COLD_CANDIDATES);
+        let mut cache = lock(shared);
+        if scan.oldest.is_empty() {
+            // 磁盘上只剩本次运行写入的文件，它们都在索引里；再扫也不会有新的候选。
+            cache.pending_scan = false;
+            tracing::warn!(
+                "Thumbnail cache is {} bytes over the limit with nothing left to evict",
+                cache.used_bytes.saturating_sub(cache.max_bytes)
+            );
+            return;
+        }
+        cache.cold = scan.oldest;
+        had_candidates = false;
+        progressed = false;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+
+    /// 测试里都只插一档。
+    fn insert(shared: &SharedCache, photo_id: &str, size_suffix: &str, path: PathBuf) {
+        insert_sizes(shared, photo_id, &[(size_suffix, path)]);
+    }
+
+    /// 把文件的修改时间设成 `ago` 秒之前，让“最旧”的顺序确定。
+    fn age(path: &Path, ago: u64) {
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(ago))
+            .unwrap();
+    }
+
+    fn write(path: &Path, len: usize) {
+        let mut file = std::fs::File::create(path).unwrap();
+        file.write_all(&vec![7u8; len]).unwrap();
+    }
+
+    /// 缩略图按 `thumbnails/{aa}/{hash}.{size}.webp` 放：先建一个桶目录。
+    fn bucket(temp: &tempfile::TempDir) -> PathBuf {
+        let bucket = temp.path().join("aa");
+        std::fs::create_dir_all(&bucket).unwrap();
+        bucket
+    }
+
+    /// 目录里还剩哪些文件名（按名字排序）。
+    fn remaining(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
 
     #[test]
     fn rebuild_usage_does_not_evict_the_newly_inserted_thumbnail() {
         let dir = tempfile::tempdir().unwrap();
-        let bucket = dir.path().join("aa");
-        std::fs::create_dir_all(&bucket).unwrap();
+        let bucket = bucket(&dir);
 
         // 模拟启动时已有 100 字节缩略图（LRU 索引为空）。
         let old = bucket.join("old.s.webp");
-        std::fs::write(&old, vec![0u8; 100]).unwrap();
+        write(&old, 100);
+        age(&old, 3_600);
 
-        let mut cache = ThumbnailCache::new(dir.path().to_path_buf(), 50);
-        cache.rebuild_usage();
-        assert_eq!(cache.used_bytes(), 100);
+        let shared = new_shared(dir.path().to_path_buf(), 50);
+        rebuild_usage(&shared);
+        assert_eq!(lock(&shared).used_bytes(), 100);
 
         // 新生成 60 字节缩略图：必须保留，旧的 100 字节按 mtime 兜底删除。
-        let new = bucket.join("new.s.webp");
-        std::fs::write(&new, vec![1u8; 60]).unwrap();
-        cache.insert("photo-new", "s", new.clone());
+        let fresh = bucket.join("fresh.s.webp");
+        write(&fresh, 60);
+        insert(&shared, "photo-new", "s", fresh.clone());
 
         assert!(
-            new.exists(),
+            fresh.exists(),
             "newly generated thumbnail must survive eviction"
         );
         assert!(!old.exists(), "old unindexed thumbnail should be evicted");
-        assert_eq!(cache.used_bytes(), 60);
+        assert_eq!(lock(&shared).used_bytes(), 60);
+        assert!(!lock(&shared).pending_scan());
     }
 
     #[test]
     fn lowering_max_bytes_evicts_least_recently_used_entries() {
         let dir = tempfile::tempdir().unwrap();
-        let bucket = dir.path().join("bb");
-        std::fs::create_dir_all(&bucket).unwrap();
+        let bucket = bucket(&dir);
 
-        let mut cache = ThumbnailCache::new(dir.path().to_path_buf(), 1_000);
+        let shared = new_shared(dir.path().to_path_buf(), 1_000);
         for (id, size) in [("p1", 100u8), ("p2", 100), ("p3", 100)] {
             let path = bucket.join(format!("{id}.s.webp"));
             std::fs::write(&path, vec![size; 100]).unwrap();
-            cache.insert(id, "s", path);
+            insert(&shared, id, "s", path);
         }
-        assert_eq!(cache.used_bytes(), 300);
+        assert_eq!(lock(&shared).used_bytes(), 300);
 
-        cache.set_max_bytes(150);
+        set_max_bytes(&shared, 150);
 
+        let cache = lock(&shared);
         assert!(cache.max_bytes() == 150);
         assert!(cache.used_bytes() <= 150);
         assert!(
@@ -353,5 +652,220 @@ mod tests {
             bucket.join("p3.s.webp").exists(),
             "most recent entry should survive"
         );
+    }
+
+    #[test]
+    fn a_cold_cache_evicts_the_oldest_files_first_and_keeps_files_written_this_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = bucket(&dir);
+        // 运行之前的三个文件：a 最旧，c 最新。
+        let a = bucket.join("a.s.webp");
+        let b = bucket.join("b.s.webp");
+        let c = bucket.join("c.s.webp");
+        write(&a, 100);
+        age(&a, 3_000);
+        write(&b, 100);
+        age(&b, 2_000);
+        write(&c, 100);
+        age(&c, 1_000);
+
+        let shared = new_shared(dir.path().to_path_buf(), 250);
+        rebuild_usage(&shared);
+        assert_eq!(lock(&shared).entry_count(), 0, "index starts cold");
+
+        // 新缩略图 100 字节：总共 400，上限 250，要删掉最旧的两个。
+        let fresh = bucket.join("fresh.m.webp");
+        write(&fresh, 100);
+        insert(&shared, "photo-fresh", "m", fresh.clone());
+
+        assert!(fresh.exists(), "the thumbnail written now must survive");
+        assert!(!a.exists(), "oldest file is evicted first");
+        assert!(!b.exists(), "next oldest is evicted to get under the limit");
+        assert!(c.exists(), "newest old file survives: 200 <= 250");
+        assert_eq!(lock(&shared).used_bytes(), 200);
+    }
+
+    /// 旧文件比一次扫描保留的候选多：候选用完之后接着扫，直到降下来为止。
+    /// 用户把上限从很大调小的时候就是这样。
+    #[test]
+    fn more_old_files_than_one_scan_keeps_are_evicted_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = bucket(&dir);
+        // 10 个运行之前的文件，序号越大越新。
+        for index in 0..10 {
+            let path = bucket.join(format!("{index:02}.s.webp"));
+            write(&path, 100);
+            age(&path, 3_000 - index as u64);
+        }
+
+        let shared = new_shared(dir.path().to_path_buf(), 250);
+        rebuild_usage(&shared);
+        let cache = lock(&shared);
+        assert_eq!(cache.used_bytes(), 1_000);
+        assert_eq!(cache.cold.len(), COLD_CANDIDATES, "one scan keeps a few");
+        drop(cache);
+
+        let fresh = bucket.join("fresh.m.webp");
+        write(&fresh, 100);
+        insert(&shared, "photo-fresh", "m", fresh.clone());
+
+        let cache = lock(&shared);
+        // 1 100 要降到上限的九成（225）以下：删掉 9 个旧文件，只剩最新的一个。
+        assert_eq!(cache.used_bytes(), 200);
+        assert!(!cache.pending_scan());
+        drop(cache);
+        assert_eq!(remaining(&bucket), ["09.s.webp", "fresh.m.webp"]);
+    }
+
+    /// 一次要删的文件比一批多：分几批删完，结果与一批删完一样。
+    #[test]
+    fn a_large_cold_eviction_is_done_in_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = bucket(&dir);
+        let count = COLD_EVICT_BATCH * 5;
+        for index in 0..count {
+            let path = bucket.join(format!("{index:03}.s.webp"));
+            write(&path, 10);
+            age(&path, 3_600 + count as u64 - index as u64);
+        }
+        let total = (count * 10) as u64;
+        let shared = new_shared(dir.path().to_path_buf(), total / 2);
+        rebuild_usage(&shared);
+        assert_eq!(lock(&shared).used_bytes(), total);
+
+        let fresh = bucket.join("fresh.m.webp");
+        write(&fresh, 10);
+        insert(&shared, "photo-fresh", "m", fresh.clone());
+
+        let cache = lock(&shared);
+        assert!(fresh.exists());
+        assert!(cache.used_bytes() <= total / 2, "{}", cache.used_bytes());
+        assert!(!cache.pending_scan());
+    }
+
+    /// 有候选却一个都删不掉（被别的进程占着）：不能反复重扫，记一条日志就停。
+    #[cfg(windows)]
+    #[test]
+    fn files_that_cannot_be_deleted_do_not_trap_the_eviction() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = bucket(&dir);
+        let old = bucket.join("old.s.webp");
+        write(&old, 300);
+        age(&old, 3_600);
+        // 不带删除共享的句柄：它开着的时候删除会失败。
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&old)
+            .unwrap();
+
+        let shared = new_shared(dir.path().to_path_buf(), 250);
+        rebuild_usage(&shared);
+        let fresh = bucket.join("fresh.m.webp");
+        write(&fresh, 100);
+        insert(&shared, "photo-fresh", "m", fresh.clone());
+
+        let cache = lock(&shared);
+        assert!(old.exists());
+        assert!(fresh.exists());
+        assert_eq!(cache.used_bytes(), 400);
+        assert!(!cache.pending_scan());
+        drop(cache);
+        drop(holder);
+    }
+
+    #[test]
+    fn a_candidate_rewritten_after_the_scan_is_not_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = bucket(&dir);
+        let old = bucket.join("old.s.webp");
+        write(&old, 300);
+        age(&old, 3_600);
+
+        let shared = new_shared(dir.path().to_path_buf(), 250);
+        rebuild_usage(&shared);
+
+        // 扫描之后这个文件被重写成了一张新的缩略图（大小变了），并记进了索引。
+        write(&old, 120);
+        insert(&shared, "photo-old", "s", old.clone());
+
+        assert!(old.exists(), "a rewritten file is a live thumbnail now");
+        // 旧的 300 字节不再对应任何文件；占用是重写后记进索引的 120。
+        let cache = lock(&shared);
+        assert_eq!(cache.used_bytes(), 120);
+        assert_eq!(cache.entry_count(), 1);
+    }
+
+    #[test]
+    fn candidates_that_disappeared_stop_counting_against_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = bucket(&dir);
+        let old = bucket.join("old.s.webp");
+        write(&old, 300);
+        age(&old, 3_600);
+
+        let shared = new_shared(dir.path().to_path_buf(), 100);
+        rebuild_usage(&shared);
+
+        // 用户（或别的清理工具）在扫描之后删掉了它。
+        std::fs::remove_file(&old).unwrap();
+
+        let fresh = bucket.join("fresh.m.webp");
+        write(&fresh, 50);
+        insert(&shared, "photo-fresh", "m", fresh.clone());
+
+        assert!(fresh.exists());
+        assert_eq!(lock(&shared).used_bytes(), 50);
+    }
+
+    #[test]
+    fn a_scan_keeps_only_the_oldest_files_and_only_those_older_than_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = bucket(&dir);
+        for index in 0..12 {
+            let path = bucket.join(format!("{index:02}.s.webp"));
+            write(&path, 10);
+            age(&path, 2_000 - index as u64);
+        }
+        let now = bucket.join("now.s.webp");
+        write(&now, 99);
+
+        // 扫描的是缓存根目录：缩略图在它下面的桶目录里。
+        let scan = scan_disk(dir.path(), SystemTime::now(), 5);
+
+        assert_eq!(scan.total_bytes, 12 * 10 + 99);
+        let names: Vec<_> = scan
+            .oldest
+            .iter()
+            .map(|c| c.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        // 最旧的 5 个，由旧到新；本次运行写的 now.s.webp 不在候选里。
+        assert_eq!(
+            names,
+            [
+                "00.s.webp",
+                "01.s.webp",
+                "02.s.webp",
+                "03.s.webp",
+                "04.s.webp"
+            ]
+        );
+    }
+
+    #[test]
+    fn lowering_the_limit_on_a_cold_cache_evicts_outside_the_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = bucket(&dir);
+        let old = bucket.join("old.s.webp");
+        write(&old, 400);
+        age(&old, 3_600);
+
+        let shared = new_shared(dir.path().to_path_buf(), 1_000);
+        rebuild_usage(&shared);
+        set_max_bytes(&shared, 100);
+
+        assert!(!old.exists());
+        assert_eq!(lock(&shared).used_bytes(), 0);
     }
 }

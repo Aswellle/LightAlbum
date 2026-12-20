@@ -175,10 +175,7 @@ pub fn run() {
 
             {
                 let cache = std::sync::Arc::clone(&state_arc.cache);
-                std::thread::spawn(move || {
-                    let mut c = cache.lock().unwrap();
-                    c.rebuild_usage();
-                });
+                std::thread::spawn(move || thumbnail::cache::rebuild_usage(&cache));
             }
 
             if startup_settings.thumbnail_backfill_on_startup {
