@@ -23,7 +23,7 @@
 //
 // 原图只读：这里永远以只读方式打开，不写、不移动、不删除用户的文件。
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{BufReader, Seek, SeekFrom};
 use std::path::Path;
 
@@ -132,10 +132,11 @@ fn refused_because_someone_writes(error: &std::io::Error) -> bool {
 fn open_readonly(path: &Path) -> std::io::Result<File> {
     #[cfg(windows)]
     {
+        use std::fs::OpenOptions;
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_SHARE_READ: u32 = 0x1;
         const FILE_SHARE_DELETE: u32 = 0x4;
-        fs::OpenOptions::new()
+        OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
             .open(path)
@@ -150,6 +151,7 @@ fn open_readonly(path: &Path) -> std::io::Result<File> {
 mod tests {
     use super::*;
     use crate::metadata::dimensions;
+    use std::fs;
     use std::io::Write;
     use std::path::PathBuf;
 

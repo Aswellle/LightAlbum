@@ -186,7 +186,7 @@ impl WatchIngress {
     pub fn release(&self, count: usize) {
         let _ = self
             .queued
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
                 Some(queued.saturating_sub(count))
             });
     }

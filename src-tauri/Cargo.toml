@@ -6,8 +6,10 @@ version     = "0.7.3"
 description = "LightAlbum - Local Photo Manager"
 authors     = []
 edition     = "2021"
-# tauri-plugin-updater / tauri-plugin-process 2.14.x / 2.4.x require Rust 1.90.
-rust-version = "1.90"
+# `AtomicUsize::try_update`（取代已弃用的 `fetch_update`）从 Rust 1.99 起才有；
+# 在此之前 tauri-plugin-updater / tauri-plugin-process 2.14.x / 2.4.x 要求 1.90。
+# 与 CI 使用的工具链保持一致，见仓库根目录的 rust-toolchain.toml。
+rust-version = "1.99"
 
 [lib]
 name       = "light_album_lib"
@@ -76,7 +78,6 @@ xxhash-rust = { version = "0.8", features = ["xxh64"] }
 
 # 并发
 rayon              = "1.9"    # 线程池（缩略图生成）
-crossbeam-queue    = "0.3"    # 无锁队列
 crossbeam-channel  = "0.5"    # 跨线程通信
 
 # 工具

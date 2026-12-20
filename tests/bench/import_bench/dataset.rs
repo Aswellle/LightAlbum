@@ -195,7 +195,7 @@ fn list_samples(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     loop {
         let mut taken = false;
-        for (_, members) in families.iter_mut() {
+        for members in families.values_mut() {
             if !members.is_empty() {
                 out.push(members.remove(0));
                 taken = true;
