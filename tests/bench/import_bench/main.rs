@@ -54,6 +54,9 @@ const WATCH_TIMEOUT: Duration = Duration::from_secs(300);
 const PENDING_WHERE: &str =
     "is_deleted = 0 AND file_hash != '' AND (thumbnail_s IS NULL OR thumbnail_m IS NULL)";
 
+/// `large` 模式的大文件序号从哪里开始：远在普通文件的序号之外，不会撞名。
+const LARGE_FIRST: usize = 10_000_000;
+
 const HELP: &str = "\
 模式
   generate            生成文件集（其它模式缺文件集时会自动生成）
@@ -63,7 +66,7 @@ const HELP: &str = "\
   modify   [--pct P]  改写 P% 文件内容后重扫（重复运行请递增 --generation）
   touch    [--pct P]  只改 P% 文件的 mtime 后重扫
   churn    [--pct P]  新增 / 删除 / 改名各 P% 后重扫
-  large    [--large-files N] [--large-mb N]  追加 N 个大文件后重扫
+  large    [--large-files N] [--large-mb N]  追加 N 个大文件后重扫（扫完即删；之后的 noop 会把它们记成缺失）
   perm     [--n N]  数据集里放一个读不了的目录：扫描是否报错并继续、是否误标缺失
   thumbs   [--workers N]  用真实缩略图流水线为整个库生成 S + M
   watch-register      只测 watch() 的注册耗时
@@ -1047,6 +1050,8 @@ fn mode_import(args: &Args) -> BenchResult<()> {
 
     // 本次扫描预计需要完整读取（哈希）的字节数。
     let (mut changed, mut rehash_bytes) = (0usize, 0u64);
+    // `large` 模式追加的大文件：量完之后删掉。
+    let mut large_paths: Vec<PathBuf> = Vec::new();
     let bytes_of = |indices: &[usize]| -> u64 {
         indices
             .iter()
@@ -1094,26 +1099,19 @@ fn mode_import(args: &Args) -> BenchResult<()> {
         }
         "large" => {
             // 追加 n 个大文件（合法 JPEG 头 + 伪随机尾部），测大文件的哈希吞吐与内存。
-            let cursor_file = state.join("large-cursor.txt");
-            let first: usize = fs::read_to_string(&cursor_file)
-                .ok()
-                .and_then(|text| text.trim().parse().ok())
-                .unwrap_or(10_000_000);
-            changed = dataset::add_large(&spec, first, args.large_files, args.large_mb)
+            // 它们只为这一次扫描而存在，扫完就删：留着会混进之后每个场景的数据集
+            // （上次异常退出没删掉的也在这里先清掉）。
+            let dir = spec.root.join("large");
+            clear_dir(&dir);
+            changed = dataset::add_large(&spec, LARGE_FIRST, args.large_files, args.large_mb)
                 .map_err(|e| e.to_string())?;
-            rehash_bytes = (0..args.large_files)
-                .map(|k| {
-                    dataset::file_bytes(
-                        &spec
-                            .root
-                            .join("large")
-                            .join(format!("BIG_{:08}.jpg", first + k)),
-                    )
-                })
+            large_paths = (0..args.large_files)
+                .map(|k| dir.join(format!("BIG_{:08}.jpg", LARGE_FIRST + k)))
+                .collect();
+            rehash_bytes = large_paths
+                .iter()
+                .map(|path| dataset::file_bytes(path))
                 .sum();
-            fs::create_dir_all(&state).map_err(|e| e.to_string())?;
-            fs::write(&cursor_file, (first + args.large_files).to_string())
-                .map_err(|e| e.to_string())?;
         }
         other => return Err(format!("unsupported import mode: {other}")),
     }
@@ -1167,6 +1165,12 @@ fn mode_import(args: &Args) -> BenchResult<()> {
     report.rate("event_payload_mb", payload, "MB");
     let db_mb = file_mb(&db_path) + file_mb(&db_path.with_extension("db-wal"));
     report.rate("db_mb", db_mb, "MB");
+
+    for path in &large_paths {
+        if let Err(e) = fs::remove_file(path) {
+            eprintln!("{}: cannot remove: {e}", path.display());
+        }
+    }
 
     report.print(args.json);
     Ok(())
