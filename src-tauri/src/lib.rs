@@ -153,6 +153,8 @@ pub fn run() {
                     .unwrap()
                     .set_resource_dir(resource_dir);
             }
+            // sidecar 空闲回收：空闲超过 30 秒就结束它，不等下一次请求。
+            thumbnail::sidecar::spawn_reaper(std::sync::Arc::clone(&state_arc.sidecar));
 
             let startup_settings = state_arc.load_settings();
 
