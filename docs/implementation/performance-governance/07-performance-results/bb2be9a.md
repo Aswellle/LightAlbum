@@ -1,5 +1,8 @@
 # 性能结果 · bb2be9a（不改 Schema 的修复）
 
+> 后续：这份结果里“回退与不足”的两项（小文件冷导入的内核态 CPU、overflow / burst 的收敛）
+> 在之后的提交里解决，最终状态的数字与更正见 `131354d.md`。
+
 - **日期**：2026-12-20，03:34–04:04（一条脚本按场景 A-B-A-B 交替跑完：每个场景先跑基线、再跑新二进制，重复的场景逐次交替）
 - **机器**：Windows 11 10.0.22631，8 逻辑核，16 GB 内存，NVMe Samsung PM991a 512 GB（D:，NTFS）
 - **构建**：两个二进制都是 `bench` profile（继承 release：`lto = true`、`codegen-units = 1`、`opt-level = 3`），rustc 1.94.0；新二进制在 `bb2be9a` 上全量编译 47 分 37 秒
