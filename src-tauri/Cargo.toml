@@ -124,11 +124,14 @@ name    = "import_bench"
 path = "../tests/bench/import_bench/main.rs"
 harness = false
 
-# 内存许可读物理内存总量（src/mem_budget.rs）
+# 内存许可读物理内存总量；文件监听的看护线程用内核的变化通知
+# （src/mem_budget.rs、src/scanner/supervisor.rs）
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Storage_FileSystem",
     "Win32_System_SystemInformation",
+    "Win32_System_Threading",
 ] }
 
 [target.'cfg(unix)'.dependencies]

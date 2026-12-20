@@ -27,6 +27,7 @@ use crate::db::{
 };
 use crate::error::{AppError, Result};
 use crate::scanner::consumer::{self, WatchContext};
+use crate::scanner::supervisor::{self, SharedWatcher};
 use crate::scanner::watcher::{self as fs_watcher, FsWatcher};
 use crate::thumbnail::{
     cache::{self, SharedCache},
@@ -36,7 +37,7 @@ use crate::thumbnail::{
 use r2d2_sqlite::SqliteConnectionManager;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 // ─────────────────────────────────────────────────────────
 //  公开类型别名
@@ -44,6 +45,9 @@ use std::sync::{Arc, Mutex};
 
 pub type DbPool = r2d2::Pool<SqliteConnectionManager>;
 pub type DbConn = r2d2::PooledConnection<SqliteConnectionManager>;
+
+/// 拿监听器的锁最多等多久（见 `AppState::lock_watcher`）。
+const WATCHER_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// 持久化图库 revision。
 ///
@@ -137,11 +141,16 @@ pub struct AppState {
     pub sidecar: Arc<Mutex<SidecarHandle>>,
 
     /// 文件系统监听器（Round-5 F-03：原死代码，现接入）
-    /// Mutex 保护，供 import_scan / folders_remove 命令动态注册/注销路径
-    pub watcher: Mutex<Option<FsWatcher>>,
+    /// Mutex 保护，供 import_scan / folders_remove 命令动态注册/注销路径；监听的看护
+    /// 线程（`scanner::supervisor`）也通过它操作，所以由 `SharedWatcher` 在两处共享。
+    pub watcher: SharedWatcher,
 
     /// watcher 入口的状态。停止监听时要放开它持有的通道发送端，消费线程才会退出。
+    /// 它也说明监听是否在运行：停止时可能拿不到监听器的锁（见 `stop_watcher`）。
     pub watch_ingress: Mutex<Option<Arc<fs_watcher::WatchIngress>>>,
+
+    /// 看护线程的停止标志。停止监听时置位，线程看到它就退出；应用不等它。
+    pub watch_supervisor_stop: Mutex<Arc<AtomicBool>>,
 
     /// 串行化 settings.json 的读-改-写。
     /// 主题、排序、布局、侧边栏宽度等来自不同组件的防抖保存可能同时到达，
@@ -254,8 +263,9 @@ impl AppState {
             pipeline: Mutex::new(None),
             cache,
             sidecar,
-            watcher: Mutex::new(None),
+            watcher: SharedWatcher::empty(),
             watch_ingress: Mutex::new(None),
+            watch_supervisor_stop: Mutex::new(Arc::new(AtomicBool::new(false))),
             settings_lock: Mutex::new(()),
             verify_locks: Mutex::new(std::collections::HashMap::new()),
             hmac_secret,
@@ -390,8 +400,9 @@ impl AppState {
     /// 调用时机：lib.rs setup，在 start_pipeline 之后。
     /// 注意：watcher（Debouncer）必须保持存活，存入 self.watcher。
     pub fn start_watcher(&self, app: tauri::AppHandle) {
-        // 已启动时不重复创建监听线程（设置页可反复开关）。
-        if self.watcher.lock().unwrap().is_some() {
+        // 已启动时不重复创建监听线程（设置页可反复开关）。是否在运行以入口为准：停止
+        // 监听时可能拿不到监听器的锁（见 stop_watcher），槽位里会留着上一个监听器。
+        if self.watch_ingress.lock().unwrap().is_some() {
             return;
         }
 
@@ -417,19 +428,29 @@ impl AppState {
             }
         };
 
-        // 3. 为每个已有文件夹注册监听
+        // 3. 为每个已有文件夹注册监听。目录现在不在的（离线的卷、启动时还没接上）记
+        //    下来交给看护线程，等它回来再注册。
+        let mut registered: Vec<PathBuf> = Vec::new();
+        let mut unavailable: Vec<PathBuf> = Vec::new();
         for folder in &folders {
             let path = PathBuf::from(folder);
-            if path.exists() {
-                if let Err(e) = fs_watcher::watch_folder(&mut watcher, &path) {
+            match fs_watcher::watch_folder(&mut watcher, &path) {
+                Ok(()) => registered.push(path),
+                Err(e) => {
                     tracing::warn!("Failed to watch folder {folder}: {e}");
+                    unavailable.push(path);
                 }
             }
         }
 
         // 4. 保存 watcher（必须在 spawn 前，确保其存活时间覆盖整个 app 生命周期）
-        *self.watcher.lock().unwrap() = Some(watcher);
+        let Some(mut slot) = self.lock_watcher() else {
+            return;
+        };
+        *slot = Some(watcher);
+        drop(slot);
         *self.watch_ingress.lock().unwrap() = Some(Arc::clone(&ingress));
+        let supervisor_ingress = Arc::clone(&ingress);
 
         // 5. 后台线程：消费提示 → 与磁盘核对 → 更新 DB → 入队缩略图 → 通知前端。
         // 提示丢了（通道满、监听出错）或者出现新目录时，由它安排对账。
@@ -453,6 +474,26 @@ impl AppState {
             return;
         }
 
+        // 6. 看护线程：监听根离线又回来时重新注册并对账、交叉核对事件有没有在 notify 的
+        //    事件线程上丢掉、定期把 WAL 并回主文件。停止监听时在 stop_watcher 里叫停。
+        let stop = Arc::new(AtomicBool::new(false));
+        *self.watch_supervisor_stop.lock().unwrap() = Arc::clone(&stop);
+        let ctx = supervisor::Context {
+            db: self.db.clone(),
+            ingress: supervisor_ingress,
+            handle: supervisor::as_handle(&self.watcher),
+            registered,
+            unavailable,
+            poll: supervisor::POLL,
+            checkpoint: supervisor::CHECKPOINT,
+        };
+        if let Err(e) = std::thread::Builder::new()
+            .name("watch-supervisor".into())
+            .spawn(move || supervisor::run(ctx, stop))
+        {
+            tracing::error!("Failed to start the watcher supervisor thread: {e}");
+        }
+
         tracing::info!("Filesystem watcher started for {} folder(s)", folders.len());
     }
 
@@ -461,12 +502,42 @@ impl AppState {
     /// 先放开入口持有的通道发送端，再丢弃 watcher：两边的发送端都没了，通道
     /// 关闭，后台消费线程自行退出，并取消正在跑的对账。
     pub fn stop_watcher(&self) {
+        // 先让看护线程停下：它在动监听器之前会再看一眼这个标志。
+        self.watch_supervisor_stop
+            .lock()
+            .unwrap()
+            .store(true, Ordering::SeqCst);
         if let Some(ingress) = self.watch_ingress.lock().unwrap().take() {
             ingress.close();
         }
-        let mut lock = self.watcher.lock().unwrap();
-        if lock.take().is_some() {
-            tracing::info!("Filesystem watcher stopped");
+        // 看护线程可能正拿着监听器的锁，在一条不通的网络路径上等系统调用返回，所以这
+        // 里有时间限制。等不到也不妨碍退出：监听器留在槽位里，下次启动监听时被替换，
+        // 或者随 AppState 一起销毁。不去等看护线程退出，理由相同。
+        if let Some(mut slot) = self.lock_watcher() {
+            if slot.take().is_some() {
+                tracing::info!("Filesystem watcher stopped");
+            }
+        }
+    }
+
+    /// 拿监听器的锁，最多等 [`WATCHER_LOCK_WAIT`]。
+    ///
+    /// 看护线程会拿着这把锁注册 / 注销监听根，而注册一个不通的网络路径要等系统调用
+    /// 返回。等不到就返回 `None`：调用方宁可这一步不做，也不能卡住 IPC 或应用退出。
+    fn lock_watcher(&self) -> Option<MutexGuard<'_, Option<FsWatcher>>> {
+        let deadline = std::time::Instant::now() + WATCHER_LOCK_WAIT;
+        loop {
+            match self.watcher.try_lock() {
+                Ok(slot) => return Some(slot),
+                Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+                Err(TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    tracing::warn!("The filesystem watcher is busy; skipping this step");
+                    return None;
+                }
+            }
         }
     }
 

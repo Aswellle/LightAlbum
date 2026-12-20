@@ -109,6 +109,9 @@ pub struct WatchIngress {
     queued: AtomicUsize,
     /// 到目前为止因为积压到上限而没有收下的提示数。
     dropped_hints: AtomicU64,
+    /// 到目前为止到达入口的提示数（收下的和没收下的都算）。看护线程拿它与内核的
+    /// 变化通知交叉核对，判断事件有没有在 notify 的事件线程上丢掉。
+    received: AtomicU64,
     /// 通道的发送端：送提示、发空批叫醒消费线程都用它。
     wake: Mutex<Option<mpsc::SyncSender<Vec<FsChange>>>>,
 }
@@ -155,6 +158,7 @@ impl WatchIngress {
         if count == 0 {
             return;
         }
+        self.received.fetch_add(count as u64, Ordering::Relaxed);
         if self.queued.load(Ordering::Relaxed) + count > INGRESS_CAPACITY {
             self.dropped(changes);
             return;
@@ -195,6 +199,11 @@ impl WatchIngress {
     /// 到目前为止没有收下的提示数。
     pub fn dropped_hints(&self) -> u64 {
         self.dropped_hints.load(Ordering::Relaxed)
+    }
+
+    /// 到目前为止到达入口的提示数（收下的和没收下的都算）。
+    pub fn hints_received(&self) -> u64 {
+        self.received.load(Ordering::Relaxed)
     }
 
     fn dropped(&self, changes: Vec<FsChange>) {
@@ -635,6 +644,22 @@ mod tests {
         assert_eq!(ingress.queued(), INGRESS_CAPACITY);
         assert_eq!(ingress.dropped_hints(), 2);
         assert_eq!(ingress.reconcile_requests(), 1);
+    }
+
+    #[test]
+    fn arrived_hints_are_counted_whether_or_not_they_are_kept() {
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let ingress = WatchIngress::new(tx);
+        ingress.submit(hinted(&["/photos/a.jpg"]));
+        // 第二批送不进去（批数排满），但事件确实到了。
+        ingress.submit(hinted(&["/photos/b.jpg", "/photos/c.jpg"]));
+        assert_eq!(ingress.hints_received(), 3);
+        ingress.submit(Vec::new());
+        assert_eq!(
+            ingress.hints_received(),
+            3,
+            "an empty batch is not an arrival"
+        );
     }
 
     #[test]
