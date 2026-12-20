@@ -541,6 +541,17 @@ impl AppState {
         }
     }
 
+    /// 启动时对账一次（设置里的 `reconcile_on_startup`）。
+    ///
+    /// 只是向监听入口登记一个“全部监听根”的请求，由消费线程按它平时的节奏执行：
+    /// 同一时刻只有一个对账、两次之间至少间隔 [`consumer::Tuning`] 的间隔、离线的
+    /// 监听根跳过并保留请求。监听没有在运行时什么都不做——没有消费线程，登记了
+    /// 也没有人处理。
+    pub fn request_startup_reconcile(&self) {
+        let ingress = self.watch_ingress.lock().unwrap_or_else(|p| p.into_inner());
+        request_reconcile_all(ingress.as_deref());
+    }
+
     /// 动态注册新文件夹（import_scan 成功后调用）
     pub fn register_watch(&self, path: &PathBuf) {
         let mut lock = self.watcher.lock().unwrap();
@@ -809,6 +820,9 @@ pub struct AppSettings {
     pub thumbnail_threads: u32,
     /// 是否启用文件系统实时监听
     pub file_watcher_enabled: bool,
+    /// 启动时是否对账一次：应用没运行的这段时间里发生的变化没有事件可收，
+    /// 只能靠重新扫描发现。默认关闭——大图库每次启动都要遍历一遍。
+    pub reconcile_on_startup: bool,
     /// 是否在滚动时预加载缩略图（前端偏好）
     pub preload_thumbnails: bool,
     /// 启动时是否为缺失缩略图排队补全
@@ -857,6 +871,7 @@ impl Default for AppSettings {
             thumbnail_cache_limit_mb: 5120,
             thumbnail_threads: 0,
             file_watcher_enabled: true,
+            reconcile_on_startup: false,
             preload_thumbnails: true,
             thumbnail_backfill_on_startup: true,
             ocr_enabled: false,
@@ -884,9 +899,48 @@ fn replace_file(
     std::fs::rename(temporary, path)
 }
 
+/// 向监听入口登记一个“全部监听根”的对账请求。监听没有在运行时只记一条日志。
+fn request_reconcile_all(ingress: Option<&fs_watcher::WatchIngress>) -> bool {
+    match ingress {
+        Some(ingress) => {
+            tracing::info!("Reconciling the library on startup");
+            ingress.request_reconcile(fs_watcher::ReconcileScope::All);
+            true
+        }
+        None => {
+            tracing::warn!("Startup reconcile requested, but the file watcher is not running");
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod settings_file_tests {
     use super::replace_file;
+
+    /// 监听在运行：登记一个覆盖全部监听根的请求，消费线程取得走。
+    #[test]
+    fn startup_reconcile_is_registered_with_the_running_watcher() {
+        use super::request_reconcile_all;
+        use crate::scanner::watcher::{ReconcileScope, WatchIngress};
+        use std::sync::mpsc;
+
+        let (wake, _keep_alive) = mpsc::sync_channel(1);
+        let ingress = WatchIngress::new(wake);
+
+        assert!(request_reconcile_all(Some(&ingress)));
+        assert!(matches!(
+            ingress.take_reconcile_request(),
+            Some(ReconcileScope::All)
+        ));
+        assert!(ingress.take_reconcile_request().is_none());
+    }
+
+    /// 监听没有在运行：不登记，也不会出错。
+    #[test]
+    fn startup_reconcile_does_nothing_without_a_watcher() {
+        assert!(!super::request_reconcile_all(None));
+    }
 
     /// 旧文件被完整的新内容换掉，上次留下的临时文件被复用，最后不留临时文件。
     #[test]

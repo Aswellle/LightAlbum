@@ -75,6 +75,8 @@ export interface AppSettings {
   thumbnailThreads: number
   /** 是否启用文件系统实时监听 */
   fileWatcherEnabled: boolean
+  /** 启动时是否对账一次（应用没运行期间的变化没有事件可收）；需要实时监听开启 */
+  reconcileOnStartup?: boolean
   /** 是否在滚动时预加载缩略图 */
   preloadThumbnails: boolean
   /** 启动时是否补全缺失缩略图 */
