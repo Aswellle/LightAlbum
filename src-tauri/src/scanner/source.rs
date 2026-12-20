@@ -1,11 +1,10 @@
 // src-tauri/src/scanner/source.rs
 //
-// 读一个源文件：只打开一次。
+// 读一个源文件：只打开一次，文件头只读一遍。
 //
 // 导入与 watcher 同步要读三样东西：EXIF、像素尺寸、哈希。以前它们各开各的句柄，
-// 再加上读前、读后各一次“是否有人开着它写”的独占探测，一个文件要打开五次。
-// 开着实时防护的 Windows 上，每次读取类的打开都要同步等一次扫描，打开次数
-// 本身就是成本（见 07-performance-results/bb2be9a.md）。
+// 再加上读前、读后各一次“是否有人开着它写”的独占探测，一个文件要打开五次；
+// 读 EXIF 与读尺寸各建一个缓冲，同一段文件头要从磁盘读上两三遍。
 //
 // 现在整个读取只握着一个句柄，而且这个句柄同时回答“有没有人在写”：
 //
@@ -18,6 +17,10 @@
 //     上的采样对不上就说明它被替换或删除了，这一轮不采用读到的内容。
 //   - 其它平台没有共享模式，就是普通的只读打开，读前读后的 stat 比对照旧。
 //
+// 文件头只从磁盘读一遍：EXIF 与像素尺寸共用 [`READ_BUFFER`] 这一段缓冲，JPEG 走一遍
+// 文件头两样都取到（`metadata::exif::extract_head_from`）。每个文件读多少是有数的：
+// 文件头最多一个缓冲，然后哈希把整个文件读一遍。
+//
 // 原图只读：这里永远以只读方式打开，不写、不移动、不删除用户的文件。
 
 use std::fs::{self, File};
@@ -29,8 +32,10 @@ use crate::error::Result;
 use crate::metadata::exif::ExifData;
 use crate::metadata::{exif as exif_meta, hasher};
 
-/// 读文件头时一次读多少。JPEG 的帧头和 EXIF 段几乎总在这一段里。
-const READ_BUFFER: usize = 64 * 1024;
+/// 读文件头时一次读多少。相机 JPEG 的 EXIF 段和帧头几乎总在这一段里；比它长的段
+/// 按实际长度读。它也是每个文件多读的上限：哈希随后要把整个文件读一遍，文件头
+/// 这部分会读两次，缓冲越大浪费得越多（网络盘上是实打实的流量）。
+const READ_BUFFER: usize = 32 * 1024;
 
 /// 打开一个源文件失败的原因。
 #[derive(Debug)]
@@ -86,10 +91,8 @@ impl Source {
     /// EXIF 解析不出来不算失败：那种文件照常入库，只是元数据为空。真正读不了
     /// （权限、I/O 错误）才返回错误。
     pub fn exif(&mut self) -> Result<ExifData> {
-        let mut data = exif_meta::extract_from(&mut Self::reader(&mut self.file)?)?;
         let mut reader = Self::reader(&mut self.file)?;
-        exif_meta::enrich_dimensions_from(&mut data, &mut reader, self.extension.as_deref());
-        Ok(data)
+        exif_meta::extract_head_from(&mut reader, self.extension.as_deref())
     }
 
     /// 从头读一遍，算 xxHash64。
@@ -196,6 +199,70 @@ mod tests {
             dimensions::read(&path),
             Some((20, 10)),
             "the path based helper agrees"
+        );
+    }
+
+    /// 一张没有 EXIF 的 JPEG，文件比缓冲大得多（噪声压缩不动）。
+    fn big_jpeg(dir: &Path, name: &str) -> PathBuf {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut pixels = Vec::with_capacity(640 * 480 * 3);
+        for _ in 0..640 * 480 * 3 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            pixels.push(state as u8);
+        }
+        let image =
+            image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(640, 480, pixels).unwrap());
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        image
+            .write_to(&mut encoded, image::ImageFormat::Jpeg)
+            .unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, encoded.get_ref()).unwrap();
+        path
+    }
+
+    /// 记下一共向底层读了多少字节。
+    struct Tally<R> {
+        inner: R,
+        read: usize,
+    }
+
+    impl<R: std::io::Read> std::io::Read for Tally<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.read += n;
+            Ok(n)
+        }
+    }
+
+    impl<R: Seek> Seek for Tally<R> {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    #[test]
+    fn the_head_is_read_from_the_file_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = big_jpeg(dir.path(), "a.jpg");
+        let mut reader = BufReader::with_capacity(
+            READ_BUFFER,
+            Tally {
+                inner: File::open(&path).unwrap(),
+                read: 0,
+            },
+        );
+        assert!(reader.get_ref().inner.metadata().unwrap().len() > 4 * READ_BUFFER as u64);
+
+        let data = exif_meta::extract_head_from(&mut reader, Some("jpg")).unwrap();
+
+        assert_eq!((data.width, data.height), (Some(640), Some(480)));
+        assert!(
+            reader.get_ref().read <= READ_BUFFER,
+            "read {} bytes from the file; one buffer is {READ_BUFFER}",
+            reader.get_ref().read
         );
     }
 

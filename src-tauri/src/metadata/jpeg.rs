@@ -13,6 +13,9 @@
 //
 // 拿不准的文件（文件头长得离谱、走到一半文件就没了）不在这里下结论，调用方会
 // 退回 exif crate。
+//
+// 导入时还要读像素尺寸，它也在同一段文件头里（第一个 SOF 段）。[`read_header`] 走的
+// 是同一条路，顺路把两样都取出来：文件头只从磁盘读一遍。
 
 use std::io::{self, BufRead};
 
@@ -36,6 +39,18 @@ pub(crate) enum ExifSegment {
     TooLarge,
 }
 
+/// 文件头走一遍的结论（[`read_header`]）。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum HeaderWalk {
+    /// 见到了能用的帧头，尺寸就在里面。前一项是 `Exif\0\0` 之后的部分，没有 Exif
+    /// 段时为 `None`。
+    Frame(Option<Vec<u8>>, (u32, u32)),
+    /// 扫描数据或文件结束先到，没有能用的帧头：尺寸交给完整解码。Exif 照常给出。
+    NoFrame(Option<Vec<u8>>),
+    /// 文件头超过 [`HEADER_LIMIT`]，没有走完：不下结论。
+    Unfinished,
+}
+
 /// 在 JPEG 的段里找 Exif。`reader` 位于文件开头。
 ///
 /// 文件在读到一半就没了时返回 `UnexpectedEof`，其它 I/O 错误原样返回。
@@ -51,42 +66,116 @@ fn find<R: BufRead>(reader: &mut R, limit: u64) -> io::Result<ExifSegment> {
     }
     let mut walked = signature.len() as u64;
     loop {
-        walked += skip_to_prefix(reader)?;
-        let marker = loop {
-            let byte = read_byte(reader)?;
-            walked += 1;
-            // 标记前面允许任意多个填充字节 0xFF。
-            if byte != 0xFF {
-                break byte;
+        match next_segment(reader, &mut walked, limit)? {
+            Step::Standalone => continue,
+            Step::End => return Ok(ExifSegment::None),
+            Step::TooLarge => return Ok(ExifSegment::TooLarge),
+            Step::Segment(marker, body) => {
+                if marker == APP1 && body.starts_with(EXIF_ID) {
+                    return Ok(ExifSegment::Found(body[EXIF_ID.len()..].to_vec()));
+                }
             }
-        };
-        match marker {
-            // TEM、RSTn：不带长度的独立标记。
-            0x01 | 0xD0..=0xD7 => continue,
-            // 又一个 SOI、EOI，或者扫描数据开始了：文件头到此为止。
-            0xD8..=0xDA => return Ok(ExifSegment::None),
-            _ => {}
-        }
-
-        // 长度含自身的两个字节。
-        let length = u16::from_be_bytes([read_byte(reader)?, read_byte(reader)?]);
-        walked += 2;
-        let Some(body) = length.checked_sub(2) else {
-            return Ok(ExifSegment::None);
-        };
-        let body = u64::from(body);
-        if walked + body > limit {
-            return Ok(ExifSegment::TooLarge);
-        }
-        let mut segment = vec![0u8; body as usize];
-        reader.read_exact(&mut segment)?;
-        walked += body;
-
-        if marker == APP1 && segment.starts_with(EXIF_ID) {
-            segment.drain(..EXIF_ID.len());
-            return Ok(ExifSegment::Found(segment));
         }
     }
+}
+
+/// 把 JPEG 的文件头走一遍，同时取 Exif 段和帧头里的像素尺寸。`reader` 位于文件开头。
+///
+/// Exif 的判断与 [`exif_segment`] 相同（第一个 Exif 段算数，所以走到扫描数据才停）。
+/// 尺寸的判断与 `dimensions::scan` 相同：第一个帧头段装不下精度、高、宽，或者高宽
+/// 为 0（尺寸由后面的 DNL 段给出）时当作没有帧头，交给完整解码。
+///
+/// 文件在读到一半就没了时返回 `UnexpectedEof`，其它 I/O 错误原样返回。
+pub(crate) fn read_header<R: BufRead>(reader: &mut R) -> io::Result<HeaderWalk> {
+    walk(reader, HEADER_LIMIT)
+}
+
+fn walk<R: BufRead>(reader: &mut R, limit: u64) -> io::Result<HeaderWalk> {
+    let mut signature = [0u8; 2];
+    reader.read_exact(&mut signature)?;
+    if signature != SOI {
+        return Ok(HeaderWalk::NoFrame(None));
+    }
+    let (mut exif, mut frame, mut frame_seen) = (None, None, false);
+    let mut walked = signature.len() as u64;
+    loop {
+        match next_segment(reader, &mut walked, limit)? {
+            Step::Standalone => continue,
+            Step::End => break,
+            Step::TooLarge => return Ok(HeaderWalk::Unfinished),
+            Step::Segment(marker, body) => {
+                if marker == APP1 && exif.is_none() && body.starts_with(EXIF_ID) {
+                    exif = Some(body[EXIF_ID.len()..].to_vec());
+                } else if super::dimensions::SOF_MARKERS.contains(&marker) && !frame_seen {
+                    frame_seen = true;
+                    frame = frame_size(&body);
+                }
+            }
+        }
+    }
+    Ok(match frame {
+        Some(dims) => HeaderWalk::Frame(exif, dims),
+        None => HeaderWalk::NoFrame(exif),
+    })
+}
+
+/// 帧头段的段体里的宽高；段体装不下，或者高宽为 0 时为 `None`。
+fn frame_size(body: &[u8]) -> Option<(u32, u32)> {
+    // 段长（含它自己的 2 字节）不到 8：装不下精度、高、宽。
+    if body.len() + 2 < 8 {
+        return None;
+    }
+    let height = u32::from(u16::from_be_bytes([body[1], body[2]]));
+    let width = u32::from(u16::from_be_bytes([body[3], body[4]]));
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+/// 文件头里走过一步之后遇到的东西。
+enum Step {
+    /// 不带长度的独立标记：TEM、RSTn。
+    Standalone,
+    /// 文件头到此为止：又一个 SOI、EOI，或者扫描数据开始了；段长连自己的长度字段
+    /// 都装不下时也是它。
+    End,
+    /// 文件头超过上限，没有走完。
+    TooLarge,
+    /// 一个带长度的段：标记与段体（不含标记与长度字段）。
+    Segment(u8, Vec<u8>),
+}
+
+/// 走到文件头的下一段。`walked` 是到目前为止走过的字节数。
+fn next_segment<R: BufRead>(reader: &mut R, walked: &mut u64, limit: u64) -> io::Result<Step> {
+    *walked += skip_to_prefix(reader)?;
+    let marker = loop {
+        let byte = read_byte(reader)?;
+        *walked += 1;
+        // 标记前面允许任意多个填充字节 0xFF。
+        if byte != 0xFF {
+            break byte;
+        }
+    };
+    match marker {
+        // TEM、RSTn：不带长度的独立标记。
+        0x01 | 0xD0..=0xD7 => return Ok(Step::Standalone),
+        // 又一个 SOI、EOI，或者扫描数据开始了：文件头到此为止。
+        0xD8..=0xDA => return Ok(Step::End),
+        _ => {}
+    }
+
+    // 长度含自身的两个字节。
+    let length = u16::from_be_bytes([read_byte(reader)?, read_byte(reader)?]);
+    *walked += 2;
+    let Some(body) = length.checked_sub(2) else {
+        return Ok(Step::End);
+    };
+    let body = u64::from(body);
+    if *walked + body > limit {
+        return Ok(Step::TooLarge);
+    }
+    let mut segment = vec![0u8; body as usize];
+    reader.read_exact(&mut segment)?;
+    *walked += body;
+    Ok(Step::Segment(marker, segment))
 }
 
 /// 跳到下一个 0xFF，停在它前面；返回跳过的字节数。
@@ -136,6 +225,32 @@ mod tests {
         let mut body = b"Exif\0\0".to_vec();
         body.extend_from_slice(b"II*\0\x08\0\0\0");
         body
+    }
+
+    const EXIF_TIFF: &[u8] = b"II*\0\x08\0\0\0";
+
+    /// 帧头段：精度 8 位、高、宽、三个分量。
+    fn sof(marker: u8, width: u16, height: u16) -> Vec<u8> {
+        segment(
+            marker,
+            &[
+                8,
+                (height >> 8) as u8,
+                height as u8,
+                (width >> 8) as u8,
+                width as u8,
+                3,
+                1,
+                0x11,
+                0,
+                2,
+                0x11,
+                1,
+                3,
+                0x11,
+                1,
+            ],
+        )
     }
 
     /// SOI、APP0、`segments`、SOS，然后 `scan` 个字节的图像数据（里面没有 0xFF）和 EOI。
@@ -306,6 +421,98 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_exif_and_the_frame_come_from_the_same_walk() {
+        // 4 MB 的图像数据：走一遍文件头不该碰它。
+        let scan = 4 * 1024 * 1024;
+        let bytes = jpeg_with(
+            &[
+                segment(0xE2, &[0u8; 40_000]),
+                segment(0xE1, &exif_segment_body()),
+                segment(0xDB, &[0]),
+                sof(0xC2, 4032, 3024),
+            ],
+            scan,
+        );
+        let mut reader = Counted {
+            bytes: &bytes,
+            at: 0,
+        };
+
+        let walk = read_header(&mut reader).unwrap();
+
+        assert_eq!(
+            walk,
+            HeaderWalk::Frame(Some(EXIF_TIFF.to_vec()), (4032, 3024))
+        );
+        assert!(reader.read_up_to() <= scan_starts_at(&bytes, scan) + 2);
+    }
+
+    #[test]
+    fn a_jpeg_without_exif_still_has_a_frame() {
+        let bytes = jpeg_with(&[sof(0xC0, 640, 480)], 16);
+        let mut reader = bytes.as_slice();
+
+        assert_eq!(
+            read_header(&mut reader).unwrap(),
+            HeaderWalk::Frame(None, (640, 480))
+        );
+    }
+
+    #[test]
+    fn an_exif_segment_after_the_frame_is_not_missed() {
+        // exif_segment 在这种文件上找得到，走一遍的结果要一样。
+        let bytes = jpeg_with(
+            &[sof(0xC0, 640, 480), segment(0xE1, &exif_segment_body())],
+            16,
+        );
+        let mut reader = bytes.as_slice();
+
+        assert_eq!(
+            read_header(&mut reader).unwrap(),
+            HeaderWalk::Frame(Some(EXIF_TIFF.to_vec()), (640, 480))
+        );
+    }
+
+    #[test]
+    fn a_frame_that_cannot_hold_the_dimensions_is_left_to_the_full_decoder() {
+        // 段长不到 8；高为 0（尺寸由 DNL 段给出）；扫描数据先到。XMP 不算 Exif。
+        let xmp = segment(0xE1, b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta/>");
+        for extra in [
+            segment(0xC0, &[8, 0]),
+            sof(0xC0, 640, 0),
+            sof(0xC0, 0, 480),
+            segment(0xDA, &[0]),
+        ] {
+            let bytes = jpeg_with(&[xmp.clone(), extra.clone()], 16);
+            let mut reader = bytes.as_slice();
+            assert_eq!(
+                read_header(&mut reader).unwrap(),
+                HeaderWalk::NoFrame(None),
+                "{extra:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_header_that_cannot_be_walked_gives_no_answer() {
+        // 比上限长；不是 JPEG；读了一半文件就没了。
+        let padding = segment(0xE2, &[0u8; 60_000]);
+        let bytes = jpeg_with(&[padding.clone(), padding], 0);
+        let mut reader = bytes.as_slice();
+        assert_eq!(walk(&mut reader, 100_000).unwrap(), HeaderWalk::Unfinished);
+
+        let mut reader = b"\x89PNG\r\n\x1a\n".as_slice();
+        assert_eq!(read_header(&mut reader).unwrap(), HeaderWalk::NoFrame(None));
+
+        let bytes = jpeg_with(&[sof(0xC0, 640, 480)], 16);
+        let mut reader = &bytes[..30];
+        assert_eq!(
+            read_header(&mut reader).err().map(|e| e.kind()),
+            Some(io::ErrorKind::UnexpectedEof)
+        );
     }
 
     #[test]

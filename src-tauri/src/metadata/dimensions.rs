@@ -24,7 +24,7 @@ const FIRST_PREFIX: usize = 64 * 1024;
 const MAX_HEADER_BYTES: usize = 1024 * 1024;
 
 /// 帧头标记（Start Of Frame）。C4（DHT）、C8（JPG）、CC（DAC）不是帧头。
-const SOF_MARKERS: [u8; 13] = [
+pub(super) const SOF_MARKERS: [u8; 13] = [
     0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
 ];
 
@@ -68,7 +68,15 @@ fn jpeg_dimensions(path: &Path) -> Option<(u32, u32)> {
 }
 
 /// 同 [`jpeg_dimensions`]，读一个已经打开的读取器。返回时读取器的位置没有定义。
-fn jpeg_dimensions_from<R: Read + ?Sized>(reader: &mut R) -> Option<(u32, u32)> {
+///
+/// 先扫缓冲里已有的字节：帧头就在眼前时不再读。导入时这个读取器刚读完 EXIF，缓冲
+/// 里就是文件头，于是 JPEG 的元数据、尺寸、EXIF 加起来只读这一段。
+fn jpeg_dimensions_from<R: BufRead + ?Sized>(reader: &mut R) -> Option<(u32, u32)> {
+    match scan(reader.fill_buf().ok()?) {
+        Scan::Found(dims) => return Some(dims),
+        Scan::Invalid => return None,
+        Scan::NeedMore => {}
+    }
     let mut buf = Vec::with_capacity(FIRST_PREFIX);
     loop {
         let target = if buf.is_empty() {

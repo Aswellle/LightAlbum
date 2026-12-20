@@ -88,28 +88,86 @@ pub fn extract_from<R: BufRead + Seek>(reader: &mut R) -> Result<ExifData> {
 /// 其它容器（PNG、WebP、HEIF、RAW）、以及文件头拿不准的 JPEG 照旧交给 exif crate。
 /// 解析不了一律当作“没有元数据”，与原来一致。
 fn read_exif<R: BufRead + Seek>(reader: &mut R) -> Result<Option<exif::Exif>> {
-    let mut signature = [0u8; 4];
-    match reader.read_exact(&mut signature) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e.into()),
-    }
-    reader.rewind()?;
+    let Some(signature) = peek(reader)? else {
+        return Ok(None);
+    };
     let parser = exif::Reader::new();
     if signature[..2] == [0xFF, 0xD8] {
-        let walked = jpeg::exif_segment(reader);
-        reader.rewind()?;
-        match walked {
+        match jpeg::exif_segment(reader) {
             Ok(ExifSegment::Found(tiff)) => return Ok(parser.read_raw(tiff).ok()),
             Ok(ExifSegment::None) => return Ok(None),
             // 文件头长得离谱，或者读到一半文件就没了：按 exif crate 的方式再走一遍。
-            Err(_) | Ok(ExifSegment::TooLarge) => {}
+            Err(_) | Ok(ExifSegment::TooLarge) => reader.rewind()?,
         }
     }
     if signature == TIFF_LE || signature == TIFF_BE {
         return read_tiff(reader, &parser, ByteBudget::shared(), MAX_TIFF_BYTES);
     }
     Ok(parser.read_from_container(reader).ok())
+}
+
+/// EXIF 与像素尺寸，从一个位于文件开头的读取器里读；结果与先 [`extract_from`] 再回到
+/// 开头调用 [`enrich_dimensions_from`] 一致。导入与 watcher 同步用它
+/// （`scanner::source::Source`）。
+///
+/// JPEG 的两样东西在同一段文件头里：走一遍就都有，文件头只从磁盘读一次。其它格式的
+/// 容器不同，EXIF 读完后回到开头再读尺寸，多读一个缓冲。
+pub fn extract_head_from<R: BufRead + Seek>(
+    reader: &mut R,
+    extension: Option<&str>,
+) -> Result<ExifData> {
+    if peek(reader)?.is_some_and(|signature| signature[..2] == [0xFF, 0xD8]) {
+        match jpeg::read_header(reader) {
+            Ok(jpeg::HeaderWalk::Frame(exif, (width, height))) => {
+                let mut data = exif_data(exif);
+                data.width = Some(width);
+                data.height = Some(height);
+                return Ok(data);
+            }
+            Ok(jpeg::HeaderWalk::NoFrame(exif)) => {
+                let mut data = exif_data(exif);
+                reader.rewind()?;
+                enrich_dimensions_from(&mut data, reader, extension);
+                return Ok(data);
+            }
+            // 文件头长得离谱，或者读到一半文件就没了：按原来的办法再来一遍。
+            Ok(jpeg::HeaderWalk::Unfinished) | Err(_) => reader.rewind()?,
+        }
+    }
+    let mut data = extract_from(reader)?;
+    reader.rewind()?;
+    enrich_dimensions_from(&mut data, reader, extension);
+    Ok(data)
+}
+
+/// 接下来的 4 个字节（够判断是不是 JPEG、TIFF），只看不读走。文件不足 4 个
+/// 字节时为 `None`。
+///
+/// 只看缓冲里现成的。带缓冲的读取器回到缓冲的起点时会把缓冲丢掉（`BufReader` 的
+/// `seek`），为了看签名而“读走再回卷”等于把文件头多读一遍。
+fn peek<R: BufRead + Seek>(reader: &mut R) -> Result<Option<[u8; 4]>> {
+    let buffer = reader.fill_buf()?;
+    if buffer.len() >= 4 {
+        let mut head = [0u8; 4];
+        head.copy_from_slice(&buffer[..4]);
+        return Ok(Some(head));
+    }
+    // 缓冲里的不够（一次只给一个字节的读取器）：读走再回去。
+    let mut head = [0u8; 4];
+    match reader.read_exact(&mut head) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    reader.rewind()?;
+    Ok(Some(head))
+}
+
+/// `Exif\0\0` 之后的那部分 TIFF 结构整理成 [`ExifData`]；没有、或者解析不了，都是空的。
+fn exif_data(tiff: Option<Vec<u8>>) -> ExifData {
+    tiff.and_then(|tiff| exif::Reader::new().read_raw(tiff).ok())
+        .map(data_from)
+        .unwrap_or_default()
 }
 
 /// TIFF 的小端 / 大端签名，与 exif crate 的判断一致（`tiff::is_tiff`）。
@@ -444,7 +502,8 @@ pub fn normalize_format(ext: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        data_from, extract, extract_from, normalize_format, orientation_from, read_tiff, ExifData,
+        data_from, extract, extract_from, extract_head_from, normalize_format, orientation_from,
+        read_tiff, ExifData,
     };
     use crate::mem_budget::ByteBudget;
     use std::fs::File;
@@ -588,12 +647,133 @@ mod tests {
         );
     }
 
+    /// 两段式的结果：读 EXIF，回到开头，再读尺寸。
+    fn two_pass<R: BufRead + Seek>(reader: &mut R, extension: Option<&str>) -> ExifData {
+        let mut data = extract_from(reader).unwrap();
+        reader.rewind().unwrap();
+        super::enrich_dimensions_from(&mut data, reader, extension);
+        data
+    }
+
+    /// 帧头段：精度 8 位、高、宽、三个分量。
+    fn sof(marker: u8, width: u16, height: u16) -> Vec<u8> {
+        segment(
+            marker,
+            &[
+                8,
+                (height >> 8) as u8,
+                height as u8,
+                (width >> 8) as u8,
+                width as u8,
+                3,
+                1,
+                0x11,
+                0,
+                2,
+                0x11,
+                1,
+                3,
+                0x11,
+                1,
+            ],
+        )
+    }
+
+    #[test]
+    fn the_head_of_a_jpeg_is_walked_once() {
+        // 带 Exif 与帧头；只有帧头；带 Exif、没有帧头（尺寸取自 Exif 的像素宽高）；
+        // 文件头比一个缓冲长得多。
+        let padding = segment(0xE2, &[7u8; 40_000]);
+        let long_header = jpeg_with(
+            &[
+                segment(0xE2, &[7u8; 60_000]),
+                segment(0xE1, &[7u8; 60_000]),
+                segment(0xE2, &[7u8; 60_000]),
+                exif_app1(),
+                sof(0xC0, 640, 480),
+            ],
+            4 * 1024 * 1024,
+        );
+        let cases = [
+            (
+                jpeg_with(&[exif_app1(), sof(0xC0, 640, 480)], 4 * 1024 * 1024),
+                true,
+            ),
+            (
+                jpeg_with(&[padding, sof(0xC0, 640, 480)], 4 * 1024 * 1024),
+                true,
+            ),
+            (jpeg_with(&[exif_app1()], 1024), false),
+            (long_header, true),
+        ];
+        for ((bytes, image_data_starts_at), has_frame) in cases {
+            let expected = {
+                let mut full = io::Cursor::new(bytes.as_slice());
+                two_pass(&mut full, Some("jpg"))
+            };
+            let mut reader = Counted::new(bytes.clone());
+
+            let data = extract_head_from(&mut reader, Some("jpg")).unwrap();
+
+            assert_eq!(data, expected);
+            assert_eq!((data.width, data.height), (Some(640), Some(480)));
+            // 有帧头的文件：图像数据一个字节都不读。
+            if has_frame {
+                assert!(
+                    reader.read < image_data_starts_at,
+                    "read {} bytes; the image data starts at {image_data_starts_at}",
+                    reader.read
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn other_formats_keep_the_two_pass_result() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(20, 10)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        // 没有 Exif 的 TIFF；连签名都不全的文件；拿不准的 JPEG 文件头（超过上限）。
+        let mut tiff = b"II*\0\x08\0\0\0".to_vec();
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        // 18 MB 的段：超过文件头的上限，走不到帧头。
+        let padding = segment(0xE2, &[0u8; 60_000]);
+        let mut huge = vec![padding; 300];
+        huge.push(sof(0xC0, 640, 480));
+        let huge = jpeg_with(&huge, 16);
+        let cases: Vec<(Vec<u8>, Option<&str>)> = vec![
+            (png.get_ref().clone(), Some("png")),
+            (png.get_ref().clone(), None),
+            (tiff, Some("tif")),
+            (b"\xFF\xD8\xFF".to_vec(), Some("jpg")),
+            (huge.0, Some("jpg")),
+        ];
+        for (bytes, extension) in cases {
+            let expected = {
+                let mut full = io::Cursor::new(bytes.clone());
+                two_pass(&mut full, extension)
+            };
+            let mut reader = Counted::new(bytes.clone());
+
+            assert_eq!(
+                extract_head_from(&mut reader, extension).unwrap(),
+                expected,
+                "{extension:?} {} bytes",
+                bytes.len()
+            );
+        }
+    }
+
     #[test]
     fn the_result_matches_the_exif_crate() {
         let with_exif = jpeg_with(&[exif_app1()], 1024);
         let mut full = io::Cursor::new(with_exif.0.as_slice());
+        let ours = extract_from(&mut full).unwrap();
+        // 读 EXIF 之后读取器停在文件头里；exif crate 要从头读。
+        full.rewind().unwrap();
         assert_eq!(
-            extract_from(&mut full).unwrap(),
+            ours,
             data_from(exif::Reader::new().read_from_container(&mut full).unwrap())
         );
 
