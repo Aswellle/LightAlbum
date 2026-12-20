@@ -62,7 +62,7 @@ fn decode_bytes(width: u32, height: u32, native: u64) -> u64 {
 ///
 /// 返回的许可覆盖解码出来的位图：同时解码的位图总量因此受同一个内存预算约束
 /// （见 `mem_budget`）。调用方把它绑到一个变量上，位图还在用的时候不要丢。
-pub(crate) fn open_image(source: &Path) -> Result<(DynamicImage, Permit<'static>)> {
+pub fn open_image(source: &Path) -> Result<(DynamicImage, Permit<'static>)> {
     // EXIF 方向先读。TIFF 系文件读元数据要整个读进内存，自己也取内存许可：不能拿着
     // 解码的许可再去等另一个，那样两个都等不到。
     let orientation = read_exif_orientation(source).and_then(Orientation::from_exif);
@@ -160,7 +160,7 @@ pub fn generate_thumbnails_pair_from_image(
 }
 
 /// S/M 两档的位图：`([`ThumbSize::S`], [`ThumbSize::M`])`。
-fn pair_images(img: &DynamicImage) -> (DynamicImage, DynamicImage) {
+pub fn pair_images(img: &DynamicImage) -> (DynamicImage, DynamicImage) {
     // 相机内嵌预览可能高达数千万像素；直接对原图做 Lanczos 缩放会占用
     // 大量 CPU。先用 box filter 快速缩到目标尺寸的 2 倍以内，再走原有的
     // Lanczos 裁切，视觉差异很小，但大图会快一个数量级。
@@ -296,21 +296,61 @@ fn resize_contain(img: &DynamicImage, target: u32) -> DynamicImage {
     img.resize(nw, nh, FilterType::Lanczos3)
 }
 
+/// 缩略图编码用的 libwebp `method`（0 最快，6 最慢，libwebp 的默认是 4）。
+///
+/// `method` 是编码器花多大力气找更紧凑的码流，不决定画质（画质由质量决定）。在真实的
+/// 缩略图位图上量过（`import_bench` 的 `webp` 模式，JPEG / PNG / WebP 各 13–24 张）。
+/// 600×600（M 档）上 method 2 相对 method 4：
+///
+/// | 格式 | 编码耗时 | 体积 | PSNR |
+/// |---|---|---|---|
+/// | JPEG | 47% | +2.7% | −0.36 dB |
+/// | PNG | 39% | +6.4% | −0.18 dB |
+/// | WebP | 50% | +1.1% | −0.42 dB |
+///
+/// 200×200（S 档）上耗时是 44%–46%，体积 +2% 到 +8%。PSNR 都在 39–48 dB。method 6 比
+/// method 4 慢 1.2–2.9 倍，体积只小 0.5%–3%，所以默认的 4 之上没有值得去的地方。
+/// 缩略图是图库里数量最多的产物，每张省一半编码时间，而这点体积与失真的差别看不出来。
+/// 换这个值之前重新跑一遍 `webp` 模式。
+const WEBP_METHOD: i32 = 2;
+
 /// WEBP 编码（使用 webp crate，有损，质量 0–100）
 fn encode_webp(img: &DynamicImage, quality: u8) -> Result<Vec<u8>> {
+    encode_webp_with(img, quality, WEBP_METHOD)
+}
+
+/// 有损 WebP 编码，配置与 `webp::Encoder::encode_simple(false, quality)` 相同，只是
+/// `method` 由调用方给。
+///
+/// `Encoder::encode` 在编码失败时 panic；这里把两种失败（配置初始化、编码）都当作错误
+/// 返回，由调用方决定怎么处理。
+fn encode_webp_with(img: &DynamicImage, quality: u8, method: i32) -> Result<Vec<u8>> {
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
-    // `Encoder::encode` 在编码失败时 panic；这里把失败当作错误返回，由调用方决定
-    // 怎么处理。配置与它相同（有损、给定质量、其余默认）。
+    let mut config = webp::WebPConfig::new().map_err(|_| {
+        AppError::Other("WebP encoder configuration could not be initialised".into())
+    })?;
+    config.lossless = 0;
+    config.alpha_compression = 1;
+    config.quality = quality as f32;
+    config.method = method;
     let encoded = webp::Encoder::from_rgba(&rgba, w, h)
-        .encode_simple(false, quality as f32)
+        .encode_advanced(&config)
         .map_err(|e| AppError::Other(format!("WebP encoding failed: {e:?}")))?;
     Ok(encoded.to_vec())
+}
+
+/// 用指定的 libwebp `method`（0 最快，6 最慢）做有损编码；测量用。
+///
+/// 与 [`encode_webp`] 走同一个函数，只差 `method`。失败时返回 `None`。
+pub fn encode_webp_with_method(img: &DynamicImage, quality: u8, method: i32) -> Option<Vec<u8>> {
+    encode_webp_with(img, quality, method).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::open_image;
+    use image::DynamicImage;
 
     #[test]
     fn image_reader_applies_exif_orientation() {
@@ -343,5 +383,77 @@ mod tests {
             outcome,
             Err(crate::error::AppError::Image(image::ImageError::Limits(_)))
         ));
+    }
+
+    /// 一张有渐变和细节的测试图：纯色图上各 method 看不出差别。
+    fn textured(side: u32) -> DynamicImage {
+        let mut pixels = image::RgbImage::new(side, side);
+        for (x, y, pixel) in pixels.enumerate_pixels_mut() {
+            let (fx, fy) = (x as f32 / side as f32, y as f32 / side as f32);
+            let wave = ((fx * 23.0 + fy * 17.0) * std::f32::consts::PI).sin();
+            let edge = if (x / 7 + y / 5) % 2 == 0 { 90 } else { 0 };
+            *pixel = image::Rgb([
+                (127.0 + 120.0 * fx * wave + edge as f32 * 0.5).clamp(0.0, 255.0) as u8,
+                (127.0 + 120.0 * fy).clamp(0.0, 255.0) as u8,
+                (60 + edge) as u8,
+            ]);
+        }
+        DynamicImage::ImageRgb8(pixels)
+    }
+
+    /// `encoded` 解码后相对 `original` 的峰值信噪比（dB）。
+    fn psnr(original: &DynamicImage, encoded: &[u8]) -> f64 {
+        let restored = image::load_from_memory_with_format(encoded, image::ImageFormat::WebP)
+            .expect("the thumbnail decodes")
+            .to_rgba8();
+        let original = original.to_rgba8();
+        assert_eq!(original.dimensions(), restored.dimensions());
+        let mut squared = 0u128;
+        for (a, b) in original.as_raw().iter().zip(restored.as_raw()) {
+            let diff = i32::from(*a) - i32::from(*b);
+            squared += u128::try_from(diff * diff).unwrap();
+        }
+        if squared == 0 {
+            return f64::INFINITY;
+        }
+        10.0 * (255.0f64 * 255.0 * original.as_raw().len() as f64 / squared as f64).log10()
+    }
+
+    /// 生产用的 `method` 是量过的那个：改它之前要重新跑 `import_bench` 的 `webp` 模式。
+    #[test]
+    fn thumbnails_are_encoded_with_the_measured_method() {
+        let image = textured(600);
+        let produced = super::encode_webp(&image, 85).unwrap();
+        let reference = super::encode_webp_with_method(&image, 85, super::WEBP_METHOD).unwrap();
+        assert_eq!(produced, reference);
+        // 与 libwebp 默认的 method 4 是不同的码流，说明常量确实生效了。
+        let default = super::encode_webp_with_method(&image, 85, 4).unwrap();
+        assert_ne!(produced, default);
+    }
+
+    /// 换 `method` 不降画质：生产用的 method 解码后的失真，与 libwebp 默认的 method 4
+    /// 相差不到 0.5 dB。`method` 只决定编码器花多大力气压缩，不决定画质；这条断言
+    /// 在有人把常量改成 0 之类画质会变的值时会失败。
+    ///
+    /// 测试图是密集的棋盘格加高频条纹，对有损压缩最不利：所有 method 在它上面都只有
+    /// 27 dB 左右，所以这里比较的是两者之差，不是绝对值（真实照片上量到 39–48 dB）。
+    #[test]
+    fn the_thumbnail_quality_is_within_half_a_decibel_of_the_default_method() {
+        for side in [200, 600] {
+            let image = textured(side);
+            let produced = super::encode_webp(&image, 85).unwrap();
+            let default = super::encode_webp_with_method(&image, 85, 4).unwrap();
+
+            let restored = image::load_from_memory_with_format(&produced, image::ImageFormat::WebP)
+                .expect("the thumbnail decodes");
+            assert_eq!((restored.width(), restored.height()), (side, side));
+
+            let (ours, theirs) = (psnr(&image, &produced), psnr(&image, &default));
+            assert!(
+                ours >= theirs - 0.5,
+                "{side}×{side}: method {} gives {ours:.2} dB, the default gives {theirs:.2} dB",
+                super::WEBP_METHOD
+            );
+        }
     }
 }
