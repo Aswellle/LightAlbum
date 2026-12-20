@@ -137,7 +137,7 @@ rename 56% → 100%，slowwrite 5/5 过期 → 0/5，perm 20 行误标 → 0 行
 | `cargo bench --bench scan_throughput` | **NOT RUN**：bench profile 全量构建 13–50 分钟，这一轮只构建并运行了 `import_bench`（`stages` / `thumbs` 覆盖同样的度量，见 `07`） |
 | `cargo bench --bench thumbnail_latency` | **NOT RUN**，同上 |
 | `cd sidecar && npm ci` | **PASS** |
-| `cd sidecar && npm audit --audit-level=high` | **FAIL**（已知）：sharp 0.32.6 的 3 条 high 公告与 semver 7.0.0–7.8.5 的 1 条 moderate（sharp 的运行时依赖）。已记入 `.github/audit-allowlist.md`；CI 的审计 job 只报告、不拦截（`7beeddc`） |
+| `cd sidecar && npm audit --audit-level=high` | **PASS**：sharp 升级到 0.35.6 之后 0 个漏洞（此前是 sharp 0.32.6 的 3 条 high 与 semver 的 1 条 moderate） |
 | `cd sidecar && node test/smoke.js` | **PASS**，17 / 17 |
 
 补充说明：
@@ -168,8 +168,10 @@ rename 56% → 100%，slowwrite 5/5 过期 → 0/5，perm 20 行误标 → 0 行
 ## 5. 剩余风险
 
 1. **第一次打开的开销**（实时防护）：首次导入慢的大头；只有系统层面的排除才能消掉（§6 第 2 条）。
-2. **sharp 0.32.6 的 3 条 high 公告**：`.github/audit-allowlist.md` 暂定到 2027-01-31；升级要改
-   三个平台的打包与运行时定位。`npm audit` 现在仍是 FAIL（只报告、不拦截）。
+2. **sharp 的打包只在 Windows 上验证过**：sharp 已升级到 0.35.6，公告全部消失；Windows 上
+   打包产物通过 `node test/smoke.js`（17 / 17）。macOS / Linux 的打包与运行**没有在实机上
+   验证**（NOT RUN）——那两个平台上原生库是 `.dylib` / `.so`，靠 `.node` 自带的 rpath 在
+   同目录找到，这一条只有读代码与目录结构的依据。
 3. **只在 Windows 上验证**：macOS / Linux 的监听（inotify / FSEvents）、共享模式、看护逻辑 NOT RUN；
    外置盘 / 网络盘 / WSL 路径 NOT RUN。
 4. **缩略图小图的成本主要是 WebP 编码**：B 的 800×600 图每张 55–90 ms 里约 80% 是编码
@@ -185,6 +187,6 @@ rename 56% → 100%，slowwrite 5/5 过期 → 0/5，perm 20 行误标 → 0 行
 1. ~~启动时是否对账~~：已做成设置项（默认关闭），见 `03` §5.2。
 2. **是否把图库目录加入 Defender 排除**：能消掉每个文件约 10 ms 的第一次读取开销（第一次导入慢
    的大头）。这是系统安全设置，本次没有改。
-3. **sharp 升级**（2027-01-31 之前）或延长 allowlist。
+3. ~~sharp 升级或延长 allowlist~~：已完成。
 4. **是否继续看缩略图的 WebP 编码**（小图成本的大头）——下一轮候选。
 5. **是否 push / 开 PR**：本次按要求没有做，46 个提交都在本地 `main` 上。

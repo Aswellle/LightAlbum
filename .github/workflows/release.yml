@@ -317,9 +317,9 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          VIPS_LIB_DIR=$(find "$GITHUB_WORKSPACE/src-tauri/binaries/sharp/vendor" -mindepth 3 -maxdepth 3 -type d -name lib | head -n 1)
+          VIPS_LIB_DIR=$(find "$GITHUB_WORKSPACE/src-tauri/binaries/sharp/node_modules/@img" -mindepth 2 -maxdepth 2 -type d -name lib | head -n 1)
           if [ -z "$VIPS_LIB_DIR" ]; then
-            echo "sharp vendor lib directory not found under binaries/sharp/vendor" >&2
+            echo "sharp lib directory not found under binaries/sharp/node_modules/@img" >&2
             exit 1
           fi
           echo "LD_LIBRARY_PATH=$VIPS_LIB_DIR" >> "$GITHUB_ENV"
