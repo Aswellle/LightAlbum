@@ -94,6 +94,8 @@ anyhow    = "1"
 # 日志
 tracing            = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# notify 等依赖库用的是 log，由 src/log_bridge.rs 转给 tracing
+tracing-log        = "0.2"
 
 # 密码哈希（私密相册）
 bcrypt = "0.19"

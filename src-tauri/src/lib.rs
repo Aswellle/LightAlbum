@@ -24,6 +24,7 @@ pub mod commands;
 pub mod db;
 pub mod error;
 pub mod folder_grant;
+pub mod log_bridge;
 pub mod mem_budget;
 pub mod metadata;
 pub mod ocr;
@@ -44,6 +45,9 @@ pub fn run() {
                 .unwrap_or_else(|_| "light_album=info,warn".into()),
         )
         .init();
+    // 只接了 log 的依赖库（notify 等）报的错也进 tracing：notify 在 Windows 上通知缓冲
+    // 区溢出之后会悄悄注销那一个监听，只写一条 log::error!。
+    log_bridge::install();
 
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
