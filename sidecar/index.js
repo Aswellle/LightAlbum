@@ -163,8 +163,12 @@ rl.on('line', (line) => {
   const trimmed = line.trim();
   if (!trimmed) return;
 
-  // 链式执行：确保响应顺序
-  processing = processing.then(() => handleLine(trimmed));
+  // 链式执行：确保响应顺序；单个请求的异常不能把整条链变成 rejected。
+  processing = processing
+    .then(() => handleLine(trimmed))
+    .catch((e) => {
+      log.error('Request handler crashed', { error: e && e.message ? e.message : String(e) });
+    });
 });
 
 rl.on('close', () => {
@@ -181,6 +185,11 @@ async function handleLine(trimmed) {
     req = JSON.parse(trimmed);
   } catch (e) {
     writeLine({ ok: false, error: `JSON parse error: ${e.message}` });
+    return;
+  }
+
+  if (req === null || typeof req !== 'object' || Array.isArray(req)) {
+    writeLine({ ok: false, error: 'Request must be a JSON object' });
     return;
   }
 

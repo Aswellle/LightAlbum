@@ -114,10 +114,13 @@ class SidecarClient {
   }
 
   send(req) {
+    return this.sendRaw(JSON.stringify(req));
+  }
+
+  sendRaw(rawLine) {
     return new Promise((resolve, reject) => {
       this._pending.push([resolve, reject]);
-      const line = JSON.stringify(req) + '\n';
-      this._proc.stdin.write(line);
+      this._proc.stdin.write(rawLine + '\n');
     });
   }
 
@@ -200,12 +203,13 @@ async function runTests() {
       quality: 80,
     });
     log('thumbnail', r);
-    if (r.ok && fs.existsSync(outS) && fs.existsSync(outM)) {
+    const leftovers = fs.readdirSync(TMP_DIR).filter((f) => f.endsWith('.tmp'));
+    if (r.ok && fs.existsSync(outS) && fs.existsSync(outM) && leftovers.length === 0) {
       const sSize = fs.statSync(outS).size;
       const mSize = fs.statSync(outM).size;
       pass(`thumbnail (s=${sSize}B, m=${mSize}B)`);
     } else {
-      fail('thumbnail', JSON.stringify(r));
+      fail('thumbnail', JSON.stringify({ r, leftovers }));
     }
   }
 
@@ -405,6 +409,18 @@ async function runTests() {
       pass('unknown command returns error');
     } else {
       fail('unknown command', JSON.stringify(r));
+    }
+  }
+
+  // ── 14b. non-object JSON must not poison the request chain ──
+  {
+    const bad = await client.sendRaw('null');
+    log('non-object json', bad);
+    const after = await client.send({ cmd: 'ping' });
+    if (!bad.ok && bad.error?.includes('JSON object') && after.ok) {
+      pass('non-object JSON rejected; chain survives');
+    } else {
+      fail('non-object JSON', JSON.stringify({ bad, after }));
     }
   }
 

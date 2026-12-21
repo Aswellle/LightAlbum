@@ -55,6 +55,7 @@ const log      = require('../lib/logger');
 const { thumbSem } = require('../lib/concurrency');
 const { checkThumbnailReq } = require('../lib/validate');
 const { decodeToRaw } = require('../lib/image');
+const { writeAtomic } = require('../lib/atomic');
 
 // WEBP encode effort 级别（0=最快，6=最慢/最小）
 // 4 = 速度与压缩率的合理平衡
@@ -94,43 +95,45 @@ async function handle(req) {
         sizes.map(async (size, i) => {
           const outPath = outputs[i];
 
-          // 确保输出目录存在
-          const dir = path.dirname(outPath);
-          if (!fs.existsSync(dir)) {
-            fs.mkdirSync(dir, { recursive: true });
-          }
-
-          // 若目标文件已存在则跳过
+          // 若目标文件已存在且能读出尺寸则跳过；损坏/空文件重新生成。
           if (fs.existsSync(outPath)) {
-            const meta = await sharp(outPath).metadata();
-            return { width: meta.width || size, height: meta.height || size };
+            try {
+              const meta = await sharp(outPath).metadata();
+              if (meta.width && meta.height) {
+                return { width: meta.width, height: meta.height };
+              }
+            } catch (_) {
+              // 重新生成覆盖
+            }
           }
 
           // 从内存 raw Buffer 创建 sharp 实例（避免重复解码）
           // info.channels 在 .raw() 之后可能变为 4（含 alpha），
-          // 需使用实际值而非硬编码 3。
-          const { width, height } = await sharp(data, {
-            raw: {
-              width:    info.width,
-              height:   info.height,
-              channels: info.channels,   // 使用解码后的实际 channels 值
-            },
-          })
-            .resize(size, size, {
-              // L（1600px）是预览底图，必须保留原始宽高比；S/M 是网格方块，居中裁切。
-              fit:                size >= 1200 ? 'inside' : 'cover',
-              position:           'centre',
-              withoutEnlargement: false,
+          // 需使用实际值而非硬编码 3。先写临时文件再 rename，避免半成品
+          // 被 Rust 侧当成已生成的缩略图。
+          const out = await writeAtomic(outPath, (tmp) =>
+            sharp(data, {
+              raw: {
+                width:    info.width,
+                height:   info.height,
+                channels: info.channels,
+              },
             })
-            .webp({
-              quality,
-              effort:         WEBP_EFFORT,
-              smartSubsample: true,
-            })
-            .toFile(outPath)
-            .then(out => ({ width: out.width, height: out.height }));
+              .resize(size, size, {
+                // L（1600px）是预览底图，必须保留原始宽高比；S/M 是网格方块，居中裁切。
+                fit:                size >= 1200 ? 'inside' : 'cover',
+                position:           'centre',
+                withoutEnlargement: false,
+              })
+              .webp({
+                quality,
+                effort:         WEBP_EFFORT,
+                smartSubsample: true,
+              })
+              .toFile(tmp)
+          );
 
-          return { width, height };
+          return { width: out.width, height: out.height };
         })
       );
 

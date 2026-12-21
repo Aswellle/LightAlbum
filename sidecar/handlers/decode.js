@@ -40,6 +40,7 @@ const log        = require('../lib/logger');
 const { decodeSem }  = require('../lib/concurrency');
 const { checkInput } = require('../lib/validate');
 const { createPipeline } = require('../lib/image');
+const { writeAtomic } = require('../lib/atomic');
 
 const DEFAULT_MAX_DIM = 3840;  // 4K 上限（大多数显示器）
 const ABSOLUTE_MAX    = 8192;  // 安全上限（超此值拒绝，防 OOM）
@@ -96,11 +97,8 @@ async function handle(req) {
       // ── 输出 ─────────────────────────────────────────
       let result;
       if (outputPath) {
-        // 文件模式：写入磁盘，返回路径
-        const dir = path.dirname(outputPath);
-        if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-
-        const out = await formatted.toFile(outputPath);
+        // 文件模式：原子写入磁盘，返回路径
+        const out = await writeAtomic(outputPath, (tmp) => formatted.toFile(tmp));
         result = {
           ok:     true,
           path:   outputPath,

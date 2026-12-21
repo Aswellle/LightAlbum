@@ -95,7 +95,7 @@ async function handle(req) {
       return { ...base, ...extra };
 
     } catch (e) {
-      log.error('Metadata failed', { input, error: e.message });
+      log.error('Metadata failed', { file: path.basename(input), error: e.message });
       return { ok: false, error: `metadata: ${e.message || String(e)}` };
     }
   });
