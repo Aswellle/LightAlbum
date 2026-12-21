@@ -390,7 +390,7 @@ LA-PERF-026（“无变化重扫仍全文件哈希”）经核对不成立，无
 | LA-PERF-011 | JPEG 读尺寸、读 EXIF 只走文件头，且走一遍文件头同时取两样（`e1d209e`、`2b40f78`、`4bbdf43`）；一个文件只开一个句柄（`fec569c`）；TIFF 系读入前取许可、超过 4 GB 不读（`004bce1`） | TIFF 系与其它容器的 EXIF 仍整文件读入（`04` §2.3、§2.4） |
 | LA-PERF-019 | 原生解码前按尺寸取许可，离谱的尺寸在分配之前拒绝（`004bce1`） | sidecar 关闭 `limitInputPixels`；HEIC 全分辨率 WASM 解码 |
 | LA-PERF-020 | 刚拉起的 sidecar 进程在第一个请求上失败时重试一次（`cc34c69`） | sidecar 输出非原子写入；`MEMORY_PRESSURE` 对任务仍是一锤定音 |
-| LA-PERF-024 | sidecar 的 npm 依赖纳入 CI 审计，修复前只报告、不拦截；补上 `.github/audit-allowlist.md`（`7beeddc`） | sharp 0.32.6 → 0.35.6：要改三个平台的打包与运行时定位，暂定 2027-01-31 之前 |
+| LA-PERF-024 | sidecar 的 npm 依赖纳入 CI 审计（`7beeddc`）；sharp 0.32.6 → 0.35.6，libvips / libheif / librsvg 与 semver 的公告全部消失，审计改回阻断 | — |
 
 ### 8.3 未处理（按计划归属）
 

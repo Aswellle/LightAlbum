@@ -141,63 +141,87 @@ class Client {
   }
 }
 
+/// 运行时目录里的 node_modules：打包后的进程从这里 require sharp 的原生包。
+function nodeModulesDir() {
+  return path.join(BIN_DIR, 'sharp', 'node_modules')
+}
+
 function spawnBinary(bin) {
+  const separator = process.platform === 'win32' ? ';' : ':'
+  // 与 Rust 侧（thumbnail/sidecar.rs 的 set_node_path）一致：打包后的进程只从
+  // NODE_PATH 指向的磁盘目录加载原生包，不会自己去可执行文件旁边找。已有的值追加
+  // 在后面，不覆盖。
+  const existing = (process.env.NODE_PATH || '').split(separator).filter(Boolean)
+  const nodePath = [nodeModulesDir(), ...existing].join(separator)
+
   const proc = spawn(bin, [], {
     stdio: ['pipe', 'pipe', 'pipe'],
     // info 级别：启动日志与加载失败都留在 stderr 里供诊断。
-    env: { ...process.env, SIDECAR_LOG: 'info' },
+    env: { ...process.env, SIDECAR_LOG: 'info', NODE_PATH: nodePath },
   })
   return new Client(proc)
 }
 
 /**
- * 校验 binaries/sharp 的目录层级与 sharp.node 的 RPATH 约定一致。
+ * 校验 binaries/sharp 里的原生包与 bundle.js 复制出来的一致。
  *
- * 这是打包产物的静态契约：即使当前平台的加载器恰好不受影响（Windows），
- * 布局错了也必须让测试失败，否则同一份脚本在 Linux/macOS 上必崩。
+ * 这是打包产物的静态契约：布局错了就让测试失败，并直接说清楚缺的是什么，而不是等到
+ * ping 超时。sharp 0.35 的布局在各个平台上不同：
+ *   - 平台包 @img/sharp-<platform>/lib/ 里恰好一个 .node；
+ *   - Windows：libvips 的 dll 与 .node 在同一个 lib/ 里；
+ *   - Linux / macOS：libvips 在相邻的 @img/sharp-libvips-<platform>/lib/ 里，.node 按
+ *     自带的搜索路径找到它，两个包必须并排放着。
  */
 function checkSharpLayout() {
-  const sharpDir = path.join(BIN_DIR, 'sharp')
-  const releaseDir = path.join(sharpDir, 'build', 'Release')
-
-  if (!fs.existsSync(releaseDir)) {
-    fail('sharp native module staged', `${releaseDir} not found`)
-    return
-  }
-  const natives = fs.readdirSync(releaseDir).filter((f) => f.endsWith('.node'))
-  if (natives.length === 0) {
-    fail('sharp native module staged', `no .node file in ${releaseDir}`)
-    return
-  }
-  pass('sharp native module staged', natives.join(', '))
-
-  const vendorRoot = path.join(sharpDir, 'vendor')
-  if (!fs.existsSync(vendorRoot)) {
-    fail('sharp vendor layout keeps the versioned path', `${vendorRoot} not found`)
+  const scopeDir = path.join(nodeModulesDir(), '@img')
+  if (!fs.existsSync(scopeDir)) {
+    fail('sharp native package staged', `${scopeDir} not found`)
     return
   }
 
-  // 期望：vendor/<vipsVersion>/<platformAndArch>/lib
-  const layouts = []
-  for (const version of fs.readdirSync(vendorRoot, { withFileTypes: true })) {
-    if (!version.isDirectory()) continue
-    for (const plat of fs.readdirSync(path.join(vendorRoot, version.name), { withFileTypes: true })) {
-      if (!plat.isDirectory()) continue
-      const libDir = path.join(vendorRoot, version.name, plat.name, 'lib')
-      if (fs.existsSync(libDir)) layouts.push(`${version.name}/${plat.name}`)
+  const platforms = fs.readdirSync(scopeDir).filter((name) => name.startsWith('sharp-'))
+  const natives = []
+  for (const name of platforms) {
+    const libDir = path.join(scopeDir, name, 'lib')
+    if (!fs.existsSync(libDir)) continue
+    for (const file of fs.readdirSync(libDir)) {
+      if (file.endsWith('.node')) natives.push(`${name}/lib/${file}`)
     }
   }
-
-  if (layouts.length === 0) {
-    // 明确指出拍平布局的危害，而不是只说「没找到」。
-    fail(
-      'sharp vendor layout keeps the versioned path',
-      `expected vendor/<vips>/<platform>/lib under ${vendorRoot} — ` +
-        `a flattened vendor/lib breaks sharp.node's RPATH on Linux/macOS`,
-    )
+  if (natives.length === 0) {
+    fail('sharp native package staged', `no .node file under ${scopeDir}/sharp-*/lib`)
     return
   }
-  pass('sharp vendor layout keeps the versioned path', layouts.join(', '))
+  pass('sharp native package staged', natives.join(', '))
+
+  const isLibrary = (file) => /\.(dll|so|dylib)(\.\d+)*$/.test(file)
+  const libraries = []
+  if (process.platform === 'win32') {
+    for (const name of platforms) {
+      const libDir = path.join(scopeDir, name, 'lib')
+      if (!fs.existsSync(libDir)) continue
+      for (const file of fs.readdirSync(libDir)) {
+        if (isLibrary(file)) libraries.push(`${name}/lib/${file}`)
+      }
+    }
+  } else {
+    for (const name of fs.readdirSync(scopeDir)) {
+      if (!name.startsWith('sharp-libvips-')) continue
+      const libDir = path.join(scopeDir, name, 'lib')
+      if (!fs.existsSync(libDir)) continue
+      for (const file of fs.readdirSync(libDir)) {
+        if (isLibrary(file)) libraries.push(`${name}/lib/${file}`)
+      }
+    }
+  }
+  if (libraries.length === 0) {
+    const where = process.platform === 'win32'
+      ? `next to the .node file under ${scopeDir}/sharp-<platform>/lib`
+      : `under ${scopeDir}/sharp-libvips-<platform>/lib`
+    fail('libvips libraries staged', `no shared library found ${where}`)
+    return
+  }
+  pass('libvips libraries staged', libraries.join(', '))
 }
 
 async function main() {
@@ -223,10 +247,9 @@ async function main() {
   pass('packaged binary exists', `${(stat.size / 1024 / 1024).toFixed(1)} MB`)
 
   // ── sharp 运行时布局 ──
-  // sharp.node 的 RPATH 是 `$ORIGIN/../../vendor/<vips>/<plat>/lib`，
-  // 因此暂存目录里必须保留版本化层级；拍平成 vendor/lib 会让 Linux/macOS
-  // 在 require 阶段就崩溃（Windows 因为加载器查模块同目录而侥幸不受影响）。
-  // 在这里断言，可以让「布局被改坏」在 ping 超时之前就以清晰理由失败。
+  // 原生包放在 binaries/sharp/node_modules/@img/ 下，打包后的进程通过 NODE_PATH 找到
+  // 它们（见 spawnBinary）。Linux / macOS 上 libvips 在单独的一个包里，缺了它进程会在
+  // require 阶段就崩溃。在这里断言，可以让「布局被改坏」在 ping 超时之前就以清晰理由失败。
   checkSharpLayout()
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'la-packaged-'))

@@ -69,7 +69,6 @@ jobs:
       # High/Critical 直接失败——不加 `|| true`，也不降级为 warning。
       # 已知无法立即修复的上游漏洞记录在 .github/audit-allowlist.md，
       # 每一条都必须写明影响范围与处理期限。
-      # 现在里面记的都是 sidecar 的公告，见下面 sidecar 这一项的说明。
       - name: Dependency security audit
         run: pnpm audit --audit-level=high
 
@@ -97,14 +96,11 @@ jobs:
         run: cargo audit
         working-directory: src-tauri
 
-  # sharp 0.32.6 有已知的高危公告（libvips / libheif / librsvg）。修复版 0.35.6 改了原生
-  # 库的目录布局，三个平台的打包都要跟着改、各验证一次。在它落地之前这一项只报告、
-  # 不拦截；影响范围与处理期限见 .github/audit-allowlist.md。白名单里不再有 sidecar
-  # 的条目时，把 continue-on-error 去掉。
+  # 与前端、Rust 一致：High/Critical 直接失败。已知无法立即修复的上游公告记在
+  # .github/audit-allowlist.md；白名单里有 sidecar 的条目时，才给这一项加 continue-on-error。
   sidecar:
     name: Sidecar dependency audit
     runs-on: ubuntu-24.04
-    continue-on-error: true
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1

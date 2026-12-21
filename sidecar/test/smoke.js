@@ -126,11 +126,20 @@ class SidecarClient {
     return new Promise((resolve) => this._proc.on('close', resolve));
   }
 
+  // 默认用 node 直接跑源码。设了 SIDECAR_BIN 就跑那个打包好的可执行文件：同一套
+  // 用例既验证源码，也验证打包产物。打包后的进程要从磁盘上的 NODE_PATH 加载原生库
+  // （Rust 侧启动它时就是这么做的），所以 SIDECAR_NODE_MODULES 也一起传给子进程。
+  // 这个变量只给子进程：测试进程自己还要从 sidecar/node_modules 里 require('sharp')。
   static spawn() {
-    const entryPoint = path.join(__dirname, '../index.js');
-    const proc = spawn(process.execPath, [entryPoint], {
+    const packaged = process.env.SIDECAR_BIN;
+    const command = packaged ? [packaged] : [process.execPath, path.join(__dirname, '../index.js')];
+    const env = { ...process.env, SIDECAR_LOG: VERBOSE ? 'debug' : 'error' };
+    if (packaged && process.env.SIDECAR_NODE_MODULES) {
+      env.NODE_PATH = process.env.SIDECAR_NODE_MODULES;
+    }
+    const proc = spawn(command[0], command.slice(1), {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env:   { ...process.env, SIDECAR_LOG: VERBOSE ? 'debug' : 'error' },
+      env,
     });
     return new SidecarClient(proc);
   }
