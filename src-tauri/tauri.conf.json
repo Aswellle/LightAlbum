@@ -56,7 +56,9 @@
       "binaries/sharp-worker"
     ],
     "resources": {
-      "binaries/sharp": "sharp"
+      "binaries/sharp": "sharp",
+      "../docs/implementation/ocr-model-and-runtime-notices.md": "docs/ocr-model-and-runtime-notices.md",
+      "../docs/implementation/LICENSE-APACHE-2.0.txt": "docs/LICENSE-APACHE-2.0.txt"
     },
     "windows": {
       "nsis": {

@@ -35,6 +35,7 @@ const log   = require('../lib/logger');
 const { exportSem }      = require('../lib/concurrency');
 const { checkExportReq } = require('../lib/validate');
 const { createPipeline } = require('../lib/image');
+const { writeAtomic } = require('../lib/atomic');
 
 const DEFAULT_QUALITY = 90;
 
@@ -68,8 +69,8 @@ async function handle(req) {
             chromaSubsampling: '4:2:0',
           });
 
-      // ── Step 4: 落盘 ───────────────────────────────────
-      const out = await formatted.toFile(dest);
+      // ── Step 4: 落盘（先写临时文件再 rename）───────────
+      const out = await writeAtomic(dest, (tmp) => formatted.toFile(tmp));
 
       log.debug('Export done', {
         file:    path.basename(src),

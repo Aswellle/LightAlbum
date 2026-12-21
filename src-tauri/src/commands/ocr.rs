@@ -40,9 +40,13 @@ pub async fn ocr_set_enabled(
     }
     state.ocr.set_enabled(enabled);
 
-    if enabled && backfill {
+    if enabled {
         let conn = state.conn()?;
-        queue::enqueue_all(&conn)?;
+        // 清理 OCR 关闭期间被移入私密相册的照片可能遗留的文字索引。
+        queue::prune_private(&conn)?;
+        if backfill {
+            queue::enqueue_all(&conn)?;
+        }
     }
     let status = scheduler::snapshot(&state.ocr, &state.db);
     let _ = app.emit("ocr:status", status.clone());

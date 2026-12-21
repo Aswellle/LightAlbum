@@ -80,6 +80,8 @@ export function PrivateAlbumAddDialog() {
       queryClient.invalidateQueries({ queryKey: ['albums'] })
       queryClient.invalidateQueries({ queryKey: ['albums-all'] })
       queryClient.invalidateQueries({ queryKey: ['stats'] })
+      queryClient.invalidateQueries({ queryKey: ['folders'] })
+      queryClient.invalidateQueries({ queryKey: ['tag-photos'], refetchType: 'active' })
       // 照片加入私密相册后会从常规视图隐藏，必须整批重取。
       queryClient.resetQueries({ queryKey: ['photos'] })
       close(request)

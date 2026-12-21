@@ -390,10 +390,24 @@ fn scan_disk(thumb_dir: &Path, before: SystemTime, limit: usize) -> DiskScan {
         };
     };
     for bucket in buckets.flatten() {
+        // 只扫描真实目录：缩略图目录里的符号链接/联接点不能把外部文件
+        // 带进逐出候选（否则冷逐出会删掉缓存目录之外的文件）。
+        let Ok(bucket_type) = bucket.file_type() else {
+            continue;
+        };
+        if !bucket_type.is_dir() {
+            continue;
+        }
         let Ok(files) = std::fs::read_dir(bucket.path()) else {
             continue;
         };
         for file in files.flatten() {
+            let Ok(file_type) = file.file_type() else {
+                continue;
+            };
+            if !file_type.is_file() {
+                continue;
+            }
             let Ok(meta) = file.metadata() else {
                 continue;
             };
@@ -851,6 +865,24 @@ mod tests {
                 "04.s.webp"
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_bucket_is_not_scanned_for_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let thumb_dir = dir.path().join("thumbnails");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&thumb_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let external = outside.join("external.webp");
+        write(&external, 10);
+        age(&external, 3600);
+        std::os::unix::fs::symlink(&outside, thumb_dir.join("aa")).unwrap();
+
+        let scan = scan_disk(&thumb_dir, SystemTime::now(), COLD_CANDIDATES);
+        assert_eq!(scan.total_bytes, 0);
+        assert!(scan.oldest.is_empty());
     }
 
     #[test]

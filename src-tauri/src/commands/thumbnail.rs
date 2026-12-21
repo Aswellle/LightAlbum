@@ -65,7 +65,12 @@ pub async fn thumbnail_get_path(
             None => return Ok(None),
             Some(p) => p,
         };
-        let private_album = crate::photo_asset::private_album_of(&conn, &photo_id);
+        let private_album = crate::photo_asset::private_album_for_session(
+            &conn,
+            state.hmac_secret.as_slice(),
+            &photo_id,
+            session_token.as_deref(),
+        );
         (photo.file_hash, photo.file_path, private_album)
     };
 
@@ -140,7 +145,12 @@ pub async fn photo_asset_url(
         &photo_id,
         session_token.as_deref(),
     )?;
-    let private_album = crate::photo_asset::private_album_of(&conn, &photo_id);
+    let private_album = crate::photo_asset::private_album_for_session(
+        &conn,
+        state.hmac_secret.as_slice(),
+        &photo_id,
+        session_token.as_deref(),
+    );
     Ok(crate::photo_asset::issue_url(
         &state,
         &photo_id,

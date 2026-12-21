@@ -42,6 +42,9 @@ pub async fn albums_list(state: State<'_, AppState>) -> Result<Vec<AlbumSummary>
     // S-01：封面缩略图改为资源能力 URL（不再暴露磁盘路径）。
     for s in summaries.iter_mut() {
         s.cover_thumbnail = cover_asset_url(&state, s.cover_photo_id.as_deref());
+        if s.cover_thumbnail.is_none() {
+            s.cover_photo_id = None;
+        }
     }
     Ok(summaries)
 }
@@ -59,6 +62,10 @@ pub async fn albums_list_all(state: State<'_, AppState>) -> Result<Vec<AlbumSumm
             s.photo_count = 0;
         } else {
             s.cover_thumbnail = cover_asset_url(&state, s.cover_photo_id.as_deref());
+            if s.cover_thumbnail.is_none() {
+                // 公开相册不能泄漏私密照片的 ID（旧数据或回退封面可能指向它）。
+                s.cover_photo_id = None;
+            }
         }
     }
     Ok(summaries)
@@ -83,6 +90,43 @@ fn cover_asset_url(state: &AppState, photo_id: Option<&str>) -> Option<String> {
         None,
         None,
     ))
+}
+
+/// 给已授权的相册记录签发封面能力 URL；公开相册的封面若指向私密照片则清空。
+fn attach_cover_thumbnail(
+    state: &AppState,
+    album: &mut Album,
+    session_token: Option<&str>,
+) -> Result<(), AppError> {
+    let Some(ref cover_id) = album.cover_photo_id else {
+        album.cover_thumbnail = None;
+        return Ok(());
+    };
+    let private_album = if album.is_private {
+        Some(album.id.clone())
+    } else {
+        let conn = state.conn()?;
+        let bound = crate::photo_asset::private_album_for_session(
+            &conn,
+            state.hmac_secret.as_slice(),
+            cover_id,
+            session_token,
+        );
+        if bound.is_none() && crate::photo_asset::private_album_of(&conn, cover_id).is_some() {
+            album.cover_photo_id = None;
+            album.cover_thumbnail = None;
+            return Ok(());
+        }
+        bound
+    };
+    album.cover_thumbnail = Some(crate::photo_asset::issue_url(
+        state,
+        cover_id,
+        crate::photo_asset::AssetKind::ThumbM,
+        private_album,
+        session_token.map(str::to_string),
+    ));
+    Ok(())
 }
 
 /// Fetch a single album's full record by ID. Returns `ALBUM_NOT_FOUND` if absent.
@@ -115,23 +159,7 @@ pub async fn albums_get(
     }
 
     // S-01：封面缩略图改为资源能力 URL；私密相册封面绑定当前会话。
-    if let Some(ref cover_id) = album.cover_photo_id {
-        let private_album = if album.is_private {
-            Some(album.id.clone())
-        } else {
-            let conn = state.conn()?;
-            crate::photo_asset::private_album_of(&conn, cover_id)
-        };
-        album.cover_thumbnail = Some(crate::photo_asset::issue_url(
-            &state,
-            cover_id,
-            crate::photo_asset::AssetKind::ThumbM,
-            private_album,
-            session_token.clone(),
-        ));
-    } else {
-        album.cover_thumbnail = None;
-    }
+    attach_cover_thumbnail(&state, &mut album, session_token.as_deref())?;
 
     Ok(album)
 }
@@ -161,7 +189,9 @@ pub async fn albums_create(
             ));
         }
     }
-    state.albums.create(&name, description.as_deref())
+    let album = state.albums.create(&name, description.as_deref())?;
+    state.stats_cache.invalidate();
+    Ok(album)
 }
 
 /// 创建私密相册（密码在 Rust 侧 bcrypt hash，前端只传明文）
@@ -188,7 +218,9 @@ pub async fn album_create_private(
         .await
         .map_err(|e| AppError::Other(format!("Task join error: {e}")))?
         .map_err(|e| AppError::Other(format!("Password hash failed: {e}")))?;
-    state.albums.create_private(&name, &hash)
+    let album = state.albums.create_private(&name, &hash)?;
+    state.stats_cache.invalidate();
+    Ok(album)
 }
 
 /// 设置或取消相册的私密状态
@@ -236,28 +268,36 @@ pub async fn album_set_private(
     } else {
         None // 取消私密时清除密码
     };
-    let album = state
+    let mut album = state
         .albums
         .set_private(&id, is_private, password_hash.as_deref())?;
+    state.stats_cache.invalidate();
+    if album.is_private {
+        album.cover_photo_id = None;
+        album.cover_thumbnail = None;
+    } else {
+        attach_cover_thumbnail(&state, &mut album, None)?;
+    }
 
-    // 对隐私状态或密码的修改做废该相册已签发的全部能力 URL。
+    // 对隐私状态或密码的修改作废该相册已签发的全部能力 URL 与会话令牌。
     state.photo_assets.revoke_album(&id);
+    crate::auth::session::revoke_album(&id);
 
-    // OCR 隐私边界：照片转入私密后，清理不再公开可见的文字索引；
-    // 转回公开后重新入队（若 OCR 已启用）。
-    if state.ocr.is_enabled() {
-        if let Ok(conn) = state.conn() {
-            if is_private {
-                let _ = crate::ocr::queue::prune_private(&conn);
-            } else {
-                let mut stmt =
-                    conn.prepare("SELECT photo_id FROM album_photos WHERE album_id = ?1")?;
-                let ids: Vec<String> = stmt
-                    .query_map(rusqlite::params![id], |row| row.get(0))?
-                    .filter_map(|r| r.ok())
-                    .collect();
-                let _ = crate::ocr::queue::enqueue_photo_ids(&conn, &ids);
+    // OCR 隐私边界：照片转入私密后，无论 OCR 当前是否开启都要清掉已有文字索引
+    // （OCR 可能在关闭期间被关掉，但数据库里的旧行还在）；转回公开后若 OCR
+    // 已启用则重新入队。
+    if let Ok(conn) = state.conn() {
+        if is_private {
+            if let Err(e) = crate::ocr::queue::prune_private(&conn) {
+                tracing::warn!("Failed to prune private OCR rows: {e}");
             }
+        } else if state.ocr.is_enabled() {
+            let mut stmt = conn.prepare("SELECT photo_id FROM album_photos WHERE album_id = ?1")?;
+            let ids: Vec<String> = stmt
+                .query_map(rusqlite::params![id], |row| row.get(0))?
+                .filter_map(|r| r.ok())
+                .collect();
+            let _ = crate::ocr::queue::enqueue_photo_ids(&conn, &ids);
         }
     }
     Ok(album)
@@ -278,6 +318,11 @@ pub async fn album_verify_password(
     password: String,
     state: State<'_, AppState>,
 ) -> Result<Option<String>, AppError> {
+    // 先确认相册存在再进入按相册的锁表：verify_locks 的条目不会回收，
+    // 任意伪造的 album_id 不能让它无限增长。
+    if state.albums.get_password_hash(&id)?.is_none() {
+        return Ok(None);
+    }
     // 按相册串行化：bcrypt 校验耗时约 300ms，期间必须独占该相册的验证状态。
     let album_lock = state.verify_lock(&id).await;
 
@@ -399,7 +444,9 @@ pub async fn albums_update(
         cover_photo_id,
         sort_order,
     };
-    state.albums.update(&id, &params_in)
+    let mut album = state.albums.update(&id, &params_in)?;
+    attach_cover_thumbnail(&state, &mut album, session_token.as_deref())?;
+    Ok(album)
 }
 
 /// Delete an album and all its photo associations. The photos themselves are not deleted.
@@ -425,8 +472,10 @@ pub async fn albums_delete(
         // 删除私密相册后清理它的失败/锁定记录，避免残留行。
         let _ = crate::auth::lockout::clear(&conn, &id);
     }
-    // 删除私密相册后作废已签发的资源能力。
+    state.stats_cache.invalidate();
+    // 删除私密相册后作废已签发的资源能力与会话令牌。
     state.photo_assets.revoke_album(&id);
+    crate::auth::session::revoke_album(&id);
     Ok(())
 }
 
@@ -438,7 +487,12 @@ pub async fn album_lock_session(
     album_id: String,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
-    state.photo_assets.revoke_album(&album_id);
+    // 只对真实存在的相册登记撤销时间，避免任意 id 让进程内的撤销表无限增长。
+    let exists = state.albums.get_by_id(&album_id)?.is_some();
+    if exists {
+        state.photo_assets.revoke_album(&album_id);
+        crate::auth::session::revoke_album(&album_id);
+    }
     Ok(())
 }
 
@@ -499,6 +553,7 @@ pub async fn album_photos_add(
         )?;
     }
     state.albums.add_photos(&album_id, &photo_ids)?;
+    state.stats_cache.invalidate();
 
     // 自动设置相册封面（若相册尚无封面）：
     //   优先选用人像方向照片，次选用批次中第一张照片
@@ -525,9 +580,11 @@ pub async fn album_photos_add(
     .to_string();
     let _ = state.undo.record("album_photos_add", &payload);
 
-    // 加入私密相册后，清理不再公开可见的 OCR 数据。
-    if state.ocr.is_enabled() && crate::auth::access::is_private_album(&conn, &album_id) {
-        let _ = crate::ocr::queue::prune_private(&conn);
+    // 加入私密相册后，无论 OCR 当前是否开启都要清理不再公开可见的 OCR 数据。
+    if crate::auth::access::is_private_album(&conn, &album_id) {
+        if let Err(e) = crate::ocr::queue::prune_private(&conn) {
+            tracing::warn!("Failed to prune private OCR rows: {e}");
+        }
     }
 
     Ok(())
@@ -552,6 +609,7 @@ pub async fn album_photos_remove(
         )?;
     }
     state.albums.remove_photos(&album_id, &photo_ids)?;
+    state.stats_cache.invalidate();
 
     // 移出私密相册后照片可能重新公开：重新入队（内容未变时为空操作）。
     if state.ocr.is_enabled() {

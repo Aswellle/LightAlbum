@@ -20,4 +20,4 @@ pub mod search;
 
 /// 引擎/模型组合的稳定标识。模型或前后处理契约变化时必须提高版本，
 /// 以便让旧索引按新版本重建。
-pub const OCR_ENGINE_ID: &str = "ppocrv6_small.ort.1";
+pub const OCR_ENGINE_ID: &str = "ppocrv6_small.ort.2";

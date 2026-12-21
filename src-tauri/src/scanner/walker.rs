@@ -89,6 +89,7 @@ impl FileWalker {
             .map(|root| {
                 WalkBuilder::new(root)
                     .hidden(true) // 跳过隐藏文件/目录（.DS_Store, thumbs.db 等）
+                    .ignore(false) // 不读取 .ignore 文件：用户目录里可能存在别处工具留下的规则
                     .git_ignore(false) // 照片库不尊重 .gitignore
                     .git_global(false) // 不使用全局 gitignore
                     .git_exclude(false)
@@ -303,6 +304,19 @@ mod tests {
 
         // 3 个图片文件、每批 2 个；目录和 txt 不出现，也没有错误。
         assert_eq!(sizes, vec![2, 1]);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn a_dot_ignore_file_does_not_hide_photos() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tree");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join(".ignore"), b"*.jpg\n").unwrap();
+        std::fs::write(root.join("a.jpg"), b"x").unwrap();
+
+        let (sizes, errors) = batches(std::slice::from_ref(&root));
+        assert_eq!(sizes, vec![1]);
         assert!(errors.is_empty(), "{errors:?}");
     }
 

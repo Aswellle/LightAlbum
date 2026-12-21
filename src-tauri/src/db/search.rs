@@ -330,12 +330,20 @@ pub fn suggestions(conn: &Connection, q: &str, limit: u32) -> Result<SearchSugge
         .query_map(params![pattern, limit], |row| row.get(0))?
         .collect::<std::result::Result<_, _>>()?;
 
-    // Phase-C：标签建议
-    let mut stmt = conn.prepare(
-        "SELECT id, name, color FROM tags \
-         WHERE name LIKE ?1 ESCAPE '\\' \
-         ORDER BY usage_count DESC, name ASC LIMIT ?2",
-    )?;
+    // Phase-C：标签建议。未解锁私密相册的公共补全不返回只被私密照片使用的标签。
+    let mut stmt = conn.prepare(&format!(
+        "SELECT t.id, t.name, t.color FROM tags t \
+         WHERE t.name LIKE ?1 ESCAPE '\\' \
+           AND ( \
+             NOT EXISTS (SELECT 1 FROM photo_tags pt WHERE pt.tag_id = t.id) \
+             OR EXISTS ( \
+               SELECT 1 FROM photo_tags pt \
+               INNER JOIN photos p ON p.id = pt.photo_id \
+               WHERE pt.tag_id = t.id AND p.is_deleted = 0 AND {excl} \
+             ) \
+           ) \
+         ORDER BY t.usage_count DESC, t.name ASC LIMIT ?2"
+    ))?;
     let tags: Vec<TagSuggestion> = stmt
         .query_map(params![pattern, limit], |row| {
             Ok(TagSuggestion {
@@ -380,7 +388,12 @@ pub fn library_stats(conn: &Connection) -> Result<LibraryStats> {
         |row| row.get(0),
     )?;
 
-    let total_albums: i64 = conn.query_row("SELECT COUNT(*) FROM albums", [], |row| row.get(0))?;
+    // 公开统计不包含私密相册本身：否则「相册数」会泄漏存在私密相册及其数量。
+    let total_albums: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM albums WHERE COALESCE(is_private, 0) = 0",
+        [],
+        |row| row.get(0),
+    )?;
 
     let total_size_bytes: i64 = conn.query_row(
         &format!(

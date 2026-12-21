@@ -428,6 +428,98 @@ fn test_purge_old_trash_skips_watcher_missing() {
 }
 
 #[test]
+fn test_get_batch_handles_more_ids_than_one_query_chunk() {
+    let (_dir, repo, _pool) = make_repo();
+    let photos: Vec<NewPhoto> = (0..650)
+        .map(|i| sample_photo(&format!("/photos/{i:04}.jpg")))
+        .collect();
+    repo.insert_batch(&photos).unwrap();
+    let conn = repo.list(&PhotoFilter::default(), None, 1000).unwrap();
+    let ids: Vec<String> = conn.items.into_iter().map(|p| p.id).collect();
+    let got = repo.get_batch(&ids).unwrap();
+    assert_eq!(got.len(), 650);
+}
+
+#[test]
+fn test_purge_with_retention_rechecks_cutoff_at_delete_time() {
+    let (_dir, repo, pool) = make_repo();
+    repo.insert_batch(&[sample_photo("/photos/recent.jpg")])
+        .unwrap();
+    let conn = pool.get().unwrap();
+    let id = photo::get_by_path(&conn, "/photos/recent.jpg")
+        .unwrap()
+        .unwrap()
+        .id;
+    drop(conn);
+    repo.soft_delete(std::slice::from_ref(&id)).unwrap();
+
+    // 即使调用方手里有一份过期列表，删除语句也必须再次核对保留期。
+    let conn = pool.get().unwrap();
+    let mut noop = |_: &str| -> std::io::Result<()> { Ok(()) };
+    let outcome = photo::purge_with_retention(&conn, &[id.clone()], 30, &mut noop).unwrap();
+    assert!(outcome.removed.is_empty());
+    assert!(outcome.failures.is_empty());
+    assert!(photo::get_by_id(&conn, &id).unwrap().is_some());
+}
+
+#[test]
+fn test_purge_with_keeps_rows_when_original_deletion_fails() {
+    use light_album_lib::db::photo as photo_db;
+
+    let (_dir, repo, pool) = make_repo();
+    repo.insert_batch(&[
+        sample_photo("/photos/good.jpg"),
+        sample_photo("/photos/locked.jpg"),
+    ])
+    .unwrap();
+    let conn = pool.get().unwrap();
+    let good_id = photo_db::get_by_path(&conn, "/photos/good.jpg")
+        .unwrap()
+        .unwrap()
+        .id;
+    let locked_id = photo_db::get_by_path(&conn, "/photos/locked.jpg")
+        .unwrap()
+        .unwrap()
+        .id;
+    drop(conn);
+    repo.soft_delete(&[good_id.clone(), locked_id.clone()])
+        .unwrap();
+
+    let mut remove = |path: &str| -> std::io::Result<()> {
+        if path.ends_with("locked.jpg") {
+            Err(std::io::Error::other("file is in use"))
+        } else {
+            Ok(())
+        }
+    };
+    let outcome = repo
+        .purge_with(&[good_id.clone(), locked_id.clone()], &mut remove)
+        .unwrap();
+    assert_eq!(outcome.removed.len(), 1);
+    assert_eq!(outcome.removed[0].0, good_id);
+    assert_eq!(outcome.failures.len(), 1);
+    assert_eq!(outcome.failures[0].0, locked_id);
+
+    let conn = pool.get().unwrap();
+    assert!(
+        photo_db::get_by_id(&conn, &good_id).unwrap().is_none(),
+        "successful purge removes the row"
+    );
+    assert!(
+        photo_db::get_by_id(&conn, &locked_id).unwrap().is_some(),
+        "failed file deletion must keep the row for retry"
+    );
+    let still_deleted: i64 = conn
+        .query_row(
+            "SELECT is_deleted FROM photos WHERE id = ?1",
+            rusqlite::params![locked_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(still_deleted, 1);
+}
+
+#[test]
 fn test_hash_lookup_and_stat_refresh_keep_content_hash() {
     use light_album_lib::db::photo as photo_db;
 

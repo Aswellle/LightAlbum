@@ -239,6 +239,15 @@ describe('version:set 不能绕过政策', () => {
     expect(readVersionFiles(dir).packageJson).toBe('0.7.1')
   })
 
+  it('手工改成非法候选版本后，set 成同一个版本也要校验政策', () => {
+    const dir = sandbox({ version: '0.8.0', tags: ['v0.7.1'] })
+    const result = runVersion(dir, 'set', '0.8.0')
+
+    expect(result.status).not.toBe(0)
+    expect(result.stderr).toMatch(/authorization/)
+    expect(readVersionFiles(dir).packageJson).toBe('0.8.0')
+  })
+
   it('有精确授权时允许 minor', () => {
     const dir = sandbox({
       tags: ['v0.7.1'],

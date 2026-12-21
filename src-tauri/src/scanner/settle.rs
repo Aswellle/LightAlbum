@@ -63,6 +63,9 @@ pub fn stable_window(len: u64, interval: Duration) -> Duration {
 pub struct Stamp {
     pub len: u64,
     pub modified: Option<SystemTime>,
+    /// 创建时间参与比对：替换为同大小、同 mtime 的新文件时创建时间通常会变，
+    /// 能拦住「旧句柄读内容、路径换成新文件」的同步竞态。
+    pub created: Option<SystemTime>,
     pub is_dir: bool,
 }
 
@@ -82,6 +85,7 @@ impl Stamp {
         Stamp {
             len: meta.len(),
             modified: meta.modified().ok(),
+            created: meta.created().ok(),
             is_dir: meta.is_dir(),
         }
     }
@@ -147,15 +151,22 @@ pub fn wait_stable(paths: &[PathBuf], interval: Duration, max_wait: Duration) ->
     // 还在观察的路径：最后一次采样，以及它从什么时候起没有再变。
     let mut watching: HashMap<PathBuf, (Stamp, Instant)> = HashMap::new();
     for path in paths {
-        if let Ok(stamp) = Stamp::of(path) {
-            // 最后一次修改离现在足够久的路径不必再观察一个窗口：第一轮复查通过就算稳定。
-            let window = stable_window(stamp.len, interval);
-            let since = if untouched_for(stamp, interval) {
-                started.checked_sub(window + max_wait).unwrap_or(started)
-            } else {
-                started
-            };
-            watching.insert(path.clone(), (stamp, since));
+        match Stamp::of(path) {
+            Ok(stamp) => {
+                // 最后一次修改离现在足够久的路径不必再观察一个窗口：第一轮复查通过就算稳定。
+                let window = stable_window(stamp.len, interval);
+                let since = if untouched_for(stamp, interval) {
+                    started.checked_sub(window + max_wait).unwrap_or(started)
+                } else {
+                    started
+                };
+                watching.insert(path.clone(), (stamp, since));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            // 权限/网络等临时错误不能当成“已消失”：标记为未稳定，让调用方稍后重试。
+            Err(_) => {
+                settled.unstable.insert(path.clone());
+            }
         }
     }
 
@@ -196,9 +207,12 @@ pub fn wait_stable(paths: &[PathBuf], interval: Duration, max_wait: Duration) ->
                     // 采样期间变了：从现在起重新等。
                     watching.insert(path, (stamp, now));
                 }
-                Err(_) => {
-                    // 采样期间消失：改名或删除，交给对应的提示处理。
+                Err(e) => {
                     watching.remove(&path);
+                    // 只有确实不存在才算消失；临时读不到状态的稍后重试。
+                    if e.kind() != io::ErrorKind::NotFound {
+                        settled.unstable.insert(path);
+                    }
                 }
             }
         }
@@ -390,6 +404,7 @@ mod tests {
             len: 1,
             // 刚过窗口、但不到余量：秒级精度的文件系统上这可能是一秒内写的。
             modified: Some(SystemTime::now() - SETTLE_INTERVAL - Duration::from_millis(500)),
+            created: None,
             is_dir: false,
         };
         assert!(!untouched_for(stamp, SETTLE_INTERVAL));

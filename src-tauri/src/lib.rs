@@ -83,6 +83,7 @@ pub fn run() {
             commands::photo::photos_restore,
             commands::photo::photos_purge,
             commands::photo::photos_purge_data, // v2 新增：仅从程序清除，不删磁盘文件
+            commands::export::export_pick_folder, // 导出目录选择（原生对话框 + 一次性凭证）
             commands::export::photos_export,    // 导出为 JPEG/PNG（HEIC/RAW 转码）
             // ── 搜索 ──────────────────────────────────────
             commands::photo::search_photos,
@@ -213,12 +214,14 @@ pub fn run() {
                 let app_handle = app.handle().clone();
                 std::thread::spawn(move || loop {
                     std::thread::sleep(std::time::Duration::from_secs(30));
-                    let removed = app_handle.state::<AppState>().run_trash_purge();
+                    let (removed, removed_private) =
+                        app_handle.state::<AppState>().run_trash_purge();
                     // BUGFIX: purge mutates the library (rows + files), so the frontend
                     // must be told or TanStack Query (staleTime Infinity) and the
                     // entity/collection stores keep ghost entries for photos that no
-                    // longer exist.
-                    if !removed.is_empty() {
+                    // longer exist. Private photo paths/counts never enter the event;
+                    // `refresh` asks the active view to refetch instead.
+                    if !removed.is_empty() || removed_private {
                         let revision = app_handle.state::<AppState>().bump_revision();
                         let _ = app_handle.emit(
                             "library:changed",
@@ -226,6 +229,10 @@ pub fn run() {
                                 "added": [],
                                 "modified": [],
                                 "removed": removed,
+                                "addedCount": 0,
+                                "modifiedCount": 0,
+                                "removedCount": removed.len(),
+                                "refresh": removed_private,
                                 "revision": revision,
                             }),
                         );

@@ -57,39 +57,42 @@ pub fn ensure_photos_access(
     if photo_ids.is_empty() {
         return Ok(());
     }
+    // SQLite 的参数上限在旧版本只有 999；按块查询，任意长度的批量请求都不会
+    // 因为 IN (...) 参数过多而整体失败。
+    for chunk in photo_ids.chunks(500) {
+        let placeholders = (1..=chunk.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT ap.photo_id, ap.album_id
+             FROM album_photos ap
+             INNER JOIN albums a ON a.id = ap.album_id
+             WHERE ap.photo_id IN ({placeholders}) AND COALESCE(a.is_private, 0) = 1"
+        );
 
-    let placeholders = (1..=photo_ids.len())
-        .map(|i| format!("?{i}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql = format!(
-        "SELECT ap.photo_id, ap.album_id
-         FROM album_photos ap
-         INNER JOIN albums a ON a.id = ap.album_id
-         WHERE ap.photo_id IN ({placeholders}) AND COALESCE(a.is_private, 0) = 1"
-    );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
 
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(photo_ids.iter()), |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })?;
+        let mut private_by_photo: HashMap<String, Vec<String>> = HashMap::new();
+        for row in rows {
+            let (photo_id, album_id) = row?;
+            private_by_photo.entry(photo_id).or_default().push(album_id);
+        }
 
-    let mut private_by_photo: HashMap<String, Vec<String>> = HashMap::new();
-    for row in rows {
-        let (photo_id, album_id) = row?;
-        private_by_photo.entry(photo_id).or_default().push(album_id);
-    }
-
-    for albums in private_by_photo.values() {
-        let allowed = token
-            .map(|value| {
-                albums
-                    .iter()
-                    .any(|album_id| crate::auth::session::verify_token(secret, value, album_id))
-            })
-            .unwrap_or(false);
-        if !allowed {
-            return Err(AppError::Other("TOKEN_REQUIRED".into()));
+        for albums in private_by_photo.values() {
+            let allowed = token
+                .map(|value| {
+                    albums
+                        .iter()
+                        .any(|album_id| crate::auth::session::verify_token(secret, value, album_id))
+                })
+                .unwrap_or(false);
+            if !allowed {
+                return Err(AppError::Other("TOKEN_REQUIRED".into()));
+            }
         }
     }
 
@@ -157,6 +160,25 @@ pub fn photo_in_private_album(conn: &Connection, photo_id: &str) -> bool {
     .unwrap_or(false)
 }
 
+/// 文件路径对应的照片是否属于任意一个私密相册。
+///
+/// 查询失败时按「是私密」处理：宁可让事件只触发一次通用刷新，也不把私密
+/// 照片的路径/文件名写进给渲染进程的事件。
+pub fn photo_path_in_private_album(conn: &Connection, file_path: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS (\
+            SELECT 1 FROM photos p \
+            INNER JOIN album_photos ap ON ap.photo_id = p.id \
+            INNER JOIN albums a ON a.id = ap.album_id \
+            WHERE p.file_path = ?1 AND COALESCE(a.is_private, 0) = 1\
+         )",
+        [file_path],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|value| value != 0)
+    .unwrap_or(true)
+}
+
 /// 相册是否为私密相册（不存在时按公开处理）。
 pub fn is_private_album(conn: &Connection, album_id: &str) -> bool {
     conn.query_row(
@@ -166,6 +188,24 @@ pub fn is_private_album(conn: &Connection, album_id: &str) -> bool {
     )
     .map(|value| value != 0)
     .unwrap_or(false)
+}
+
+/// 会话令牌是否能解锁任意一个私密相册。
+///
+/// 用于不需要指定单个相册的会话级查询（例如标签列表）：任一私密相册令牌有效
+/// 即视为已解锁私密内容。
+pub fn token_unlocks_any_private_album(
+    conn: &Connection,
+    secret: &[u8],
+    token: &str,
+) -> Result<bool> {
+    let mut stmt = conn.prepare("SELECT id FROM albums WHERE COALESCE(is_private, 0) = 1")?;
+    let album_ids: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    Ok(album_ids
+        .iter()
+        .any(|album_id| crate::auth::session::verify_token(secret, token, album_id)))
 }
 
 /// `album_photos_list` 的相册级校验：私密相册必须携带绑定该相册的 token。

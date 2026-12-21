@@ -210,12 +210,9 @@ pub fn rec_preprocess(crop: &RgbImage) -> RecInput {
             height: REC_H,
         };
     }
-    let mut img_w = ((REC_H as f64 * cw as f64 / ch as f64).ceil() as usize).max(REC_MIN_W);
-    let mut resized_w = img_w;
-    if img_w > REC_MAX_W {
-        img_w = REC_MAX_W;
-        resized_w = REC_MAX_W;
-    }
+    // 等比缩放到高 48，再在右侧补零到至少 320 宽：窄裁剪不能被横向拉伸。
+    let resized_w = ((REC_H as f64 * cw as f64 / ch as f64).ceil() as usize).clamp(1, REC_MAX_W);
+    let img_w = resized_w.max(REC_MIN_W);
     let resized = image::imageops::resize(
         crop,
         resized_w as u32,
@@ -361,10 +358,13 @@ mod tests {
 
     #[test]
     fn rec_input_width_is_at_least_320_and_padded() {
-        let crop = image::RgbImage::new(100, 48);
+        let crop = image::RgbImage::from_pixel(100, 48, image::Rgb([255, 255, 255]));
         let input = rec_preprocess(&crop);
         assert_eq!(input.height, REC_H);
-        assert!(input.width >= REC_MIN_W);
+        assert_eq!(input.width, REC_MIN_W);
         assert_eq!(input.data.len(), 3 * input.height * input.width);
+        // 100 列图像数据 + 220 列零填充，而不是把 100 列拉伸到 320 列。
+        assert!((input.data[99] - 1.0).abs() < 1e-6);
+        assert!(input.data[100].abs() < 1e-6);
     }
 }

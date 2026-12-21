@@ -170,6 +170,7 @@ export class EventRouter {
     addedCount?: number
     modifiedCount?: number
     removedCount?: number
+    refresh?: boolean
   }): boolean {
     // Rust 侧 library:changed 的 added/modified/removed 是**文件路径**，
     // 不是 photo ID。
@@ -186,6 +187,13 @@ export class EventRouter {
       addedCount: payload.addedCount ?? payload.added.length,
       modifiedCount: payload.modifiedCount ?? payload.modified.length,
       removedCount: payload.removedCount ?? payload.removed.length,
+    }
+    if (payload.refresh) {
+      // 私密变化不带路径；即使同一事件里还有公开变化，也要让当前视图重取。
+      this.queryClient.invalidateQueries({
+        queryKey: photoQueryKeys.all,
+        refetchType: 'active',
+      })
     }
     if (counts.addedCount === 0 && counts.modifiedCount === 0 && counts.removedCount === 0) {
       return true

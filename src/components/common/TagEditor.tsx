@@ -29,6 +29,7 @@ import { createPortal } from 'react-dom'
 import { motion, AnimatePresence } from 'framer-motion'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/services/tauriIpc'
+import { useFocusTrap } from '@/hooks/useFocusTrap'
 import { TagBadge } from './TagBadge'
 import type { Tag } from '@/types/ipc'
 import { TAG_PRESET_COLORS, type TagColor } from '@/types/album'
@@ -86,6 +87,8 @@ interface TagEditorDialogProps {
 function TagEditorDialog({ photoId, onClose }: TagEditorDialogProps) {
   const queryClient = useQueryClient()
   const inputRef    = useRef<HTMLInputElement>(null)
+  const dialogRef   = useRef<HTMLDivElement>(null)
+  useFocusTrap(true, dialogRef)
 
   // 所有标签
   const { data: allTags = [] } = useQuery<Tag[]>({
@@ -179,6 +182,7 @@ function TagEditorDialog({ photoId, onClose }: TagEditorDialogProps) {
 
       {/* 弹窗 */}
       <motion.div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label="标签编辑"
@@ -282,7 +286,14 @@ function TagEditorDialog({ photoId, onClose }: TagEditorDialogProps) {
                 <span
                   key={c}
                   onClick={() => setNewColor(c)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault()
+                      setNewColor(c)
+                    }
+                  }}
                   role="radio"
+                  tabIndex={0}
                   aria-checked={newColor === c}
                   aria-label={c}
                   style={{

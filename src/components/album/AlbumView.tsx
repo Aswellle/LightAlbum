@@ -450,6 +450,9 @@ export function AlbumView() {
       queryClient.invalidateQueries({ queryKey: ['album', albumId] })
       queryClient.invalidateQueries({ queryKey: ['albums'] })
       queryClient.invalidateQueries({ queryKey: ['albums-all'] })
+      queryClient.invalidateQueries({ queryKey: ['stats'] })
+      queryClient.invalidateQueries({ queryKey: ['folders'] })
+      queryClient.invalidateQueries({ queryKey: ['tag-photos'], refetchType: 'active' })
       toast.success(`已从相册移除 ${photoIds.length} 张照片`)
     },
     onError: () => toast.error('移除失败'),

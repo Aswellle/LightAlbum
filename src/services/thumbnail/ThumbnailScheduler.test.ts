@@ -104,4 +104,28 @@ describe('ThumbnailScheduler URL 记忆缓存', () => {
 
     expect(scheduler.cachedUrlCount).toBe(0)
   })
+
+  it('clear 取消未完成请求，晚到的响应不会写回已撤销的 URL', async () => {
+    let resolvePath!: (url: string) => void
+    getPathMock.mockImplementation(
+      () => new Promise<string>((resolve) => { resolvePath = resolve }),
+    )
+    const scheduler = new ThumbnailScheduler({ cacheCapacity: 10 })
+
+    const pending = scheduler.request('p1', 's')
+    const settled = pending.then(
+      (url) => ({ ok: true as const, url }),
+      (err) => ({ ok: false as const, err }),
+    )
+    await Promise.resolve()
+    scheduler.clear()
+
+    const outcome = await settled
+    expect(outcome.ok).toBe(false)
+
+    resolvePath('/v1/revoked-token')
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(scheduler.cachedUrlCount).toBe(0)
+  })
 })

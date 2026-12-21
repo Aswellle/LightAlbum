@@ -54,6 +54,8 @@ export interface LibraryChangedPayload {
   addedCount?: number
   modifiedCount?: number
   removedCount?: number
+  /** 有一批不能公开明细的变化（私密相册照片）：刷新当前视图，但不提供路径/数量 */
+  refresh?: boolean
 }
 
 export interface AlbumUpdatedPayload {

@@ -5,6 +5,7 @@
 // 统一在此处理，handlers 无需重复校验
 
 const fs = require('fs');
+const path = require('path');
 
 /**
  * 校验输入文件路径
@@ -16,7 +17,7 @@ function checkInput(input) {
     return { ok: false, error: 'Missing or invalid "input" field' };
   }
   if (!fs.existsSync(input)) {
-    return { ok: false, error: `Source file not found: ${input}` };
+    return { ok: false, error: `Source file not found: ${path.basename(input)}` };
   }
   return null;
 }

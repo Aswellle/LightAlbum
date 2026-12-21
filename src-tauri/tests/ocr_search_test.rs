@@ -331,7 +331,7 @@ fn retry_failed_and_clear_index_reset_queue_state() {
 }
 
 #[test]
-fn prune_private_removes_only_unshared_ocr_rows() {
+fn prune_private_removes_every_private_ocr_row() {
     let (_dir, conn) = migrated_conn();
     insert_photo(&conn, "solo", "/photos/solo.jpg", "h-solo");
     insert_photo(&conn, "priv", "/photos/priv.jpg", "h-shared");
@@ -353,18 +353,55 @@ fn prune_private_removes_only_unshared_ocr_rows() {
         .unwrap();
     }
 
-    // solo 的 hash 没有其他公开照片引用 → 删除；
-    // priv 的 hash 仍被 pub 引用 → 保留（但全局检索已排除 priv）。
+    // 两张私密照片的行都删除：即使 priv 的 hash 仍被公开照片引用，
+    // 公开照片也有自己的行，不需要保留私密照片这一行。
     let deleted = queue::prune_private(&conn).unwrap();
-    assert_eq!(deleted, 1);
+    assert_eq!(deleted, 2);
 
-    let solo_rows: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM photo_ocr WHERE photo_id = 'solo'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
+    for id in ["solo", "priv"] {
+        let rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM photo_ocr WHERE photo_id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0, "{id} must not keep an OCR row");
+    }
+
+    assert_eq!(ocr_page(&conn, "共享文本 发票"), vec!["pub".to_string()]);
+    let counts = queue::counts(&conn).unwrap();
+    assert_eq!(counts.done, 1, "counts must exclude private photos");
+    assert_eq!(counts.total_photos, 1);
+}
+
+#[test]
+fn private_ocr_rows_are_not_reused_as_shared_results() {
+    let (_dir, conn) = migrated_conn();
+    insert_photo(&conn, "priv", "/photos/priv.jpg", "shared-hash");
+    insert_photo(&conn, "pub", "/photos/pub.jpg", "shared-hash");
+    // 模拟历史遗留：OCR 关闭期间照片转入私密相册，旧行没有被清理。
+    mark_ocr_done(&conn, "priv", "shared-hash", "私密照片上的文字");
+    conn.execute(
+        "INSERT INTO albums (id, name, is_private) VALUES ('a1', 'Private', 1)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO album_photos (album_id, photo_id) VALUES ('a1', 'priv')",
+        [],
+    )
+    .unwrap();
+
+    assert!(
+        queue::find_shared_result(&conn, "shared-hash", "pub")
+            .unwrap()
+            .is_none(),
+        "a private photo's OCR result must not be shared"
+    );
+
+    // 开启/重建索引时会把遗留的私密行清掉。
+    queue::enqueue_all(&conn).unwrap();
     let priv_rows: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM photo_ocr WHERE photo_id = 'priv'",
@@ -372,11 +409,36 @@ fn prune_private_removes_only_unshared_ocr_rows() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(solo_rows, 0);
-    assert_eq!(priv_rows, 1);
+    assert_eq!(priv_rows, 0);
+}
 
-    assert_eq!(ocr_page(&conn, "共享文本 发票"), vec!["pub".to_string()]);
-    let counts = queue::counts(&conn).unwrap();
-    assert_eq!(counts.done, 1, "counts must exclude private photos");
-    assert_eq!(counts.total_photos, 1);
+#[test]
+fn finish_refuses_to_store_text_for_a_photo_that_became_private() {
+    let (_dir, conn) = migrated_conn();
+    insert_photo(&conn, "p1", "/photos/a.jpg", "h1");
+    queue::enqueue_paths(&conn, &["/photos/a.jpg".to_string()]).unwrap();
+    let job = queue::claim_next(&conn).unwrap().unwrap();
+
+    conn.execute(
+        "INSERT INTO albums (id, name, is_private) VALUES ('a1', 'Private', 1)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO album_photos (album_id, photo_id) VALUES ('a1', ?1)",
+        params![job.photo_id],
+    )
+    .unwrap();
+
+    let written = queue::finish(&conn, &job, "done", Some("不应写回的文字"), 1, 0.9).unwrap();
+    assert!(!written);
+    let rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM photo_ocr WHERE photo_id = ?1",
+            params![job.photo_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 0);
+    assert!(ocr_page(&conn, "不应写回的文字").is_empty());
 }

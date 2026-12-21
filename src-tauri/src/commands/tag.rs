@@ -19,10 +19,25 @@ use tauri::State;
 //  标签 CRUD
 // ─────────────────────────────────────────────────────────
 
-/// 列出所有标签（按 sort_order ASC, usage_count DESC）
+/// 列出当前会话可见的标签（按 sort_order ASC, usage_count DESC）。
+///
+/// 未解锁私密相册时隐藏只被私密照片使用的标签并只统计公开照片；会话令牌
+/// 对任一私密相册有效时返回全量。
 #[tauri::command]
-pub async fn tags_list(state: State<'_, AppState>) -> Result<Vec<Tag>, AppError> {
-    state.tags.list()
+pub async fn tags_list(
+    session_token: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<Tag>, AppError> {
+    let conn = state.conn()?;
+    let include_private = match session_token.as_deref() {
+        Some(token) => crate::auth::access::token_unlocks_any_private_album(
+            &conn,
+            state.hmac_secret.as_slice(),
+            token,
+        )?,
+        None => false,
+    };
+    crate::db::tag::list_tags_for_session(&conn, include_private)
 }
 
 /// 校验 `#RRGGBB` 形式的十六进制颜色。

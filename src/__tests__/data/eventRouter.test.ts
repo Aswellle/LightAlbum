@@ -46,6 +46,7 @@ function libraryChanged(
     addedCount?: number
     modifiedCount?: number
     removedCount?: number
+    refresh?: boolean
   },
 ): V2EventEnvelope {
   return {
@@ -244,6 +245,58 @@ describe('EventRouter library:changed', () => {
     // 两个事件合并后仍然走局部更新：只解析这一个路径。
     expect(resolve).toHaveBeenCalledTimes(1)
     expect(resolve.mock.calls[0][0]).toEqual(['C:/photos/p-1.jpg'])
+  })
+
+  it('公开变化与私密变化混合时仍然刷新当前视图', async () => {
+    const resolve = vi.spyOn(api.photos, 'resolvePaths').mockResolvedValue([])
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const router = new EventRouter(queryClient)
+    const invalidate = vi.spyOn(queryClient, 'invalidateQueries')
+
+    router.handleEvent(
+      libraryChanged(1, {
+        added: [],
+        modified: ['C:/photos/public.jpg'],
+        removed: [],
+        refresh: true,
+      }),
+    )
+    expect(invalidate).toHaveBeenCalledWith(
+      expect.objectContaining({ queryKey: photoQueryKeys.all, refetchType: 'active' }),
+    )
+    await vi.advanceTimersByTimeAsync(250)
+    expect(resolve).toHaveBeenCalledWith(['C:/photos/public.jpg'])
+  })
+
+  it('私密变化只要求刷新当前视图，不解析路径', async () => {
+    const resolve = vi.spyOn(api.photos, 'resolvePaths')
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const router = new EventRouter(queryClient)
+    const invalidate = vi.spyOn(queryClient, 'invalidateQueries')
+
+    router.handleEvent(
+      libraryChanged(1, {
+        added: [],
+        modified: [],
+        removed: [],
+        addedCount: 0,
+        modifiedCount: 0,
+        removedCount: 0,
+        refresh: true,
+      }),
+    )
+
+    expect(resolve).not.toHaveBeenCalled()
+    expect(invalidate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        queryKey: photoQueryKeys.all,
+        refetchType: 'active',
+      }),
+    )
   })
 })
 

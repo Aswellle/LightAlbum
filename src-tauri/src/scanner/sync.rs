@@ -55,6 +55,11 @@ impl SyncDelta {
         self.touched.push(path.to_string());
     }
 
+    /// 私密照片的变化：只记 hidden 计数，不把路径交给事件。
+    fn hidden(&mut self) {
+        self.change.push_hidden();
+    }
+
     pub(crate) fn note_ignored(&mut self, path: &str) {
         if self.ignored.len() < IGNORED_SAMPLES {
             self.ignored.push(path.to_string());
@@ -441,7 +446,11 @@ pub fn apply_present(
             if photo.is_deleted && photo.deleted_at.is_none() {
                 // 之前被标记为缺失（不是用户删除）的文件重新出现：对图库是新增。
                 if photo::reactivate_missing(&conn, &file_path)? {
-                    delta.added(&file_path);
+                    if crate::auth::access::photo_path_in_private_album(&conn, &file_path) {
+                        delta.hidden();
+                    } else {
+                        delta.added(&file_path);
+                    }
                     if let Some(pipeline) = pipeline {
                         enqueue_new(pipeline, &conn, &file_path, &hash);
                     }
@@ -469,7 +478,9 @@ pub fn apply_present(
                 photo.folder_path.clone(),
             );
             if photo::update_metadata(&conn, &file_path, &record)? {
-                if was_missing {
+                if crate::auth::access::photo_path_in_private_album(&conn, &file_path) {
+                    delta.hidden();
+                } else if was_missing {
                     delta.added(&file_path);
                 } else {
                     delta.modified(&file_path);
@@ -510,7 +521,11 @@ pub fn confirm_removed(db: &DbPool, path: &Path, delta: &mut SyncDelta) -> Resul
         if let Some(photo) = photo::get_by_path(&conn, &file_path)? {
             if !photo.is_deleted && photo.deleted_at.is_none() {
                 photo::mark_missing(&conn, &file_path)?;
-                delta.change.push_removed(file_path);
+                if crate::auth::access::photo_path_in_private_album(&conn, &file_path) {
+                    delta.hidden();
+                } else {
+                    delta.change.push_removed(file_path);
+                }
                 return Ok(Some(Removed::Photo));
             }
             return Ok(None);
@@ -544,7 +559,11 @@ fn mark_subtree_gone(db: &DbPool, root: &Path, delta: &mut SyncDelta) -> Result<
         let conn = checkout(db)?;
         marked += photo::mark_missing_batch(&conn, &paths)?;
         for path in &paths {
-            delta.change.push_removed(path.clone());
+            if crate::auth::access::photo_path_in_private_album(&conn, path) {
+                delta.hidden();
+            } else {
+                delta.change.push_removed(path.clone());
+            }
         }
     }
 }
@@ -1035,6 +1054,7 @@ mod tests {
             Stamp {
                 len: 1,
                 modified: None,
+                created: None,
                 is_dir: false,
             },
             None,

@@ -104,6 +104,11 @@ pub struct WatchedFolder {
 pub const LIBRARY_EVENT_PATH_CAP: usize = 2000;
 
 /// 一批图库变化：路径明细有上限，`*_total` 始终是真实数量。
+///
+/// 私密相册里的照片不进入路径明细、也不计入 `*_total`：事件会广播给渲染
+/// 进程，不能借 `library:changed` 泄漏私密照片的文件名或数量。只要本批里
+/// 有这类变化，`hidden_total` 就非零，事件仍会发出（带 `refresh: true`），
+/// 前端据此刷新当前打开的视图。
 #[derive(Debug, Default, Clone)]
 pub struct LibraryChange {
     pub added: Vec<String>,
@@ -112,6 +117,7 @@ pub struct LibraryChange {
     pub added_total: u64,
     pub modified_total: u64,
     pub removed_total: u64,
+    pub hidden_total: u64,
 }
 
 impl LibraryChange {
@@ -136,6 +142,11 @@ impl LibraryChange {
         }
     }
 
+    /// 记录一条不能公开明细的变化（私密相册照片）。
+    pub fn push_hidden(&mut self) {
+        self.hidden_total += 1;
+    }
+
     fn detail_len(&self) -> usize {
         self.added.len() + self.modified.len() + self.removed.len()
     }
@@ -145,14 +156,71 @@ impl LibraryChange {
         self.added_total + self.modified_total + self.removed_total
     }
 
+    pub fn has_hidden(&self) -> bool {
+        self.hidden_total > 0
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.total() == 0
+        self.total() == 0 && self.hidden_total == 0
     }
 
     /// 明细是否完整（没有被上限截断）。
     pub fn is_complete(&self) -> bool {
         self.detail_len() as u64 == self.total()
     }
+}
+
+enum ChangeKind {
+    Added,
+    Modified,
+    Removed,
+}
+
+/// 把一条变化写进事件：私密相册照片只记一个 hidden 计数，不暴露路径。
+fn push_change(
+    change: &mut LibraryChange,
+    conn: &rusqlite::Connection,
+    path: &str,
+    kind: ChangeKind,
+) {
+    if crate::auth::access::photo_path_in_private_album(conn, path) {
+        change.push_hidden();
+        return;
+    }
+    match kind {
+        ChangeKind::Added => change.push_added(path.to_string()),
+        ChangeKind::Modified => change.push_modified(path.to_string()),
+        ChangeKind::Removed => change.push_removed(path.to_string()),
+    }
+}
+
+/// 错误事件里的路径：私密相册照片只显示占位文本，不泄漏路径或文件名。
+fn public_error_path(db: &DbPool, path: &str) -> String {
+    match db.get() {
+        Ok(conn) if !crate::auth::access::photo_path_in_private_album(&conn, path) => {
+            path.to_string()
+        }
+        _ => "[hidden]".to_string(),
+    }
+}
+
+/// 进度事件里显示的当前文件名：如果它是私密照片，就不显示。
+fn public_current_file(
+    db: &DbPool,
+    new_photos: &[NewPhoto],
+    updated_photos: &[NewPhoto],
+    entries: &[FileEntry],
+) -> Option<String> {
+    let (path, name) = if let Some(p) = new_photos.last() {
+        (p.file_path.clone(), p.file_name.clone())
+    } else if let Some(p) = updated_photos.last() {
+        (p.file_path.clone(), p.file_name.clone())
+    } else {
+        let e = entries.last()?;
+        (e.path.to_string_lossy().into_owned(), e.file_name.clone())
+    };
+    let conn = db.get().ok()?;
+    (!crate::auth::access::photo_path_in_private_album(&conn, &path)).then_some(name)
 }
 
 /// 一次扫描的收尾信息，即 `scan:completed` 的载荷。
@@ -200,7 +268,7 @@ pub fn completed_payload(outcome: &ScanOutcome, revision: u64) -> serde_json::Va
 
 /// `library:changed` 的载荷。`*Count` 是真实数量；对应的数组可能只带了一部分路径。
 pub fn library_change_payload(change: &LibraryChange, revision: u64) -> serde_json::Value {
-    serde_json::json!({
+    let mut payload = serde_json::json!({
         "added":        change.added,
         "modified":     change.modified,
         "removed":      change.removed,
@@ -208,7 +276,13 @@ pub fn library_change_payload(change: &LibraryChange, revision: u64) -> serde_js
         "modifiedCount": change.modified_total,
         "removedCount": change.removed_total,
         "revision":     revision,
-    })
+    });
+    if change.has_hidden() {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("refresh".into(), serde_json::Value::Bool(true));
+        }
+    }
+    payload
 }
 
 /// 把扫描事件转发为 Tauri 事件。
@@ -300,45 +374,22 @@ pub async fn import_scan(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ScanProgress, AppError> {
-    let mut folder = PathBuf::from(&path);
-    if !folder.exists() {
-        return Err(AppError::InvalidArgument(format!(
-            "Folder not found: {path}"
-        )));
-    }
-    if !folder.is_dir() {
-        return Err(AppError::InvalidArgument(format!(
-            "Not a directory: {path}"
-        )));
-    }
-
-    // S-02：先判断该路径是否已经在图库里（已授权过的路径允许增量重扫），
-    // 否则必须消费一张与本次路径匹配的一次性凭证。
-    let already_watched: bool = {
+    // S-02：先取出已监听的路径；无论是否已监听都重新规范化目录，并复核
+    // 已监听路径是否仍解析到原目录 / 新路径的一次性凭证是否匹配。
+    let watched: Vec<String> = {
         let conn = state.conn()?;
-        conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM watched_folders WHERE path = ?1)",
-            rusqlite::params![path],
-            |row| row.get::<_, i64>(0),
-        )
-        .map(|v| v != 0)
-        .unwrap_or(false)
+        let mut stmt = conn.prepare("SELECT path FROM watched_folders")?;
+        let paths = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        paths
     };
-
-    // 新路径：导入前重新规范化并复核凭证。凭证绑定的是用户选目录时的规范化
-    // 路径；选完之后这个位置可能已被换成指向别处的链接，所以以解析结果为准，
-    // 后面的扫描、登记监听、写入 watched_folders 都用解析出来的路径。
-    let path = if already_watched {
-        path
-    } else {
-        let canonical = crate::folder_grant::authorize_new_folder(
-            &state.folder_grants,
-            &folder,
-            grant.as_deref(),
-        )?;
-        folder = canonical.clone();
-        canonical.to_string_lossy().into_owned()
-    };
+    let (folder, path) = crate::folder_grant::authorize_import_folder(
+        &state.folder_grants,
+        &PathBuf::from(&path),
+        grant.as_deref(),
+        &watched,
+    )?;
 
     // D-02：检查与置位必须在同一临界区完成。原实现先检查、放锁、写库、
     // 再重新加锁置位，两个并发请求都能通过检查并各自启动一个后台扫描。
@@ -791,7 +842,7 @@ pub fn run_scan_with(
                         tracing::debug!("[Scan] Refreshed stats for {n} unchanged files");
                         // 之前缺失的行恢复可见：内容没变，也要告诉前端它回来了。
                         for path in &reactivated {
-                            change.push_added(path.clone());
+                            push_change(&mut change, &conn, path, ChangeKind::Added);
                         }
                     }
                     Err(e) => tracing::warn!("[Scan] refresh_file_stats error: {e}"),
@@ -815,11 +866,12 @@ pub fn run_scan_with(
                     total_indexed += n as u64;
                     for p in &updated_photos {
                         // 缺失的行随这次更新恢复可见：对前端是“新增”，不是“修改”。
-                        if reappeared_rows.contains(&p.file_path) {
-                            change.push_added(p.file_path.clone());
+                        let kind = if reappeared_rows.contains(&p.file_path) {
+                            ChangeKind::Added
                         } else {
-                            change.push_modified(p.file_path.clone());
-                        }
+                            ChangeKind::Modified
+                        };
+                        push_change(&mut change, &conn, &p.file_path, kind);
                     }
                 }
                 Err(e) => tracing::error!("[Scan] update_metadata_batch error: {e}"),
@@ -830,7 +882,7 @@ pub fn run_scan_with(
         // 不刷新，下一次扫描会再来读。
         for (text, why) in &skipped {
             tracing::warn!("[Scan] {text}: {}", why.message());
-            sink.walk_error(text, &why.message());
+            sink.walk_error(&public_error_path(&db, text), &why.message());
         }
         total_errors += skipped.len() as u64;
         skipped_count += skipped.len() as u64;
@@ -870,12 +922,9 @@ pub fn run_scan_with(
         // 首批（last_emit == start）或距上次 >= 300ms 时发送
         let force_emit = since_last >= 300 || last_emit == start;
 
-        // current_file 优先从新增批次取，其次从更新批次取，最后从 entries 取
-        let current_file = new_photos
-            .last()
-            .map(|p| p.file_name.clone())
-            .or_else(|| updated_photos.last().map(|p| p.file_name.clone()))
-            .or_else(|| entries.last().map(|e| e.file_name.clone()));
+        // current_file 优先从新增批次取，其次从更新批次取，最后从 entries 取；
+        // 私密照片的文件名不进入进度事件。
+        let current_file = public_current_file(&db, &new_photos, &updated_photos, &entries);
 
         // 尚未遍历完，剩余量只能按「已发现但尚未索引」估算；不为此二次遍历。
         let remaining = total_discovered.saturating_sub(total_indexed);
@@ -967,7 +1016,7 @@ pub fn run_scan_with(
                         break;
                     }
                     for file_path in &paths {
-                        change.push_removed(file_path.clone());
+                        push_change(&mut change, &conn, file_path, ChangeKind::Removed);
                     }
                 }
             }
@@ -1242,6 +1291,51 @@ mod tests {
         assert_eq!(payload["modified"][0], "/photos/b.jpg");
         assert_eq!(payload["modifiedCount"], 1);
         assert!(LibraryChange::default().is_empty());
+    }
+
+    #[test]
+    fn private_photos_are_reported_without_their_paths() {
+        let h = Harness::new();
+        let secret = h.write("secret.jpg", b"first");
+        let public = h.write("public.jpg", b"first");
+        h.scan();
+        let id: String = h
+            .pool
+            .get()
+            .unwrap()
+            .query_row(
+                "SELECT id FROM photos WHERE file_path = ?1",
+                [&secret],
+                |row| row.get(0),
+            )
+            .unwrap();
+        {
+            let conn = h.pool.get().unwrap();
+            conn.execute(
+                "INSERT INTO albums (id, name, is_private) VALUES ('a1', 'Private', 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO album_photos (album_id, photo_id) VALUES ('a1', ?1)",
+                [&id],
+            )
+            .unwrap();
+        }
+
+        h.write("secret.jpg", b"second, longer");
+        h.write("public.jpg", b"second, longer");
+        h.scan();
+
+        let change = h.sink.last_change();
+        assert_eq!(change.modified, vec![public.clone()]);
+        assert_eq!(change.modified_total, 1);
+        assert_eq!(change.hidden_total, 1);
+        assert_eq!(change.total(), 1);
+        assert!(!change.is_empty());
+        let payload = library_change_payload(&change, 9);
+        assert_eq!(payload["refresh"], true);
+        assert!(!payload.to_string().contains("secret.jpg"));
     }
 
     #[test]

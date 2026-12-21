@@ -263,9 +263,22 @@ export class ThumbnailScheduler {
   }
 
   clear(): void {
+    // Cancel outstanding tasks so their promises settle and a late IPC response
+    // cannot repopulate the cache with a revoked capability URL.
+    const pending = [...this.taskMap.values()]
+    this.taskMap.clear()
+    for (const task of pending) {
+      if (task.state === 'queued' || task.state === 'running') {
+        task.state = 'cancelled'
+        try {
+          task.reject(new ThumbNotReadyError(task.photoId))
+        } catch {
+          // caller may not be awaiting this task
+        }
+      }
+    }
     this.cache.clear()
     this.urlExpiry.clear()
-    this.taskMap.clear()
     this.keyGeneration.clear()
     this.failedKeys.clear()
     this.highQueue.clear()
@@ -391,6 +404,9 @@ export class ThumbnailScheduler {
         }
         return
       }
+
+      // clear() 之后到达的响应不能写回缓存（旧能力 URL 已被撤销）。
+      if (this.taskMap.get(key) !== task) return
 
       // S-01：后端已返回可直接加载的资源能力 URL，不能再转成 asset://
       // （asset 协议已不再授权图库目录，转换后必然 403）。

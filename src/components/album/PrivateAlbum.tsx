@@ -31,6 +31,10 @@ import { usePrivateSessionStore } from '@/stores/privateSessionStore'
 import { usePreviewController } from '@/features/library/preview/PreviewController'
 import { useUiStore, selectCurrentView } from '@/stores/uiStore'
 import { toast } from '@/stores/uiStore'
+import { isIpcError } from '@/types/ipc'
+import { locale } from '@/locales'
+import { getThumbnailScheduler } from '@/services/thumbnail/ThumbnailScheduler'
+import { useFocusTrap } from '@/hooks/useFocusTrap'
 
 // ─────────────────────────────────────────────────────────
 //  PasswordField — 私密相册密码输入（替代旧的 6 位数字 PIN）
@@ -177,8 +181,13 @@ export const PasswordLockScreen = memo(function PasswordLockScreen({
           inputRef.current?.focus()
         }, 500)
       }
-    } catch {
-      setErrorMsg('验证失败，请重试')
+    } catch (err) {
+      if (isIpcError(err) && err.code === 'TOO_MANY_ATTEMPTS') {
+        setErrorMsg(locale.errors.TOO_MANY_ATTEMPTS)
+        setCooldown(10)
+      } else {
+        setErrorMsg('验证失败，请重试')
+      }
       inputRef.current?.focus()
     } finally {
       setVerifying(false)
@@ -365,6 +374,10 @@ export function PrivateAlbumView({ albumId, albumName, hasPassword }: PrivateAlb
       queryClient.invalidateQueries({ queryKey: ['photos'] })
       queryClient.invalidateQueries({ queryKey: ['album', albumId] })
       queryClient.invalidateQueries({ queryKey: ['albums'] })
+      queryClient.invalidateQueries({ queryKey: ['albums-all'] })
+      queryClient.invalidateQueries({ queryKey: ['stats'] })
+      queryClient.invalidateQueries({ queryKey: ['folders'] })
+      queryClient.invalidateQueries({ queryKey: ['tag-photos'], refetchType: 'active' })
       toast.success(`已从私密相册移出 ${photoIds.length} 张照片`)
     },
     onError: () => toast.error('移出失败'),
@@ -374,6 +387,17 @@ export function PrivateAlbumView({ albumId, albumName, hasPassword }: PrivateAlb
     [removeFromPrivateAlbumMutation],
   )
 
+  const dropPrivateAssetCaches = useCallback(() => {
+    // 离开/上锁后后端会作废已签发的能力 URL；前端缓存的旧 URL 不能继续复用。
+    getThumbnailScheduler().clear()
+    queryClient.removeQueries({
+      predicate: (q) => {
+        const key = q.queryKey
+        return Array.isArray(key) && (key[0] === 'thumb' || key[0] === 'photo-asset')
+      },
+    })
+  }, [queryClient])
+
   // SEC-H3: re-lock when backend rejects the session token (called from usePhotoCollection)
   const handleTokenExpired = useCallback(() => {
     // 令牌过期时预览层可能仍打开着私密照片；先关闭再上锁。
@@ -381,18 +405,29 @@ export function PrivateAlbumView({ albumId, albumName, hasPassword }: PrivateAlb
     setSessionToken(null)
     usePrivateSessionStore.getState().clearSession(albumId)
     void api.albums.lockSession(albumId).catch(() => {})
+    dropPrivateAssetCaches()
     setUnlocked(false)
     setPrivateAlbumUnlocked(false)
     queryClient.invalidateQueries({ queryKey: ['album', albumId] })
-  }, [albumId, queryClient, setPrivateAlbumUnlocked])
+    queryClient.invalidateQueries({ queryKey: ['tags'] })
+  }, [albumId, queryClient, setPrivateAlbumUnlocked, dropPrivateAssetCaches])
+
+  // 令牌 1 小时后过期：客户端也按时上锁，不依赖下一次请求失败。
+  useEffect(() => {
+    if (!unlocked || !sessionToken) return
+    const timer = window.setTimeout(() => handleTokenExpired(), 60 * 60 * 1000)
+    return () => window.clearTimeout(timer)
+  }, [unlocked, sessionToken, handleTokenExpired])
 
   // 组件卸载（导航到非相册视图等）时同样丢弃会话 token。
   useEffect(() => {
     return () => {
       usePrivateSessionStore.getState().clearSession(albumId)
       void api.albums.lockSession(albumId).catch(() => {})
+      dropPrivateAssetCaches()
+      setPrivateAlbumUnlocked(false)
     }
-  }, [albumId])
+  }, [albumId, dropPrivateAssetCaches, setPrivateAlbumUnlocked])
 
   // 离开该相册时立即上锁：只要当前视图不再是本相册，重置 unlocked 为 false
   // 修复：解锁 A 相册后导航到其他视图（或其他私密相册），再回来需重新验证
@@ -405,10 +440,11 @@ export function PrivateAlbumView({ albumId, albumName, hasPassword }: PrivateAlb
       setSessionToken(null)  // SEC-H3: discard token when leaving the album
       usePrivateSessionStore.getState().clearSession(albumId)
       void api.albums.lockSession(albumId).catch(() => {})
+      dropPrivateAssetCaches()
       setPrivateAlbumUnlocked(false)
       queryClient.invalidateQueries({ queryKey: ['album', albumId] })
     }
-  }, [currentView, albumId, queryClient, setPrivateAlbumUnlocked])
+  }, [currentView, albumId, queryClient, setPrivateAlbumUnlocked, dropPrivateAssetCaches])
 
   // Fix: sync initial unlock state to uiStore (e.g. album has no password)
   useEffect(() => {
@@ -427,6 +463,7 @@ export function PrivateAlbumView({ albumId, albumName, hasPassword }: PrivateAlb
           setPrivateAlbumUnlocked(true)
           // 解锁后重新取相册详情，拿到未脱敏的封面/数量。
           queryClient.invalidateQueries({ queryKey: ['album', albumId] })
+          queryClient.invalidateQueries({ queryKey: ['tags'] })
         }}
         onBack={() => setView({ type: 'all_photos' })}
       />
@@ -517,6 +554,14 @@ export const CreatePrivateAlbumDialog = memo(function CreatePrivateAlbumDialog({
   const nameInputRef                      = useRef<HTMLInputElement>(null)
   const passwordInputRef                  = useRef<HTMLInputElement>(null)
   const confirmInputRef                   = useRef<HTMLInputElement>(null)
+  const dialogRef                         = useRef<HTMLDivElement>(null)
+  useFocusTrap(true, dialogRef)
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose() }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onClose])
 
   useEffect(() => {
     const id = window.setTimeout(() => {
@@ -597,6 +642,7 @@ export const CreatePrivateAlbumDialog = memo(function CreatePrivateAlbumDialog({
         }}
       >
         <motion.div
+          ref={dialogRef}
           key="create-private-dialog"
           initial={{ opacity: 0, scale: 0.94, y: 12 }}
           animate={{ opacity: 1, scale: 1,    y: 0  }}

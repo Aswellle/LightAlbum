@@ -25,6 +25,7 @@ import { StorageSection }     from './sections/StorageSection'
 import { OcrSection }         from './sections/OcrSection'
 import { AboutSection }       from './sections/AboutSection'
 import { api } from '@/services/tauriIpc'
+import { useFocusTrap } from '@/hooks/useFocusTrap'
 import type { AppSettings } from '@/types/ipc'
 import type { IconName } from '@/components/common/Icon'
 
@@ -144,6 +145,8 @@ interface SettingsPageProps {
 export function SettingsPage({ onClose }: SettingsPageProps) {
   const [activeSection, setActiveSection] = useState<SettingsSection>('general')
   const queryClient = useQueryClient()
+  const dialogRef = useRef<HTMLDivElement>(null)
+  useFocusTrap(true, dialogRef)
 
   // ── 加载 AppSettings ──
   const { data: settings, isLoading } = useQuery({
@@ -264,6 +267,7 @@ export function SettingsPage({ onClose }: SettingsPageProps) {
       }}
     >
       <motion.div
+        ref={dialogRef}
         initial={{ opacity: 0, scale: 0.96, y: 12 }}
         animate={{ opacity: 1, scale: 1,    y: 0  }}
         exit={{    opacity: 0, scale: 0.96, y: 12 }}

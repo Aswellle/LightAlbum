@@ -47,6 +47,11 @@ impl FolderGrants {
     ///
     /// 调用方必须传入已经 `canonicalize` 且确认是目录的路径。
     pub fn issue(&self, canonical: &Path) -> String {
+        self.issue_with_ttl(canonical, GRANT_TTL_SECS)
+    }
+
+    /// 同 [`Self::issue`]，有效期由调用方指定（例如导出目录选择后可能停留更久）。
+    pub fn issue_with_ttl(&self, canonical: &Path, ttl_secs: i64) -> String {
         let token = format!(
             "{}{}",
             uuid::Uuid::new_v4().simple(),
@@ -59,7 +64,7 @@ impl FolderGrants {
             token.clone(),
             Grant {
                 canonical: canonical.to_path_buf(),
-                expires_at: now + GRANT_TTL_SECS,
+                expires_at: now + ttl_secs.max(1),
             },
         );
         token
@@ -150,6 +155,34 @@ pub fn authorize_new_folder(
     }
 }
 
+/// 解析 `import_scan` 要扫描的目录，返回（用于扫描/监听的路径，写入
+/// `watched_folders` 的路径字符串）。
+///
+/// 无论新路径还是已监听路径都重新 `canonicalize`：已监听的路径必须仍然解析到
+/// 当初登记的那个目录；如果它被换成了指向别处的符号链接/联接点，解析结果不再
+/// 匹配，就当作新路径要求用户重新选择（凭证绑定的也是原来的规范化路径，同样
+/// 无法通过），不能顺着新目标扫描。
+pub fn authorize_import_folder(
+    grants: &FolderGrants,
+    folder: &Path,
+    token: Option<&str>,
+    watched: &[String],
+) -> Result<(PathBuf, String)> {
+    let canonical = canonicalize_folder(folder)?;
+    if let Some(existing) = watched
+        .iter()
+        .find(|path| paths_match(Path::new(path), &canonical))
+    {
+        return Ok((PathBuf::from(existing), existing.clone()));
+    }
+    let token = token.ok_or_else(|| AppError::InvalidArgument(NOT_PICKED.into()))?;
+    if !grants.consume(token, &canonical) {
+        return Err(AppError::InvalidArgument(NOT_PICKED.into()));
+    }
+    let text = canonical.to_string_lossy().into_owned();
+    Ok((canonical, text))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,6 +256,38 @@ mod tests {
         // 位置已经不存在：规范化失败，同样拒绝。
         let token = grants.issue(&canonical);
         assert!(authorize_new_folder(&grants, &dir.path().join("gone"), Some(&token)).is_err());
+    }
+
+    #[test]
+    fn a_watched_folder_is_re_resolved_without_a_grant() {
+        let grants = FolderGrants::new();
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = std::fs::canonicalize(dir.path()).unwrap();
+        let watched = vec![canonical.to_string_lossy().into_owned()];
+        let (folder, path) = authorize_import_folder(&grants, dir.path(), None, &watched).unwrap();
+        assert_eq!(path, watched[0]);
+        assert_eq!(folder, PathBuf::from(&watched[0]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_watched_folder_retargeted_to_a_link_is_rejected() {
+        let grants = FolderGrants::new();
+        let base = tempfile::tempdir().unwrap();
+        let watched_dir = base.path().join("watched");
+        let elsewhere = base.path().join("elsewhere");
+        std::fs::create_dir(&watched_dir).unwrap();
+        std::fs::create_dir(&elsewhere).unwrap();
+        let watched = vec![std::fs::canonicalize(&watched_dir)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()];
+
+        // 选中之后原目录被换成指向别处的链接：不再匹配已监听路径。
+        std::fs::remove_dir(&watched_dir).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &watched_dir).unwrap();
+
+        assert!(authorize_import_folder(&grants, &watched_dir, None, &watched).is_err());
     }
 
     #[cfg(unix)]

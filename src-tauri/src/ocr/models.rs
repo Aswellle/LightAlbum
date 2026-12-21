@@ -70,21 +70,54 @@ fn manifest_path(data_dir: &Path) -> PathBuf {
 
 /// 模型是否已安装且与当前引擎匹配。
 ///
-/// 校验清单与文件大小（便宜）；完整 SHA 校验只在安装阶段做一次。
+/// 先校验清单与文件大小（便宜），再按内置 SHA-256 校验 det.onnx / rec.onnx
+/// 的内容；校验结果按文件元数据缓存，供启动/引擎加载与调度器复用。
 pub fn verify_installed(data_dir: &Path) -> bool {
+    verify_installed_with_hashes(data_dir, DET_SHA256, DET_SIZE, REC_SHA256, REC_SIZE)
+}
+
+fn verify_installed_with_hashes(
+    data_dir: &Path,
+    det_sha: &str,
+    det_size: u64,
+    rec_sha: &str,
+    rec_size: u64,
+) -> bool {
     let manifest = match read_manifest(data_dir) {
         Some(m) => m,
         None => return false,
     };
-    if manifest.engine != OCR_ENGINE_ID {
+    // 模型文件完整性由下面的内置 SHA-256 保证；engine 字段记录的是索引/前后处理
+    // 版本，前后处理升级不应要求用户重新下载同一份模型文件。
+    if manifest.det_size != det_size
+        || manifest.rec_size != rec_size
+        || !manifest.det_sha256.eq_ignore_ascii_case(det_sha)
+        || !manifest.rec_sha256.eq_ignore_ascii_case(rec_sha)
+    {
         return false;
     }
     let det = det_path(data_dir);
     let rec = rec_path(data_dir);
     let dict = dict_path(data_dir);
-    det.metadata().map(|m| m.len()).ok() == Some(manifest.det_size)
-        && rec.metadata().map(|m| m.len()).ok() == Some(manifest.rec_size)
-        && dict.exists()
+    dict.exists()
+        && verify_file_sha(&det, det_sha, det_size)
+        && verify_file_sha(&rec, rec_sha, rec_size)
+}
+
+/// 校验单个文件的字节数与 SHA-256 是否与期望值一致。
+///
+/// 先比大小（廉价，可拒绝截断或替换成不同大小的文件），再流式计算 SHA-256，
+/// 不把整个模型读入内存。不做基于 mtime 的缓存：文件被替换但保留原 mtime
+/// 时，缓存会放过篡改。
+fn verify_file_sha(path: &Path, expected_sha: &str, expected_size: u64) -> bool {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() && meta.len() == expected_size => meta,
+        _ => return false,
+    };
+    let _ = meta;
+    sha256_file(path)
+        .map(|actual| actual.eq_ignore_ascii_case(expected_sha))
+        .unwrap_or(false)
 }
 
 pub fn read_manifest(data_dir: &Path) -> Option<InstalledManifest> {
@@ -394,5 +427,73 @@ mod tests {
     fn verify_installed_rejects_missing_or_mismatched_manifest() {
         let dir = tempfile::tempdir().unwrap();
         assert!(!verify_installed(dir.path()));
+    }
+
+    #[test]
+    fn verify_file_sha_rejects_same_size_modified_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("det.onnx");
+        // SHA-256("abc")
+        let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+        std::fs::write(&path, b"abc").unwrap();
+        assert!(verify_file_sha(&path, expected, 3));
+
+        // 内容改变但字节数不变，仍必须被拒绝。
+        std::fs::write(&path, b"abd").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 3);
+        assert!(!verify_file_sha(&path, expected, 3));
+
+        // 大小不一致时不读取内容，直接拒绝。
+        std::fs::write(&path, b"abc").unwrap();
+        assert!(!verify_file_sha(&path, expected, 4));
+    }
+
+    #[test]
+    fn verify_installed_with_hashes_rejects_same_size_tampering() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = model_dir(dir.path());
+        std::fs::create_dir_all(&model).unwrap();
+
+        let det = model.join("det.onnx");
+        let rec = model.join("rec.onnx");
+        std::fs::write(&det, b"det-v1").unwrap();
+        std::fs::write(&rec, b"rec-v1").unwrap();
+        std::fs::write(model.join("rec_dict.json"), b"[]").unwrap();
+
+        let det_sha = sha256_file(&det).unwrap();
+        let rec_sha = sha256_file(&rec).unwrap();
+        let manifest = InstalledManifest {
+            engine: OCR_ENGINE_ID.to_string(),
+            det_sha256: det_sha.clone(),
+            det_size: 6,
+            rec_sha256: rec_sha.clone(),
+            rec_size: 6,
+            dict_count: 0,
+            installed_at: "2026-01-01T00:00:00Z".into(),
+        };
+        std::fs::write(
+            manifest_path(dir.path()),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        assert!(verify_installed_with_hashes(
+            dir.path(),
+            &det_sha,
+            6,
+            &rec_sha,
+            6
+        ));
+
+        // det.onnx 被替换为同样长度的其他内容，必须被拒绝。
+        std::fs::write(&det, b"det-v2").unwrap();
+        assert!(!verify_installed_with_hashes(
+            dir.path(),
+            &det_sha,
+            6,
+            &rec_sha,
+            6
+        ));
     }
 }

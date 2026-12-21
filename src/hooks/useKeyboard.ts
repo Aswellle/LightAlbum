@@ -25,10 +25,21 @@ export function useKeyboard(allIds: string[]) {
   const queryClient = useQueryClient()
 
   const handler = useCallback((e: KeyboardEvent) => {
+    if (e.defaultPrevented) return
     const target  = e.target as HTMLElement
     const inInput = target.tagName === 'INPUT'    ||
                     target.tagName === 'TEXTAREA'  ||
                     target.isContentEditable
+    // 焦点在按钮/链接/侧边栏 role="button" 等原生或自绘控件上时，Space/Enter
+    // 应交给控件自己处理（否则 Space 会被这里 preventDefault，按钮无法激活）。
+    const onControl = !inInput && target.closest(
+      'button, a, select, summary, [role="button"], [role="tab"], [role="menuitem"]',
+    ) !== null
+    if (
+      onControl &&
+      !e.ctrlKey && !e.metaKey && !e.altKey &&
+      (e.key === ' ' || e.key === 'Enter')
+    ) return
 
     // 模态框/菜单打开时，全局快捷键（Space/Delete/Ctrl+1…）不得穿透到下层。
     // 各模态框已标注 role="dialog" + aria-modal，菜单标注 role="menu"。
@@ -148,6 +159,10 @@ export function useKeyboard(allIds: string[]) {
             queryClient.invalidateQueries({ queryKey: ['photos'], refetchType: 'active' })
             queryClient.invalidateQueries({ queryKey: ['tag-photos'], refetchType: 'active' })
             queryClient.invalidateQueries({ queryKey: ['stats'], refetchType: 'active' })
+            queryClient.invalidateQueries({ queryKey: ['folders'], refetchType: 'active' })
+            queryClient.invalidateQueries({ queryKey: ['albums'], refetchType: 'active' })
+            queryClient.invalidateQueries({ queryKey: ['albums-all'], refetchType: 'active' })
+            queryClient.invalidateQueries({ queryKey: ['album'], refetchType: 'active' })
           })
           .catch(() => toast.info('没有可撤销的操作'))
         break

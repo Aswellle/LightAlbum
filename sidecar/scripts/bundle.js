@@ -334,16 +334,7 @@ function buildTarget(platformKey, pkgCommand) {
   // 会把 BIN_DIR/sharp 整个目录放进安装包。
   // ─────────────────────────────────────────────────────────
 
-  // 先清掉上一次的运行时目录：旧版本留下的 build/ 与 vendor/ 已经用不上了，
-  // 混在里面只会让「这次打包到底用了哪一份」说不清。Tauri 会把整个 binaries/sharp
-  // 打进安装包，残留也会一起被打包。
-  // .gitkeep 是被 git 跟踪的占位文件，删掉会在工作区留下一条删除记录。
-  if (fs.existsSync(RUNTIME_DIR)) {
-    fs.rmSync(RUNTIME_DIR, { recursive: true, force: true });
-  }
-  fs.mkdirSync(RUNTIME_DIR, { recursive: true });
-  fs.writeFileSync(path.join(RUNTIME_DIR, '.gitkeep'), '');
-
+  // 运行时目录在 main() 里、所有目标开始前清理一次；这里只往里累积。
   // 多个平台共用一个 sharp/ 目录：每个平台的包各占一个子目录，互不干扰。
   const platformDest = copyIntoRuntime(platformPackage.dir);
 
@@ -441,6 +432,14 @@ function main() {
   }
 
   const pkgCommand = checkPrereqs();
+
+  // 清掉上一次的运行时目录一次（旧版本留下的 build/ 与 vendor/ 已经用不上）。
+  // 只在所有目标开始前清理，`--all` 时后续目标不会删掉前面目标的原生包。
+  if (fs.existsSync(RUNTIME_DIR)) {
+    fs.rmSync(RUNTIME_DIR, { recursive: true, force: true });
+  }
+  fs.mkdirSync(RUNTIME_DIR, { recursive: true });
+  fs.writeFileSync(path.join(RUNTIME_DIR, '.gitkeep'), '');
 
   let ok = 0;
   let ng = 0;

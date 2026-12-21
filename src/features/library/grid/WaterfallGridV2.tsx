@@ -26,7 +26,7 @@ import {
 import { useLayoutStore, selectGridConfig } from '@/stores/layoutStore'
 import { useUiStore, selectPreloadThumbnails } from '@/stores/uiStore'
 import { usePreviewController } from '@/features/library/preview/PreviewController'
-import { useSelectionStore, selectIsSelected } from '@/stores/selectionStore'
+import { useSelectionStore, selectIsSelected, selectIsFocused } from '@/stores/selectionStore'
 import { useAlbumContext } from '@/components/album/AlbumView'
 import { useTagEditor } from '@/components/common/TagEditor'
 import { usePhotoContextMenu } from './usePhotoContextMenu'
@@ -59,6 +59,7 @@ const WaterfallCell = memo(function WaterfallCell({ item, allIds, photoId }: Wat
   const hasThumbAtMount = useRef(url != null).current
 
   const isSelected = useSelectionStore(selectIsSelected(photoId))
+  const isFocused = useSelectionStore(selectIsFocused(photoId))
   const openPreview = usePreviewController((s) => s.open)
   const openOnDoubleClick = useUiStore((s) => s.previewOnDoubleClick)
 
@@ -97,16 +98,32 @@ const WaterfallCell = memo(function WaterfallCell({ item, allIds, photoId }: Wat
     <motion.div
       ref={divRef}
       layoutId={`photo-${photoId}`}
+      data-photo-id={photoId}
       // A-02：与固定网格一致的 gridcell 语义
       role="gridcell"
-      aria-label={photo?.fileName ?? ''}
+      aria-label={photo?.isFavorite ? `${photo.fileName}（已收藏）` : (photo?.fileName ?? '')}
       aria-selected={isSelected}
-      tabIndex={-1}
+      aria-current={isFocused ? 'true' : undefined}
+      tabIndex={isFocused ? 0 : -1}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault()
+          openPreview(photoId, allIds)
+        } else if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+          e.preventDefault()
+          const rect = divRef.current?.getBoundingClientRect()
+          if (rect) {
+            openCtxMenu(rect.left + rect.width / 2, rect.top + rect.height / 2, [], photoId)
+          }
+        }
+      }}
       onClick={interaction.handleClick}
       onPointerDown={interaction.handlePointerDown}
       onPointerMove={interaction.handlePointerMove}
       onPointerUp={interaction.handlePointerUp}
       onPointerEnter={interaction.handlePointerEnter}
+      onPointerLeave={interaction.cancelLongPress}
+      onPointerCancel={interaction.handlePointerUp}
       onContextMenu={handleContextMenu}
       whileHover={{ scale: 1.02 }}
       transition={{ duration: 0.15 }}

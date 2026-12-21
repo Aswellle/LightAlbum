@@ -254,10 +254,26 @@ fn test_private_photos_are_excluded_from_global_search_and_stats() {
     assert_eq!(tag_page.total, 0);
 
     // 自动补全与库统计不应暴露私密照片的文件名/数量。
-    let suggestions = suggestions(&conn, "private", 10).unwrap();
-    assert!(suggestions.file_names.is_empty());
+    let public_suggestions = suggestions(&conn, "private", 10).unwrap();
+    assert!(public_suggestions.file_names.is_empty());
     let stats = library_stats(&conn).unwrap();
     assert_eq!(stats.total_photos, 1);
+    assert_eq!(stats.total_albums, 1, "private albums must not be counted");
+
+    // 只被私密照片使用的标签不出现在公共标签列表与搜索建议里；
+    // 解锁私密相册的会话可以拿到完整列表。
+    let public_tags = light_album_lib::db::tag::list_tags_for_session(&conn, false).unwrap();
+    assert!(
+        public_tags.iter().all(|t| t.id != "tag-1"),
+        "private-only tag must be hidden from public tag list"
+    );
+    let private_tags = light_album_lib::db::tag::list_tags_for_session(&conn, true).unwrap();
+    assert!(private_tags.iter().any(|t| t.id == "tag-1"));
+    let tag_suggestions = suggestions(&conn, "sec", 10).unwrap();
+    assert!(
+        tag_suggestions.tags.iter().all(|t| t.id != "tag-1"),
+        "private-only tag must be hidden from public suggestions"
+    );
 }
 
 #[test]
@@ -311,4 +327,65 @@ fn test_public_album_does_not_expose_photo_that_is_also_private() {
         .find(|album| album.id == "album-private")
         .expect("private album summary");
     assert_eq!(private_summary.photo_count, 1);
+}
+
+#[test]
+fn test_public_album_fallback_cover_skips_private_photos() {
+    let (_dir, conn, private_id, public_id) = setup();
+    // 公开相册里只有一张同时属于私密相册的照片，且没有显式封面。
+    conn.execute(
+        "INSERT INTO album_photos (album_id, photo_id) VALUES ('album-public', ?1)",
+        [&private_id],
+    )
+    .unwrap();
+    conn.execute(
+        "DELETE FROM album_photos WHERE album_id = 'album-public' AND photo_id = ?1",
+        [&public_id],
+    )
+    .unwrap();
+
+    let album = album::get_by_id(&conn, "album-public").unwrap().unwrap();
+    assert_eq!(
+        album.cover_photo_id, None,
+        "public album must not fall back to a private photo as cover"
+    );
+    let summaries = album::list_summaries(&conn).unwrap();
+    let summary = summaries
+        .iter()
+        .find(|a| a.id == "album-public")
+        .expect("public album summary");
+    assert_eq!(summary.cover_photo_id, None);
+    assert_eq!(summary.photo_count, 0);
+}
+
+#[test]
+fn test_capability_binds_to_the_private_album_whose_token_matches() {
+    let (_dir, conn, private_id, _public_id) = setup();
+    let secret = b"test-secret";
+    // 同一张照片同时属于两个私密相册。
+    conn.execute(
+        "INSERT INTO albums (id, name, is_private, password_hash) VALUES ('album-private-2', 'Private 2', 1, 'hash')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO album_photos (album_id, photo_id) VALUES ('album-private-2', ?1)",
+        [&private_id],
+    )
+    .unwrap();
+    let token = generate_token(secret, "album-private-2");
+    let bound = light_album_lib::photo_asset::private_album_for_session(
+        &conn,
+        secret,
+        &private_id,
+        Some(&token),
+    );
+    assert_eq!(bound.as_deref(), Some("album-private-2"));
+    assert!(light_album_lib::photo_asset::private_album_for_session(
+        &conn,
+        secret,
+        &private_id,
+        None
+    )
+    .is_none());
 }

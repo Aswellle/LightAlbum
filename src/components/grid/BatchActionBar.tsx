@@ -112,6 +112,9 @@ const AlbumPickerPopover = memo(function AlbumPickerPopover({
       queryClient.invalidateQueries({ queryKey: ['albums'] })
       queryClient.invalidateQueries({ queryKey: ['albums-all'] })
       queryClient.invalidateQueries({ queryKey: ['album', album.id] })
+      queryClient.invalidateQueries({ queryKey: ['stats'] })
+      queryClient.invalidateQueries({ queryKey: ['folders'] })
+      queryClient.invalidateQueries({ queryKey: ['tag-photos'], refetchType: 'active' })
       // 相册成员变化后，已挂载的相册视图集合必须重取（staleTime Infinity）。
       queryClient.invalidateQueries({ queryKey: ['photos'], refetchType: 'active' })
       queryClient.invalidateQueries({ queryKey: ['stats'] })
@@ -480,6 +483,8 @@ export const BatchActionBar = memo(function BatchActionBar({ allIds, totalCount 
       queryClient.invalidateQueries({ queryKey: ['album', albumId] })
       queryClient.invalidateQueries({ queryKey: ['photos'], refetchType: 'active' })
       queryClient.invalidateQueries({ queryKey: ['stats'] })
+      queryClient.invalidateQueries({ queryKey: ['folders'] })
+      queryClient.invalidateQueries({ queryKey: ['tag-photos'], refetchType: 'active' })
       toast.success(`已将 ${selectedArr.length} 张照片加入新相册`)
     } catch {
       toast.error('加入相册失败')
