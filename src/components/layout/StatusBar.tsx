@@ -16,6 +16,7 @@
  *   - 进度条（0~100%）+ 百分比文字
  *   - "正在扫描 · 已发现 1,234 张"
  *   - 阶段文字：发现文件 / 建立索引 / 生成缩略图 / 完成
+ *   - 取消按钮：请求停止当前扫描（当前批次处理完之后停下，已入库的保留）
  *
  * 右侧：
  *   - 网格密度滑块（4 级）
@@ -26,12 +27,13 @@
  *   - 进度条：CSS transition width（线性）
  */
 
-import { memo, useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { useCollectionStore, selectFacadeCollection } from '@/stores/collectionStore'
 import { useSelectionStore, selectSelectedCount } from '@/stores/selectionStore'
 import { useUiStore, selectIsScanning, selectScanProgress, selectCurrentView, selectIsPrivateAlbumUnlocked } from '@/stores/uiStore'
 import { useLayoutStore, selectMode, selectDensity, selectDensityLabel } from '@/stores/layoutStore'
+import { api } from '@/services/tauriIpc'
 import { DENSITY_PRESETS, type DensityLevel } from '@/types/layout'
 import type { ScanPhase } from '@/types/photo'
 
@@ -134,6 +136,24 @@ const ScanProgressBar = memo(function ScanProgressBar() {
     )
   }, [isScanning, progress])
 
+  // 取消是协作式的：请求发出后扫描还要把当前批次处理完，期间按钮保持
+  // 不可点，避免重复请求；扫描结束（完成事件到达）后复位，供下一次扫描使用。
+  const [cancelling, setCancelling] = useState(false)
+
+  useEffect(() => {
+    if (!isScanning) setCancelling(false)
+  }, [isScanning])
+
+  const cancelScan = useCallback(async () => {
+    setCancelling(true)
+    try {
+      await api.folders.scanCancel()
+    } catch {
+      // 没能发出取消请求：允许再试一次（错误提示由 IPC 层给出）
+      setCancelling(false)
+    }
+  }, [])
+
   return (
     <AnimatePresence>
       {isScanning && progress && (
@@ -201,6 +221,30 @@ const ScanProgressBar = memo(function ScanProgressBar() {
             {progress.percent.toFixed(0)}%
             {progress.discovered > 0 && ` · ${progress.discovered.toLocaleString('zh-CN')} 张`}
           </span>
+
+          {/* 取消当前扫描 */}
+          <button
+            type="button"
+            onClick={cancelScan}
+            disabled={cancelling}
+            aria-label="取消扫描"
+            style={{
+              flexShrink:       0,
+              height:           '20px',
+              padding:          '0 8px',
+              fontSize:         'var(--la-text-xs)',
+              fontWeight:       'var(--la-weight-medium)',
+              color:           'var(--la-text-secondary)',
+              border:           '1px solid var(--la-border-strong)',
+              borderRadius:    'var(--la-radius-sm)',
+              backgroundColor: 'transparent',
+              cursor:          'default',
+              opacity:          cancelling ? 0.6 : 1,
+              transition:       'opacity 120ms ease',
+            }}
+          >
+            {cancelling ? '正在取消…' : '取消'}
+          </button>
         </motion.div>
       )}
 

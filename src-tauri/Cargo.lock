@@ -772,15 +772,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "crossbeam-queue"
-version = "0.3.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f58bbc28f91df819d0aa2a2c00cd19754769c2fad90579b3592b1c9ba7a3115"
-dependencies = [
- "crossbeam-utils",
-]
-
-[[package]]
 name = "crossbeam-utils"
 version = "0.8.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2705,12 +2696,12 @@ dependencies = [
  "chrono",
  "criterion",
  "crossbeam-channel",
- "crossbeam-queue",
  "dirs-next",
  "hmac",
  "ignore",
  "image",
  "kamadak-exif",
+ "libc",
  "lru",
  "notify",
  "notify-debouncer-full",
@@ -2733,10 +2724,12 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "tracing-log",
  "tracing-subscriber",
  "ureq",
  "uuid",
  "webp",
+ "windows-sys 0.59.0",
  "xxhash-rust",
  "yaml-rust2",
 ]

@@ -13,8 +13,12 @@
 //
 // 生命周期：
 //   - 首次请求 HEIC/RAW 时按需启动（lazy spawn）
-//   - 空闲 IDLE_TIMEOUT_SECS（30s）后自动终止
+//   - 空闲 IDLE_TIMEOUT_SECS（30s）后自动终止：回收线程每 REAPER_INTERVAL 看一眼
+//     （拿得到锁、也就是没有请求在进行时才检查），下一次请求到来时也会检查
 //   - 进程崩溃时自动重启（下次请求时 re-spawn）
+//   - 刚拉起来的进程在第一个请求上卡死或退出：重新拉起再试一次。已经正常回应过
+//     请求的进程卡在某个请求上、或者被这个请求弄崩时不重试：同一个请求再来一次
+//     多半还是这样，白等一个超时。进程照样杀掉，错误交给调用方
 //
 // 协议：
 //   请求：{"cmd":"thumbnail","input":"/path","sizes":[200,600],"outputs":[...],"quality":85}\n
@@ -28,9 +32,13 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 const IDLE_TIMEOUT_SECS: u64 = 30;
+
+/// 空闲回收线程多久看一眼。
+const REAPER_INTERVAL: Duration = Duration::from_secs(5);
 
 /// 单次请求等待 sidecar 响应的上限。
 ///
@@ -44,6 +52,43 @@ enum ResponseWait {
     Line(String),
     Timeout,
     Disconnected,
+}
+
+/// 一次请求没有完成的原因。
+#[derive(Debug)]
+enum SendFailure {
+    /// 请求本身没送出去（管道已经断了）。与 sidecar 的死活无关，重试没有意义。
+    Failed(AppError),
+    /// sidecar 没有在期限内回应。进程已经杀掉。
+    Unresponsive,
+    /// sidecar 退出了。句柄已经清理。
+    Exited,
+}
+
+impl SendFailure {
+    fn io(what: &str, e: std::io::Error) -> Self {
+        SendFailure::Failed(AppError::Sidecar(format!("{what}: {e}")))
+    }
+
+    /// 值不值得重新拉起再试一次：只有“进程是为这个请求刚拉起来的”才值得（见模块
+    /// 头部的“生命周期”）。`served` 是这个进程已经回应过的请求数。
+    fn retry_after(&self, served: u32) -> bool {
+        match self {
+            SendFailure::Failed(_) => false,
+            SendFailure::Unresponsive | SendFailure::Exited => served == 0,
+        }
+    }
+
+    /// 交给调用方的说法。
+    fn into_error(self) -> AppError {
+        match self {
+            SendFailure::Failed(e) => e,
+            SendFailure::Unresponsive => {
+                AppError::Sidecar("图片处理服务无响应，已重启，请重试".into())
+            }
+            SendFailure::Exited => AppError::Sidecar("图片处理服务已退出，请重试".into()),
+        }
+    }
 }
 
 /// 从读线程通道等待一行响应；超时或进程退出都不会无限阻塞。
@@ -209,6 +254,8 @@ pub struct SidecarHandle {
     /// stdout 由独立线程逐行读取，请求方带超时等待，避免 read_line 永久阻塞。
     stdout_rx: Option<Receiver<String>>,
     last_used: Instant,
+    /// 当前这个进程已经回应过的请求数：0 说明它是为手上这个请求刚拉起来的。
+    served: u32,
     /// 应用数据目录（用于 sidecar 运行时暂存）
     data_dir: PathBuf,
     /// Tauri 资源目录（用于定位打包后的 sharp/ 运行时）
@@ -222,6 +269,7 @@ impl SidecarHandle {
             stdin: None,
             stdout_rx: None,
             last_used: Instant::now(),
+            served: 0,
             data_dir,
             resource_dir: None,
         }
@@ -234,11 +282,7 @@ impl SidecarHandle {
 
     // ── 确保进程运行（懒加载 + 自动重启）──────────────
     fn ensure_running(&mut self) -> Result<()> {
-        // 检查空闲超时：超时则终止
-        if self.process.is_some() && self.last_used.elapsed().as_secs() > IDLE_TIMEOUT_SECS {
-            tracing::info!("Sharp sidecar idle timeout — terminating");
-            self.kill();
-        }
+        self.reap_idle();
 
         // 检查进程是否已退出（意外崩溃）
         if let Some(ref mut proc) = self.process {
@@ -330,6 +374,7 @@ impl SidecarHandle {
 
         self.stdout_rx = Some(rx);
         self.process = Some(child);
+        self.served = 0;
 
         Ok(())
     }
@@ -401,44 +446,64 @@ impl SidecarHandle {
     }
 
     // ── 发送请求并读取响应 ──────────────────────────────
-    fn send_recv(&mut self, json: &str) -> Result<String> {
+    fn send_recv(&mut self, json: &str) -> std::result::Result<String, SendFailure> {
         // 写入请求（以 \n 结尾）
         if let Some(ref mut stdin) = self.stdin {
             stdin
                 .write_all(json.as_bytes())
-                .map_err(|e| AppError::Sidecar(format!("Write to sidecar failed: {e}")))?;
+                .map_err(|e| SendFailure::io("Write to sidecar failed", e))?;
             stdin
                 .write_all(b"\n")
-                .map_err(|e| AppError::Sidecar(format!("Write newline failed: {e}")))?;
+                .map_err(|e| SendFailure::io("Write newline failed", e))?;
             stdin
                 .flush()
-                .map_err(|e| AppError::Sidecar(format!("Flush to sidecar failed: {e}")))?;
+                .map_err(|e| SendFailure::io("Flush to sidecar failed", e))?;
         } else {
-            return Err(AppError::Sidecar("Sidecar stdin not available".into()));
+            return Err(SendFailure::Failed(AppError::Sidecar(
+                "Sidecar stdin not available".into(),
+            )));
         }
 
         // 带超时等待响应行：sidecar 卡死时杀掉进程，让下一次请求重新拉起。
         let Some(ref rx) = self.stdout_rx else {
-            return Err(AppError::Sidecar("Sidecar stdout not available".into()));
+            return Err(SendFailure::Failed(AppError::Sidecar(
+                "Sidecar stdout not available".into(),
+            )));
         };
 
         match wait_for_response(rx, Duration::from_secs(RESPONSE_TIMEOUT_SECS)) {
-            ResponseWait::Line(line) => Ok(line),
+            ResponseWait::Line(line) => {
+                self.served += 1;
+                Ok(line)
+            }
             ResponseWait::Timeout => {
                 tracing::error!(
                     "Sharp sidecar did not answer within {RESPONSE_TIMEOUT_SECS}s — terminating"
                 );
                 self.kill();
-                Err(AppError::Sidecar(
-                    "图片处理服务无响应，已重启，请重试".into(),
-                ))
+                Err(SendFailure::Unresponsive)
             }
             ResponseWait::Disconnected => {
                 // 进程已退出：清理句柄，让下一次请求重新启动。
                 self.kill();
-                Err(AppError::Sidecar("图片处理服务已退出，请重试".into()))
+                Err(SendFailure::Exited)
             }
         }
+    }
+
+    /// 发一个请求并等响应。sidecar 卡死或退出时按模块头部的“生命周期”决定要不要重新
+    /// 拉起再试一次。请求都是幂等的（按路径覆盖写文件），重试没有副作用。
+    fn exchange(&mut self, json: &str) -> Result<String> {
+        let failure = match self.send_recv(json) {
+            Ok(line) => return Ok(line),
+            Err(failure) => failure,
+        };
+        if !failure.retry_after(self.served) {
+            return Err(failure.into_error());
+        }
+        tracing::warn!("Sharp sidecar {failure:?} on its first request; retrying it once");
+        self.ensure_running()?;
+        self.send_recv(json).map_err(SendFailure::into_error)
     }
 
     // ── 公开接口 ─────────────────────────────────────────
@@ -471,7 +536,7 @@ impl SidecarHandle {
         };
 
         let json = serde_json::to_string(&req)?;
-        let resp_line = self.send_recv(&json)?;
+        let resp_line = self.exchange(&json)?;
 
         if resp_line.trim().is_empty() {
             return Err(AppError::Sidecar("Empty response from sidecar".into()));
@@ -491,7 +556,7 @@ impl SidecarHandle {
         };
 
         let json = serde_json::to_string(&req)?;
-        let resp_line = self.send_recv(&json)?;
+        let resp_line = self.exchange(&json)?;
 
         if resp_line.trim().is_empty() {
             return Err(AppError::Sidecar("Empty metadata response".into()));
@@ -532,7 +597,7 @@ impl SidecarHandle {
         };
 
         let json = serde_json::to_string(&req)?;
-        let resp_line = self.send_recv(&json)?;
+        let resp_line = self.exchange(&json)?;
 
         if resp_line.trim().is_empty() {
             return Err(AppError::Sidecar("Empty export response".into()));
@@ -540,6 +605,20 @@ impl SidecarHandle {
 
         serde_json::from_str(resp_line.trim())
             .map_err(|e| AppError::Sidecar(format!("Invalid export JSON: {e}")))
+    }
+
+    /// 空闲超过 [`IDLE_TIMEOUT_SECS`] 就结束 sidecar；返回有没有结束它。
+    ///
+    /// 回收线程在拿得到锁的时候（没有请求在进行）调用它；`ensure_running` 也调用它。
+    pub fn reap_idle(&mut self) -> bool {
+        if self.process.is_none()
+            || self.last_used.elapsed() < Duration::from_secs(IDLE_TIMEOUT_SECS)
+        {
+            return false;
+        }
+        tracing::info!("Sharp sidecar idle timeout — terminating");
+        self.kill();
+        true
     }
 
     pub fn kill(&mut self) {
@@ -560,9 +639,70 @@ impl Drop for SidecarHandle {
     }
 }
 
+/// 空闲回收线程：每 [`REAPER_INTERVAL`] 看一眼，拿得到锁（没有请求在进行）才检查。
+/// 随进程结束，不需要单独停。
+pub fn spawn_reaper(handle: Arc<Mutex<SidecarHandle>>) {
+    let started = std::thread::Builder::new()
+        .name("sidecar-reaper".into())
+        .spawn(move || loop {
+            std::thread::sleep(REAPER_INTERVAL);
+            let _ = match handle.try_lock() {
+                Ok(mut guard) => guard.reap_idle(),
+                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().reap_idle(),
+                Err(TryLockError::WouldBlock) => false,
+            };
+        });
+    if let Err(e) = started {
+        tracing::warn!("Failed to start the sidecar reaper: {e}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 只有“进程是为这个请求刚拉起来的”才重试；请求本身没送出去时不重试。
+    #[test]
+    fn only_a_failure_on_a_fresh_process_is_retried() {
+        assert!(SendFailure::Unresponsive.retry_after(0));
+        assert!(SendFailure::Exited.retry_after(0));
+        assert!(!SendFailure::Unresponsive.retry_after(1));
+        assert!(!SendFailure::Exited.retry_after(40));
+        let broken_pipe = SendFailure::io("Write to sidecar failed", std::io::Error::other("x"));
+        assert!(!broken_pipe.retry_after(0), "the request itself failed");
+    }
+
+    /// 一个不会自己退出的子进程，冒充 sidecar。
+    fn sleeper() -> Child {
+        if cfg!(windows) {
+            Command::new("cmd.exe")
+                .args(["/C", "ping -n 60 127.0.0.1"])
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap()
+        } else {
+            Command::new("sleep")
+                .arg("60")
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap()
+        }
+    }
+
+    /// 刚用过的进程不动；空闲超过时限的结束掉。
+    #[test]
+    fn an_idle_sidecar_is_reaped_and_a_busy_one_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut handle = SidecarHandle::new(dir.path().to_path_buf());
+        assert!(!handle.reap_idle(), "nothing is running");
+
+        handle.process = Some(sleeper());
+        assert!(!handle.reap_idle(), "just used: left alone");
+
+        handle.last_used = Instant::now() - Duration::from_secs(IDLE_TIMEOUT_SECS + 1);
+        assert!(handle.reap_idle());
+        assert!(handle.process.is_none());
+    }
 
     #[test]
     fn wait_for_response_returns_line_when_sidecar_answers() {

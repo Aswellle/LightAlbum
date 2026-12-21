@@ -37,7 +37,17 @@ function photoUpdated(
   } as V2EventEnvelope
 }
 
-function libraryChanged(seq: number, payload: { added: string[]; modified: string[]; removed: string[] }): V2EventEnvelope {
+function libraryChanged(
+  seq: number,
+  payload: {
+    added: string[]
+    modified: string[]
+    removed: string[]
+    addedCount?: number
+    modifiedCount?: number
+    removedCount?: number
+  },
+): V2EventEnvelope {
   return {
     version: 1,
     type: 'library:changed',
@@ -166,6 +176,74 @@ describe('EventRouter library:changed', () => {
         refetchType: 'active',
       }),
     )
+  })
+
+  it('明细被截断的事件（数量大于路径数）直接整表刷新，不逐条解析', async () => {
+    const resolve = vi.spyOn(api.photos, 'resolvePaths')
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const router = new EventRouter(queryClient)
+    const invalidate = vi.spyOn(queryClient, 'invalidateQueries')
+
+    // 首次导入大量照片：Rust 侧只带前 2000 条路径，真实数量在 addedCount 里。
+    router.handleEvent(
+      libraryChanged(1, {
+        added: Array.from({ length: 2000 }, (_, i) => `C:/photos/new-${i}.jpg`),
+        modified: [],
+        removed: [],
+        addedCount: 100_000,
+        modifiedCount: 0,
+        removedCount: 0,
+      }),
+    )
+    await vi.advanceTimersByTimeAsync(250)
+
+    expect(resolve).not.toHaveBeenCalled()
+    expect(invalidate).toHaveBeenCalledWith(
+      expect.objectContaining({ queryKey: photoQueryKeys.all, refetchType: 'active' }),
+    )
+    expect(invalidate).toHaveBeenCalledWith(
+      expect.objectContaining({ queryKey: ['stats'], refetchType: 'active' }),
+    )
+  })
+
+  it('同一张照片先新增后修改不会被误判为截断', async () => {
+    const resolve = vi
+      .spyOn(api.photos, 'resolvePaths')
+      .mockResolvedValue([{ id: PHOTO.id, filePath: 'C:/photos/p-1.jpg', isDeleted: false }])
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const router = new EventRouter(queryClient)
+
+    router.handleEvent(
+      libraryChanged(1, {
+        added: ['C:/photos/p-1.jpg'],
+        modified: [],
+        removed: [],
+        addedCount: 1,
+        modifiedCount: 0,
+        removedCount: 0,
+      }),
+    )
+    router.handleEvent(
+      libraryChanged(2, {
+        added: [],
+        modified: ['C:/photos/p-1.jpg'],
+        removed: [],
+        addedCount: 0,
+        modifiedCount: 1,
+        removedCount: 0,
+      }),
+    )
+    await vi.advanceTimersByTimeAsync(250)
+
+    // 两个事件合并后仍然走局部更新：只解析这一个路径。
+    expect(resolve).toHaveBeenCalledTimes(1)
+    expect(resolve.mock.calls[0][0]).toEqual(['C:/photos/p-1.jpg'])
   })
 })
 

@@ -671,6 +671,33 @@ pub fn mark_missing(conn: &Connection, file_path: &str) -> Result<()> {
     Ok(())
 }
 
+/// [`mark_missing`] 的批量版本：一次事务标记一批确认已从磁盘消失的文件。
+///
+/// 守卫条件相同——只动 `is_deleted = 0` 的行、不写 `deleted_at`。一次扫描
+/// 里消失的文件可能成千上万，逐条自动提交既慢，也会让一次提交一半的
+/// 状态被前端看到。返回实际标记的行数。
+pub fn mark_missing_batch(conn: &Connection, file_paths: &[String]) -> Result<usize> {
+    if file_paths.is_empty() {
+        return Ok(0);
+    }
+    let tx = conn.unchecked_transaction()?;
+    let mut marked = 0usize;
+    // SQLite 对一条语句里的参数个数有上限（旧版本 999），分块足够小，各版本都安全。
+    for chunk in file_paths.chunks(500) {
+        let placeholders = (1..=chunk.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "UPDATE photos SET is_deleted = 1, deleted_at = NULL \
+             WHERE is_deleted = 0 AND file_path IN ({placeholders})"
+        );
+        marked += tx.execute(&sql, rusqlite::params_from_iter(chunk.iter()))?;
+    }
+    tx.commit()?;
+    Ok(marked)
+}
+
 // ─────────────────────────────────────────────────────────
 //  游标分页查询（F-05：SELECT 改为精确投影）
 // ─────────────────────────────────────────────────────────

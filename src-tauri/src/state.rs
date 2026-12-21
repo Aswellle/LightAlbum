@@ -14,11 +14,11 @@
 //     1. 新增 pub watcher: Mutex<Option<FsWatcher>>
 //     2. start_watcher(&self, app) 方法：
 //        a. 从 DB 读取已有 watched_folders 并注册
-//        b. 启动后台线程消费 mpsc::Receiver<Vec<FsChange>>
+//        b. 启动后台线程（scanner::consumer）消费 watcher 的提示
 //        c. Created  → insert_batch + enqueue thumbnail (Low 优先级)
 //        d. Modified → update_metadata + emit 事件
 //        e. Removed  → mark_missing (软删)
-//        f. 每批变化后 emit library:changed（携带路径数组，与前端类型对齐）
+//        f. 每组变化后 emit library:changed（携带路径数组，与前端类型对齐）
 //     3. 暴露 register_watch / unregister_watch 供 scan.rs 命令动态更新
 
 use crate::db::{
@@ -26,6 +26,8 @@ use crate::db::{
     SqliteTagRepository, SqliteUndoRepository, TagRepository, UndoRepository,
 };
 use crate::error::{AppError, Result};
+use crate::scanner::consumer::{self, WatchContext};
+use crate::scanner::supervisor::{self, SharedWatcher};
 use crate::scanner::watcher::{self as fs_watcher, FsWatcher};
 use crate::thumbnail::{
     cache::{self, SharedCache},
@@ -34,8 +36,8 @@ use crate::thumbnail::{
 };
 use r2d2_sqlite::SqliteConnectionManager;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 // ─────────────────────────────────────────────────────────
 //  公开类型别名
@@ -43,6 +45,9 @@ use std::sync::{Arc, Mutex};
 
 pub type DbPool = r2d2::Pool<SqliteConnectionManager>;
 pub type DbConn = r2d2::PooledConnection<SqliteConnectionManager>;
+
+/// 拿监听器的锁最多等多久（见 `AppState::lock_watcher`）。
+const WATCHER_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// 持久化图库 revision。
 ///
@@ -136,8 +141,16 @@ pub struct AppState {
     pub sidecar: Arc<Mutex<SidecarHandle>>,
 
     /// 文件系统监听器（Round-5 F-03：原死代码，现接入）
-    /// Mutex 保护，供 import_scan / folders_remove 命令动态注册/注销路径
-    pub watcher: Mutex<Option<FsWatcher>>,
+    /// Mutex 保护，供 import_scan / folders_remove 命令动态注册/注销路径；监听的看护
+    /// 线程（`scanner::supervisor`）也通过它操作，所以由 `SharedWatcher` 在两处共享。
+    pub watcher: SharedWatcher,
+
+    /// watcher 入口的状态。停止监听时要放开它持有的通道发送端，消费线程才会退出。
+    /// 它也说明监听是否在运行：停止时可能拿不到监听器的锁（见 `stop_watcher`）。
+    pub watch_ingress: Mutex<Option<Arc<fs_watcher::WatchIngress>>>,
+
+    /// 看护线程的停止标志。停止监听时置位，线程看到它就退出；应用不等它。
+    pub watch_supervisor_stop: Mutex<Arc<AtomicBool>>,
 
     /// 串行化 settings.json 的读-改-写。
     /// 主题、排序、布局、侧边栏宽度等来自不同组件的防抖保存可能同时到达，
@@ -166,6 +179,9 @@ pub struct AppState {
 
     /// 本地 OCR 运行时：模型状态、引擎与后台调度器开关。
     pub ocr: Arc<crate::ocr::scheduler::OcrRuntime>,
+
+    /// 当前扫描的取消句柄（有扫描在进行时才有）。ScanGuard 在扫描结束时清空。
+    pub scan_control: ScanControlSlot,
 }
 
 impl AppState {
@@ -247,7 +263,9 @@ impl AppState {
             pipeline: Mutex::new(None),
             cache,
             sidecar,
-            watcher: Mutex::new(None),
+            watcher: SharedWatcher::empty(),
+            watch_ingress: Mutex::new(None),
+            watch_supervisor_stop: Mutex::new(Arc::new(AtomicBool::new(false))),
             settings_lock: Mutex::new(()),
             verify_locks: Mutex::new(std::collections::HashMap::new()),
             hmac_secret,
@@ -262,7 +280,26 @@ impl AppState {
                 runtime.set_max_image_side(startup_settings.ocr_max_image_side);
                 runtime
             },
+            scan_control: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// 请求取消正在进行的扫描；给了 `folder` 时只取消扫描该目录的任务。
+    ///
+    /// 取消是协作式的：扫描线程在当前批次处理完之后停下，已经入库的行保留。
+    /// 返回是否确有扫描被取消。
+    pub fn cancel_scan(&self, folder: Option<&str>) -> bool {
+        let slot = self
+            .scan_control
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match slot.as_ref() {
+            Some(control) if folder.is_none_or(|folder| control.folder() == folder) => {
+                control.cancel();
+                true
+            }
+            _ => false,
+        }
     }
 
     /// 当前图库数据版本。
@@ -338,7 +375,7 @@ impl AppState {
             self.thumb_dir.clone(),
             Arc::clone(&self.cache),
             Arc::clone(&self.sidecar),
-            app,
+            Arc::new(pipeline::TauriThumbnailSink(app)),
             worker_count,
         );
 
@@ -346,10 +383,11 @@ impl AppState {
         tracing::info!("Thumbnail pipeline started ({worker_count} workers)");
     }
 
+    /// 开始一轮缩略图后台补全（见 `thumbnail::backfill`）。
     pub fn enqueue_pending(&self) {
         let lock = self.pipeline.lock().unwrap();
         if let Some(ref p) = *lock {
-            pipeline::enqueue_pending_all(p, &self.db);
+            p.start_backfill(&self.db);
         }
     }
 
@@ -362,8 +400,9 @@ impl AppState {
     /// 调用时机：lib.rs setup，在 start_pipeline 之后。
     /// 注意：watcher（Debouncer）必须保持存活，存入 self.watcher。
     pub fn start_watcher(&self, app: tauri::AppHandle) {
-        // 已启动时不重复创建监听线程（设置页可反复开关）。
-        if self.watcher.lock().unwrap().is_some() {
+        // 已启动时不重复创建监听线程（设置页可反复开关）。是否在运行以入口为准：停止
+        // 监听时可能拿不到监听器的锁（见 stop_watcher），槽位里会留着上一个监听器。
+        if self.watch_ingress.lock().unwrap().is_some() {
             return;
         }
 
@@ -381,47 +420,124 @@ impl AppState {
             .unwrap_or_default();
 
         // 2. 创建 debounced watcher（500ms 合并窗口）
-        let (mut watcher, rx) = match fs_watcher::create_watcher(500) {
-            Ok(pair) => pair,
+        let (mut watcher, rx, ingress) = match fs_watcher::create_watcher(500) {
+            Ok(created) => created,
             Err(e) => {
                 tracing::error!("Failed to create filesystem watcher: {e}");
                 return;
             }
         };
 
-        // 3. 为每个已有文件夹注册监听
+        // 3. 为每个已有文件夹注册监听。目录现在不在的（离线的卷、启动时还没接上）记
+        //    下来交给看护线程，等它回来再注册。
+        let mut registered: Vec<PathBuf> = Vec::new();
+        let mut unavailable: Vec<PathBuf> = Vec::new();
         for folder in &folders {
             let path = PathBuf::from(folder);
-            if path.exists() {
-                if let Err(e) = fs_watcher::watch_folder(&mut watcher, &path) {
+            match fs_watcher::watch_folder(&mut watcher, &path) {
+                Ok(()) => registered.push(path),
+                Err(e) => {
                     tracing::warn!("Failed to watch folder {folder}: {e}");
+                    unavailable.push(path);
                 }
             }
         }
 
         // 4. 保存 watcher（必须在 spawn 前，确保其存活时间覆盖整个 app 生命周期）
-        *self.watcher.lock().unwrap() = Some(watcher);
+        let Some(mut slot) = self.lock_watcher() else {
+            return;
+        };
+        *slot = Some(watcher);
+        drop(slot);
+        *self.watch_ingress.lock().unwrap() = Some(Arc::clone(&ingress));
+        let supervisor_ingress = Arc::clone(&ingress);
 
-        // 5. 克隆后台线程所需的句柄
-        let db = self.db.clone();
-        let pipeline_opt = self.pipeline.lock().unwrap().clone();
-        let revision = Arc::clone(&self.revision);
+        // 5. 后台线程：消费提示 → 与磁盘核对 → 更新 DB → 入队缩略图 → 通知前端。
+        // 提示丢了（通道满、监听出错）或者出现新目录时，由它安排对账。
+        let ctx = WatchContext {
+            db: self.db.clone(),
+            pipeline: self.pipeline.lock().unwrap().clone(),
+            ocr: Arc::clone(&self.ocr),
+            sink: Arc::new(crate::commands::scan::TauriScanSink(app)),
+            revision: Arc::clone(&self.revision),
+            ingress,
+            stats: Arc::new(consumer::ConsumerStats::default()),
+        };
+        if let Err(e) = std::thread::Builder::new()
+            .name("watch-consumer".into())
+            .spawn(move || consumer::run(rx, ctx))
+        {
+            // 没有人消费提示：监听留着只会白白产生事件，一并停掉。
+            *self.watcher.lock().unwrap() = None;
+            *self.watch_ingress.lock().unwrap() = None;
+            tracing::error!("Failed to start the watcher consumer thread: {e}");
+            return;
+        }
 
-        // 6. 后台线程：消费 FsChange 事件 → 更新 DB → 入队缩略图 → 通知前端
-        std::thread::spawn(move || {
-            handle_watch_events(rx, db, pipeline_opt, app, revision);
-        });
+        // 6. 看护线程：监听根离线又回来时重新注册并对账、交叉核对事件有没有在 notify 的
+        //    事件线程上丢掉、定期把 WAL 并回主文件。停止监听时在 stop_watcher 里叫停。
+        let stop = Arc::new(AtomicBool::new(false));
+        *self.watch_supervisor_stop.lock().unwrap() = Arc::clone(&stop);
+        let ctx = supervisor::Context {
+            db: self.db.clone(),
+            ingress: supervisor_ingress,
+            handle: supervisor::as_handle(&self.watcher),
+            registered,
+            unavailable,
+            poll: supervisor::POLL,
+            checkpoint: supervisor::CHECKPOINT,
+        };
+        if let Err(e) = std::thread::Builder::new()
+            .name("watch-supervisor".into())
+            .spawn(move || supervisor::run(ctx, stop))
+        {
+            tracing::error!("Failed to start the watcher supervisor thread: {e}");
+        }
 
         tracing::info!("Filesystem watcher started for {} folder(s)", folders.len());
     }
 
-    /// 停止文件系统监听（设置页关闭「实时监听文件变化」时调用）。
+    /// 停止文件系统监听（设置页关闭「实时监听文件变化」、应用退出时调用）。
     ///
-    /// 丢弃 watcher 后，事件通道关闭，后台消费线程会自行退出。
+    /// 先放开入口持有的通道发送端，再丢弃 watcher：两边的发送端都没了，通道
+    /// 关闭，后台消费线程自行退出，并取消正在跑的对账。
     pub fn stop_watcher(&self) {
-        let mut lock = self.watcher.lock().unwrap();
-        if lock.take().is_some() {
-            tracing::info!("Filesystem watcher stopped");
+        // 先让看护线程停下：它在动监听器之前会再看一眼这个标志。
+        self.watch_supervisor_stop
+            .lock()
+            .unwrap()
+            .store(true, Ordering::SeqCst);
+        if let Some(ingress) = self.watch_ingress.lock().unwrap().take() {
+            ingress.close();
+        }
+        // 看护线程可能正拿着监听器的锁，在一条不通的网络路径上等系统调用返回，所以这
+        // 里有时间限制。等不到也不妨碍退出：监听器留在槽位里，下次启动监听时被替换，
+        // 或者随 AppState 一起销毁。不去等看护线程退出，理由相同。
+        if let Some(mut slot) = self.lock_watcher() {
+            if slot.take().is_some() {
+                tracing::info!("Filesystem watcher stopped");
+            }
+        }
+    }
+
+    /// 拿监听器的锁，最多等 [`WATCHER_LOCK_WAIT`]。
+    ///
+    /// 看护线程会拿着这把锁注册 / 注销监听根，而注册一个不通的网络路径要等系统调用
+    /// 返回。等不到就返回 `None`：调用方宁可这一步不做，也不能卡住 IPC 或应用退出。
+    fn lock_watcher(&self) -> Option<MutexGuard<'_, Option<FsWatcher>>> {
+        let deadline = std::time::Instant::now() + WATCHER_LOCK_WAIT;
+        loop {
+            match self.watcher.try_lock() {
+                Ok(slot) => return Some(slot),
+                Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+                Err(TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    tracing::warn!("The filesystem watcher is busy; skipping this step");
+                    return None;
+                }
+            }
         }
     }
 
@@ -453,10 +569,12 @@ impl AppState {
         read_settings_file(&self.data_dir)
     }
 
+    /// 写设置文件：先写同目录下的临时文件并落盘，再原子地换掉旧文件。
     pub fn save_settings(&self, settings: &AppSettings) -> Result<()> {
         let path = self.data_dir.join("settings.json");
         let raw = serde_json::to_string_pretty(settings)?;
-        std::fs::write(&path, raw)?;
+        let temporary = self.data_dir.join("settings.json.tmp");
+        replace_file(&temporary, &path, raw.as_bytes())?;
         Ok(())
     }
 
@@ -560,347 +678,6 @@ fn num_cpus() -> usize {
 }
 
 // ─────────────────────────────────────────────────────────
-//  F-03：watcher 事件处理循环
-// ─────────────────────────────────────────────────────────
-
-/// 后台线程：阻塞等待 FsChange 事件，处理后通知前端
-///
-/// 事件处理策略：
-///   Created  → EXIF 提取 → insert_batch → enqueue thumbnail (Low)
-///   Modified → update_metadata（仅元数据，不重生成缩略图）
-///   Removed  → mark_missing（软删）
-///
-/// 每批次处理完毕统一发送一次 library:changed，避免事件风暴。
-/// payload 携带路径数组（与前端 LibraryChangedPayload 类型对齐）。
-fn handle_watch_events(
-    rx: std::sync::mpsc::Receiver<Vec<crate::scanner::watcher::FsChange>>,
-    db: DbPool,
-    pipeline: Option<Arc<ThumbnailPipeline>>,
-    app: tauri::AppHandle,
-    revision: Arc<AtomicU64>,
-) {
-    use crate::db::photo as photo_db;
-    use crate::metadata::{exif as exif_meta, hasher};
-    use crate::scanner::watcher::FsChange;
-    use crate::thumbnail::pipeline::{PipelineTask, Priority};
-    use tauri::Emitter;
-
-    for changes in &rx {
-        let mut added_paths: Vec<String> = Vec::new();
-        let mut modified_paths: Vec<String> = Vec::new();
-        let mut removed_paths: Vec<String> = Vec::new();
-
-        for change in changes {
-            match change {
-                // ── 新文件：插入 DB + 入队缩略图 ──
-                FsChange::Created(path) => {
-                    let file_path = path.to_string_lossy().to_string();
-
-                    // 通过 DB 查找该文件所属的 watched_folder
-                    let folder_path = match find_folder_for_path(&db, &path) {
-                        Some(fp) => fp,
-                        None => {
-                            tracing::debug!("Watcher: no folder found for {file_path}, skipping");
-                            continue;
-                        }
-                    };
-
-                    // 文件元数据
-                    let file_size = std::fs::metadata(&path)
-                        .map(|m| m.len() as i64)
-                        .unwrap_or(0);
-                    let modified_at = std::fs::metadata(&path)
-                        .and_then(|m| m.modified())
-                        .map(|t| {
-                            let dt: chrono::DateTime<chrono::Utc> = t.into();
-                            dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
-                        })
-                        .unwrap_or_else(|_| {
-                            chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
-                        });
-
-                    // EXIF 提取（同步，此处已在独立线程中）
-                    let mut exif = exif_meta::extract(&path).unwrap_or_default();
-                    exif_meta::enrich_dimensions(&mut exif, &path);
-
-                    // 哈希失败时不要伪造随机 hash：随机 hash 会让同一文件在
-                    // 每次 watcher 事件中产生不同缩略图路径且无法去重。
-                    // 空 hash 由 pipeline 跳过，后续扫描可重新计算。
-                    let hash = hasher::hash_file(&path).unwrap_or_default();
-                    let ext = path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("unknown");
-                    let created_at = exif.created_at.unwrap_or_else(|| modified_at.clone());
-                    let file_name = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("")
-                        .to_string();
-
-                    let new_photo = photo_db::NewPhoto {
-                        file_path: file_path.clone(),
-                        file_name,
-                        file_size,
-                        file_hash: hash.clone(),
-                        width: exif.width.unwrap_or(0) as i32,
-                        height: exif.height.unwrap_or(0) as i32,
-                        orientation: exif.orientation,
-                        format: exif_meta::normalize_format(ext).to_string(),
-                        created_at,
-                        modified_at,
-                        folder_path,
-                        gps_lat: exif.gps_lat,
-                        gps_lng: exif.gps_lng,
-                        camera_make: exif.camera_make,
-                        camera_model: exif.camera_model,
-                        lens_model: exif.lens_model,
-                        focal_length: exif.focal_length,
-                        aperture: exif.aperture,
-                        shutter_speed: exif.shutter_speed,
-                        iso: exif.iso,
-                        exposure_comp: exif.exposure_comp,
-                    };
-
-                    let conn = match db.get() {
-                        Ok(c) => c,
-                        Err(e) => {
-                            tracing::error!("Watcher: DB pool error (Created): {e}");
-                            continue;
-                        }
-                    };
-                    match photo_db::insert_batch(&conn, &[new_photo]) {
-                        Ok(n) if n > 0 => {
-                            added_paths.push(file_path.clone());
-                            tracing::info!("Watcher: new photo indexed — {file_path}");
-
-                            // 查询刚插入的 photo_id，入队缩略图生成
-                            if let Some(ref p) = pipeline {
-                                if let Ok(Some(photo)) = photo_db::get_by_path(&conn, &file_path) {
-                                    p.enqueue(PipelineTask {
-                                        photo_id: photo.id,
-                                        file_path: file_path.clone(),
-                                        file_hash: hash,
-                                        priority: Priority::Low,
-                                        need_large: false,
-                                        need_xl: false,
-                                    });
-                                }
-                            }
-                        }
-                        Ok(_) => {
-                            // INSERT OR IGNORE 跳过：文件已索引，或者之前被
-                            // watcher 标记为缺失（磁盘暂时离线）而现在重新出现。
-                            // 后者必须复活，否则照片会一直隐形到下次手动扫描。
-                            match photo_db::reactivate_missing(&conn, &file_path) {
-                                Ok(true) => {
-                                    added_paths.push(file_path.clone());
-                                    tracing::info!("Watcher: photo reactivated — {file_path}");
-                                    if let Some(ref p) = pipeline {
-                                        if let Ok(Some(photo)) =
-                                            photo_db::get_by_path(&conn, &file_path)
-                                        {
-                                            p.enqueue(PipelineTask {
-                                                photo_id: photo.id,
-                                                file_path: file_path.clone(),
-                                                file_hash: hash,
-                                                priority: Priority::Low,
-                                                need_large: false,
-                                                need_xl: false,
-                                            });
-                                        }
-                                    }
-                                }
-                                Ok(false) => {
-                                    tracing::debug!("Watcher: file already indexed — {file_path}");
-                                }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        "Watcher: reactivate failed for {file_path}: {e}"
-                                    );
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            tracing::error!("Watcher: insert failed for {file_path}: {e}");
-                        }
-                    }
-                }
-
-                // ── 文件修改：更新元数据 ──
-                FsChange::Modified(path) => {
-                    let file_path = path.to_string_lossy().to_string();
-                    let conn = match db.get() {
-                        Ok(c) => c,
-                        Err(e) => {
-                            tracing::error!("Watcher: DB pool error (Modified): {e}");
-                            continue;
-                        }
-                    };
-
-                    // 只处理已索引的文件
-                    if let Ok(Some(photo)) = photo_db::get_by_path(&conn, &file_path) {
-                        let file_size = std::fs::metadata(&path)
-                            .map(|m| m.len() as i64)
-                            .unwrap_or(photo.file_size);
-                        let modified_at = std::fs::metadata(&path)
-                            .and_then(|m| m.modified())
-                            .map(|t| {
-                                let dt: chrono::DateTime<chrono::Utc> = t.into();
-                                dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
-                            })
-                            .unwrap_or(photo.modified_at.clone());
-
-                        // 仅当 mtime 或 size 有变化时才重新提取 EXIF
-                        if modified_at != photo.modified_at || file_size != photo.file_size {
-                            let mut exif = exif_meta::extract(&path).unwrap_or_default();
-                            exif_meta::enrich_dimensions(&mut exif, &path);
-                            let hash = hasher::hash_file(&path).unwrap_or(photo.file_hash.clone());
-                            let content_changed = hash != photo.file_hash;
-                            let ext = path
-                                .extension()
-                                .and_then(|e| e.to_str())
-                                .unwrap_or("unknown");
-
-                            let updated = photo_db::NewPhoto {
-                                file_path: file_path.clone(),
-                                file_name: photo.file_name.clone(),
-                                file_size,
-                                file_hash: hash.clone(),
-                                width: exif.width.unwrap_or(photo.width as u32) as i32,
-                                height: exif.height.unwrap_or(photo.height as u32) as i32,
-                                orientation: exif.orientation,
-                                format: exif_meta::normalize_format(ext).to_string(),
-                                created_at: exif.created_at.unwrap_or(photo.created_at),
-                                modified_at: modified_at.clone(),
-                                folder_path: photo.folder_path,
-                                gps_lat: exif.gps_lat.or(photo.gps_lat),
-                                gps_lng: exif.gps_lng.or(photo.gps_lng),
-                                camera_make: exif.camera_make.or(photo.camera_make),
-                                camera_model: exif.camera_model.or(photo.camera_model),
-                                lens_model: exif.lens_model.or(photo.lens_model),
-                                focal_length: exif.focal_length.or(photo.focal_length),
-                                aperture: exif.aperture.or(photo.aperture),
-                                shutter_speed: exif.shutter_speed.or(photo.shutter_speed),
-                                iso: exif.iso.or(photo.iso),
-                                exposure_comp: exif.exposure_comp.or(photo.exposure_comp),
-                            };
-
-                            if content_changed {
-                                if photo_db::update_metadata(&conn, &file_path, &updated)
-                                    .unwrap_or(false)
-                                {
-                                    modified_paths.push(file_path.clone());
-                                    tracing::info!("Watcher: metadata updated — {file_path}");
-
-                                    // 内容变化 → 旧缩略图已失效（update_metadata 会清空
-                                    // thumbnail_s/m/l），重新入队生成。
-                                    if let Some(ref pipeline) = pipeline {
-                                        pipeline.enqueue(PipelineTask {
-                                            photo_id: photo.id,
-                                            file_path: file_path.clone(),
-                                            file_hash: hash,
-                                            priority: Priority::Normal,
-                                            need_large: false,
-                                            need_xl: false,
-                                        });
-                                    }
-                                }
-                            } else {
-                                // 只有 mtime/size 变化、内容哈希未变：仅刷新统计，
-                                // 不重建缩略图、不触发 modified 事件。
-                                let _ = photo_db::refresh_file_stats(
-                                    &conn,
-                                    &[(file_path.clone(), file_size, modified_at)],
-                                );
-                            }
-                        }
-                    }
-                }
-
-                // ── 文件删除：软删 ──
-                FsChange::Removed(path) => {
-                    let file_path = path.to_string_lossy().to_string();
-                    let conn = match db.get() {
-                        Ok(c) => c,
-                        Err(e) => {
-                            tracing::error!("Watcher: DB pool error (Removed): {e}");
-                            continue;
-                        }
-                    };
-                    if let Ok(()) = photo_db::mark_missing(&conn, &file_path) {
-                        removed_paths.push(file_path.clone());
-                        tracing::info!("Watcher: file removed — {file_path}");
-                    }
-                }
-            }
-        }
-
-        // OCR：启用时为新增/内容变化的照片入队（与扫描路径同一份队列逻辑）。
-        if !added_paths.is_empty() || !modified_paths.is_empty() {
-            use tauri::Manager;
-            if app.state::<AppState>().ocr.is_enabled() {
-                let mut paths = added_paths.clone();
-                paths.extend(modified_paths.iter().cloned());
-                if let Ok(conn) = db.get() {
-                    if let Err(e) = crate::ocr::queue::enqueue_paths(&conn, &paths) {
-                        tracing::warn!("Watcher: OCR enqueue failed: {e}");
-                    }
-                }
-            }
-        }
-
-        // ── 批次结束：一次性通知前端刷新（避免多次 invalidate）──
-        if !added_paths.is_empty() || !modified_paths.is_empty() || !removed_paths.is_empty() {
-            let revision = revision.fetch_add(1, Ordering::SeqCst) + 1;
-            store_revision(&db, revision);
-            let _ = app.emit(
-                "library:changed",
-                serde_json::json!({
-                    "added":    added_paths,
-                    "modified": modified_paths,
-                    "removed":  removed_paths,
-                    "revision": revision,
-                }),
-            );
-        }
-    }
-
-    tracing::info!("Filesystem watcher event loop exited");
-}
-
-// ─────────────────────────────────────────────────────────
-//  工具：查找文件所属 watched_folder
-// ─────────────────────────────────────────────────────────
-
-/// 从 DB watched_folders 中找到匹配文件路径的最长前缀文件夹
-///
-/// 例：watched_folders = ["/photos", "/photos/vacation"]
-///     path = "/photos/vacation/img.jpg" → "/photos/vacation"（最长匹配）
-fn find_folder_for_path(db: &DbPool, path: &std::path::Path) -> Option<String> {
-    let file_path = path.to_string_lossy().to_string();
-    // 统一路径分隔符（Windows 兼容）
-    let file_path_norm = file_path.replace('\\', "/");
-
-    let conn = db.get().ok()?;
-    let mut stmt = conn.prepare("SELECT path FROM watched_folders").ok()?;
-    let folders: Vec<String> = stmt
-        .query_map([], |row: &rusqlite::Row<'_>| row.get::<_, String>(0))
-        .ok()?
-        .filter_map(|r: rusqlite::Result<String>| r.ok())
-        .collect();
-
-    // 找最长匹配前缀（处理嵌套监听文件夹场景）
-    folders
-        .into_iter()
-        .filter(|folder: &String| {
-            let folder_norm = folder.replace('\\', "/");
-            file_path_norm.starts_with(&folder_norm)
-        })
-        .max_by_key(|folder: &String| folder.len())
-}
-
-// ─────────────────────────────────────────────────────────
 //  ScanStatus / AppSettings（不变）
 // ─────────────────────────────────────────────────────────
 
@@ -914,6 +691,52 @@ pub struct ScanStatus {
     pub progress: Option<serde_json::Value>,
 }
 
+/// 一次扫描的协作式取消句柄。
+///
+/// `run_scan` 在每个批次之间检查它。取消后扫描在当前批次处理完就停：已经
+/// 入库的行保留（它们是读到的文件的真实状态），没读到的部分不做任何判定。
+#[derive(Clone, Debug, Default)]
+pub struct ScanControl {
+    /// 被扫描的目录（入库用的写法）。后台对账这类不对外报告的任务留空。
+    folder: String,
+    /// 对外报告进度时用的任务 id；不对外报告的任务为空。
+    task_id: String,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl ScanControl {
+    pub fn new(folder: impl Into<String>) -> Self {
+        Self {
+            folder: folder.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_task_id(mut self, task_id: impl Into<String>) -> Self {
+        self.task_id = task_id.into();
+        self
+    }
+
+    pub fn folder(&self) -> &str {
+        &self.folder
+    }
+
+    pub fn task_id(&self) -> &str {
+        &self.task_id
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+/// 当前扫描的取消句柄所在的槽位；ScanGuard 在扫描结束时清空。
+pub type ScanControlSlot = Arc<Mutex<Option<ScanControl>>>;
+
 /// 扫描任务的独占占用权（D-02）。
 ///
 /// 扫描状态曾经是「先检查 is_scanning，释放锁，再做别的事，最后重新加锁
@@ -921,15 +744,20 @@ pub struct ScanStatus {
 /// 互相覆盖 ScanStatus 并重复写入同一批照片。
 ///
 /// 现在把「检查 + 置位」放进同一个临界区，由这个 RAII 守卫持有占用权：
-/// 守卫析构时自动复位 `is_scanning`，因此扫描正常结束、提前 return、
-/// 线程 panic 都不会让状态永久卡在「扫描中」。
+/// 守卫析构时自动复位 `is_scanning` 并撤下取消句柄，因此扫描正常结束、
+/// 提前 return、线程 panic 都不会让状态永久卡在「扫描中」。
 pub struct ScanGuard {
     status: Arc<Mutex<ScanStatus>>,
+    control: ScanControlSlot,
 }
 
 impl ScanGuard {
-    /// 原子地占用扫描槽位；已有扫描在进行时返回 `None`。
-    pub fn try_acquire(status: &Arc<Mutex<ScanStatus>>) -> Option<Self> {
+    /// 原子地占用扫描槽位并登记本次扫描的取消句柄；已有扫描在进行时返回 `None`。
+    pub fn try_acquire(
+        status: &Arc<Mutex<ScanStatus>>,
+        control: &ScanControlSlot,
+        scan: ScanControl,
+    ) -> Option<Self> {
         let mut guard = status.lock().unwrap_or_else(|p| p.into_inner());
         if guard.is_scanning {
             return None;
@@ -938,8 +766,10 @@ impl ScanGuard {
             is_scanning: true,
             ..ScanStatus::default()
         };
+        *control.lock().unwrap_or_else(|p| p.into_inner()) = Some(scan);
         Some(Self {
             status: Arc::clone(status),
+            control: Arc::clone(control),
         })
     }
 
@@ -953,6 +783,7 @@ impl Drop for ScanGuard {
     fn drop(&mut self) {
         let mut guard = self.status.lock().unwrap_or_else(|p| p.into_inner());
         guard.is_scanning = false;
+        *self.control.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 }
 
@@ -1031,5 +862,54 @@ impl Default for AppSettings {
             ocr_enabled: false,
             ocr_max_image_side: 2048,
         }
+    }
+}
+
+/// 用 `bytes` 替换 `path` 的内容：先写同目录下的 `temporary`，落盘后再改名过去。
+///
+/// 以前设置是直接往 `settings.json` 里写的：写到一半崩溃或者磁盘满，会留下一个截断
+/// 的 JSON，下次启动解析失败就静默回退成默认设置。同一个卷上的改名是原子的，旧文件
+/// 要么原样留着，要么被完整的新文件换掉。失败时临时文件留着（下次覆盖），旧文件不受
+/// 影响。
+fn replace_file(
+    temporary: &std::path::Path,
+    path: &std::path::Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    let mut file = std::fs::File::create(temporary)?;
+    std::io::Write::write_all(&mut file, bytes)?;
+    // 内容先落盘再改名：否则掉电之后可能名字换过去了，内容还是旧的。
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(temporary, path)
+}
+
+#[cfg(test)]
+mod settings_file_tests {
+    use super::replace_file;
+
+    /// 旧文件被完整的新内容换掉，上次留下的临时文件被复用，最后不留临时文件。
+    #[test]
+    fn a_file_is_replaced_whole_and_no_temporary_file_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let temporary = dir.path().join("settings.json.tmp");
+        std::fs::write(&path, b"{\"old\": true}").unwrap();
+        std::fs::write(&temporary, b"{\"half").unwrap();
+
+        replace_file(&temporary, &path, b"{\"new\": false}").unwrap();
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"new\": false}");
+        assert!(!temporary.exists());
+    }
+
+    /// 目录不存在时返回错误，不创建任何文件。
+    #[test]
+    fn a_missing_directory_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nope");
+
+        assert!(replace_file(&missing.join("a.tmp"), &missing.join("a.json"), b"x").is_err());
+        assert!(!missing.exists());
     }
 }

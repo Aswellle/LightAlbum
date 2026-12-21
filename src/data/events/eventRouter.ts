@@ -167,6 +167,9 @@ export class EventRouter {
     added: string[]
     modified: string[]
     removed: string[]
+    addedCount?: number
+    modifiedCount?: number
+    removedCount?: number
   }): boolean {
     // Rust 侧 library:changed 的 added/modified/removed 是**文件路径**，
     // 不是 photo ID。
@@ -176,12 +179,24 @@ export class EventRouter {
     //   1. 先把路径解析成 photo_id（一次批量 IPC）；
     //   2. 对已知实体做局部更新，只让当前挂载视图按需重取首页。
     // 事件在 200ms 窗口内合并，连续的文件变化只触发一次解析。
-    const { added, modified, removed } = payload
-    if (added.length === 0 && modified.length === 0 && removed.length === 0) {
+    //
+    // 变化很多（首次导入大量照片）时 Rust 侧只带前一部分路径，真实数量在
+    // `*Count` 里；没有这些字段的旧事件按数组长度算。
+    const counts = {
+      addedCount: payload.addedCount ?? payload.added.length,
+      modifiedCount: payload.modifiedCount ?? payload.modified.length,
+      removedCount: payload.removedCount ?? payload.removed.length,
+    }
+    if (counts.addedCount === 0 && counts.modifiedCount === 0 && counts.removedCount === 0) {
       return true
     }
 
-    this.queueLibraryChange({ added, modified, removed })
+    this.queueLibraryChange({
+      added: payload.added,
+      modified: payload.modified,
+      removed: payload.removed,
+      ...counts,
+    })
     return true
   }
 
@@ -190,6 +205,9 @@ export class EventRouter {
     added: Set<string>
     modified: Set<string>
     removed: Set<string>
+    addedCount: number
+    modifiedCount: number
+    removedCount: number
   } | null = null
   private changeTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -198,13 +216,27 @@ export class EventRouter {
     added: string[]
     modified: string[]
     removed: string[]
+    addedCount: number
+    modifiedCount: number
+    removedCount: number
   }): void {
     if (!this.pendingChange) {
-      this.pendingChange = { added: new Set(), modified: new Set(), removed: new Set() }
+      this.pendingChange = {
+        added: new Set(),
+        modified: new Set(),
+        removed: new Set(),
+        addedCount: 0,
+        modifiedCount: 0,
+        removedCount: 0,
+      }
     }
-    for (const p of payload.added) this.pendingChange.added.add(p)
-    for (const p of payload.modified) this.pendingChange.modified.add(p)
-    for (const p of payload.removed) this.pendingChange.removed.add(p)
+    const pending = this.pendingChange
+    for (const p of payload.added) pending.added.add(p)
+    for (const p of payload.modified) pending.modified.add(p)
+    for (const p of payload.removed) pending.removed.add(p)
+    pending.addedCount += payload.addedCount
+    pending.modifiedCount += payload.modifiedCount
+    pending.removedCount += payload.removedCount
 
     if (this.changeTimer) return
     this.changeTimer = setTimeout(() => {
@@ -220,11 +252,19 @@ export class EventRouter {
     added: Set<string>
     modified: Set<string>
     removed: Set<string>
+    addedCount: number
+    modifiedCount: number
+    removedCount: number
   }): Promise<void> {
     const allPaths = [...new Set([...batch.added, ...batch.modified, ...batch.removed])]
 
     // 事件量过大时逐个解析不再划算，直接走整表刷新（保留原有兜底）。
-    if (allPaths.length > 2000) {
+    // 某一类的数量大于手里的路径数，说明明细被截断过，同样不能做局部更新。
+    const truncated =
+      batch.addedCount > batch.added.size ||
+      batch.modifiedCount > batch.modified.size ||
+      batch.removedCount > batch.removed.size
+    if (allPaths.length > 2000 || truncated) {
       this.invalidateAllPhotoViews('active')
       return
     }

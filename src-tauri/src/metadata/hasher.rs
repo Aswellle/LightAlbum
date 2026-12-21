@@ -16,17 +16,21 @@ use std::io::Read;
 use std::path::Path;
 use xxhash_rust::xxh64::Xxh64;
 
-/// 分块读取文件并计算 xxHash64 指纹
+/// 打开文件并计算 xxHash64 指纹。已经打开的句柄用 [`hash_reader`]。
+pub fn hash_file(path: &Path) -> Result<String> {
+    hash_reader(std::fs::File::open(path)?)
+}
+
+/// 分块读取并计算 xxHash64 指纹
 ///
 /// 使用 64 KB 分块读取，避免将大型 RAW 文件（可能超过 50MB）全部载入内存。
 /// 返回 16 位小写十六进制字符串（如 "a3f7c8d91e2b4a5f"）。
-pub fn hash_file(path: &Path) -> Result<String> {
-    let mut file = std::fs::File::open(path)?;
+pub fn hash_reader(mut reader: impl Read) -> Result<String> {
     let mut hasher = Xxh64::new(0);
     let mut buf = [0u8; 65536]; // 64 KB
 
     loop {
-        let n = file.read(&mut buf)?;
+        let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
         }

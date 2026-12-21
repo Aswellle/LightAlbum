@@ -169,9 +169,7 @@ pub async fn settings_update(
         let cache = std::sync::Arc::clone(&state.cache);
         // 驱逐会删除磁盘文件，放到阻塞线程执行，避免卡住 IPC。
         let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(mut cache) = cache.lock() {
-                cache.set_max_bytes(bytes);
-            }
+            crate::thumbnail::cache::set_max_bytes(&cache, bytes);
         })
         .await;
     }
@@ -281,9 +279,7 @@ pub async fn storage_clear_thumbnails(
         let outcome = remove_thumbnail_files(&thumb_dir);
         // 重建内存缓存索引（清空 LRU 并清零 used_bytes）——即使删除部分失败
         // 也要重建，否则内存里的 used_bytes 与实际磁盘永久不一致。
-        if let Ok(mut c) = cache.lock() {
-            c.rebuild_usage();
-        }
+        crate::thumbnail::cache::rebuild_usage(&cache);
         if outcome.failed > 0 {
             return Err(AppError::Other(format!(
                 "Failed to delete {} thumbnail file(s) (deleted {})",

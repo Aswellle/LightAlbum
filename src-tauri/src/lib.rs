@@ -24,6 +24,8 @@ pub mod commands;
 pub mod db;
 pub mod error;
 pub mod folder_grant;
+pub mod log_bridge;
+pub mod mem_budget;
 pub mod metadata;
 pub mod ocr;
 pub mod photo_asset;
@@ -43,6 +45,9 @@ pub fn run() {
                 .unwrap_or_else(|_| "light_album=info,warn".into()),
         )
         .init();
+    // 只接了 log 的依赖库（notify 等）报的错也进 tracing：notify 在 Windows 上通知缓冲
+    // 区溢出之后会悄悄注销那一个监听，只写一条 log::error!。
+    log_bridge::install();
 
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
@@ -59,6 +64,7 @@ pub fn run() {
             // ── 扫描 ──────────────────────────────────────
             commands::scan::import_pick_folder,
             commands::scan::import_scan,
+            commands::scan::import_scan_cancel,
             commands::scan::import_scan_status,
             commands::scan::folders_list,
             commands::scan::folders_remove,
@@ -151,6 +157,8 @@ pub fn run() {
                     .unwrap()
                     .set_resource_dir(resource_dir);
             }
+            // sidecar 空闲回收：空闲超过 30 秒就结束它，不等下一次请求。
+            thumbnail::sidecar::spawn_reaper(std::sync::Arc::clone(&state_arc.sidecar));
 
             let startup_settings = state_arc.load_settings();
 
@@ -174,10 +182,7 @@ pub fn run() {
 
             {
                 let cache = std::sync::Arc::clone(&state_arc.cache);
-                std::thread::spawn(move || {
-                    let mut c = cache.lock().unwrap();
-                    c.rebuild_usage();
-                });
+                std::thread::spawn(move || thumbnail::cache::rebuild_usage(&cache));
             }
 
             if startup_settings.thumbnail_backfill_on_startup {
@@ -188,7 +193,8 @@ pub fn run() {
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_secs(2));
                     if let Some(ref p) = pipeline {
-                        thumbnail::pipeline::enqueue_pending_all(p, &db);
+                        // 按页把整个图库里还没有缩略图的照片喂给后台队列。
+                        p.start_backfill(&db);
                     }
                 });
             }
@@ -225,6 +231,20 @@ pub fn run() {
             tracing::info!("LightAlbum started. Data: {}", state_arc.data_dir.display());
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("Error while running LightAlbum");
+        .build(tauri::generate_context!())
+        .expect("Error while building LightAlbum")
+        .run(|app_handle, event| {
+            // 退出时把后台任务收住：正在进行的扫描在当前批次之后停下，
+            // watcher 停止监听（丢弃后通道关闭，消费线程自行退出），缩略图
+            // worker 与后台补全线程结束循环。
+            if let tauri::RunEvent::Exit = event {
+                let state = app_handle.state::<AppState>();
+                state.cancel_scan(None);
+                state.stop_watcher();
+                let pipeline = state.pipeline.lock().unwrap().clone();
+                if let Some(pipeline) = pipeline {
+                    pipeline.stop();
+                }
+            }
+        });
 }

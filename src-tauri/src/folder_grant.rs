@@ -125,6 +125,31 @@ pub fn canonicalize_folder(path: &Path) -> Result<PathBuf> {
         .map_err(|e| AppError::InvalidArgument(format!("Cannot resolve {}: {e}", path.display())))
 }
 
+/// 没有有效凭证时的拒绝理由。
+const NOT_PICKED: &str = "Folder was not selected through the native picker";
+
+/// 导入一个**尚未在图库里**的文件夹之前的校验，返回通过校验的规范化路径。
+///
+/// 凭证是用户选目录时针对当时规范化得到的路径签发的。从选目录到真正开始
+/// 导入之间，这个位置可能已经被换成指向别处的链接，所以这里重新规范化一次
+/// 再比对：解析结果必须与凭证绑定的路径相同。扫描、登记监听、写入
+/// `watched_folders` 都用返回的这个路径。
+///
+/// 没有凭证、凭证过期或不匹配，一律拒绝；凭证无论成败都作废（一次性）。
+pub fn authorize_new_folder(
+    grants: &FolderGrants,
+    folder: &Path,
+    token: Option<&str>,
+) -> Result<PathBuf> {
+    let token = token.ok_or_else(|| AppError::InvalidArgument(NOT_PICKED.into()))?;
+    let canonical = canonicalize_folder(folder)?;
+    if grants.consume(token, &canonical) {
+        Ok(canonical)
+    } else {
+        Err(AppError::InvalidArgument(NOT_PICKED.into()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,5 +191,57 @@ mod tests {
         std::fs::write(&file, b"x").unwrap();
         assert!(canonicalize_folder(&file).is_err());
         assert!(canonicalize_folder(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn new_folder_needs_its_own_valid_token() {
+        let grants = FolderGrants::new();
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let canonical = std::fs::canonicalize(dir.path()).unwrap();
+
+        // 没有凭证：拒绝。
+        assert!(authorize_new_folder(&grants, dir.path(), None).is_err());
+
+        // 凭证对应的就是这个目录：通过，并给出规范化路径。
+        let token = grants.issue(&canonical);
+        assert_eq!(
+            authorize_new_folder(&grants, dir.path(), Some(&token)).unwrap(),
+            canonical
+        );
+        // 凭证已经用过：再次导入同一个目录也要重新选。
+        assert!(authorize_new_folder(&grants, dir.path(), Some(&token)).is_err());
+
+        // 凭证对应别的目录，或者这个目录下面的子目录：拒绝。
+        let token = grants.issue(other.path());
+        assert!(authorize_new_folder(&grants, dir.path(), Some(&token)).is_err());
+        let inner = dir.path().join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        let token = grants.issue(&canonical);
+        assert!(authorize_new_folder(&grants, &inner, Some(&token)).is_err());
+
+        // 位置已经不存在：规范化失败，同样拒绝。
+        let token = grants.issue(&canonical);
+        assert!(authorize_new_folder(&grants, &dir.path().join("gone"), Some(&token)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_retargeted_after_picking_is_rejected() {
+        let grants = FolderGrants::new();
+        let base = tempfile::tempdir().unwrap();
+        let picked = base.path().join("picked");
+        let elsewhere = base.path().join("elsewhere");
+        std::fs::create_dir(&picked).unwrap();
+        std::fs::create_dir(&elsewhere).unwrap();
+
+        // 用户选中的是 picked，凭证绑定它当时的规范化路径。
+        let token = grants.issue(&std::fs::canonicalize(&picked).unwrap());
+        // 选完之后这个位置被换成指向别处的链接。
+        std::fs::remove_dir(&picked).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &picked).unwrap();
+
+        // 凭证绑定的是原来的目录，不是链接指向的别处：拒绝。
+        assert!(authorize_new_folder(&grants, &picked, Some(&token)).is_err());
     }
 }

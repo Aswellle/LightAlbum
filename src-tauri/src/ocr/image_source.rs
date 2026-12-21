@@ -33,14 +33,16 @@ pub fn load_ocr_image(
         .to_ascii_lowercase();
     let max_side = max_side.clamp(512, 8192);
 
-    let img: DynamicImage = if SIDECAR_FORMATS.contains(&ext.as_str()) {
-        decode_via_sidecar(path, max_side, sidecar)?
-    } else if RAW_FORMATS.contains(&ext.as_str()) {
-        raw_preview::extract_preview(path)?
-    } else {
-        encoder::open_image(path)?
-    };
-
+    if SIDECAR_FORMATS.contains(&ext.as_str()) {
+        let img = decode_via_sidecar(path, max_side, sidecar)?;
+        return Ok(limit_and_rgb(img, max_side));
+    }
+    if RAW_FORMATS.contains(&ext.as_str()) {
+        let img = raw_preview::extract_preview(path)?;
+        return Ok(limit_and_rgb(img, max_side));
+    }
+    // 常规格式：内存许可跟着位图走，缩小之后才放开（见 encoder::open_image）。
+    let (img, _permit) = encoder::open_image(path)?;
     Ok(limit_and_rgb(img, max_side))
 }
 

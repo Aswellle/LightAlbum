@@ -6,8 +6,10 @@ version     = "0.7.3"
 description = "LightAlbum - Local Photo Manager"
 authors     = []
 edition     = "2021"
-# tauri-plugin-updater / tauri-plugin-process 2.14.x / 2.4.x require Rust 1.90.
-rust-version = "1.90"
+# `AtomicUsize::try_update`（取代已弃用的 `fetch_update`）从 Rust 1.99 起才有；
+# 在此之前 tauri-plugin-updater / tauri-plugin-process 2.14.x / 2.4.x 要求 1.90。
+# 与 CI 使用的工具链保持一致，见仓库根目录的 rust-toolchain.toml。
+rust-version = "1.99"
 
 [lib]
 name       = "light_album_lib"
@@ -76,7 +78,6 @@ xxhash-rust = { version = "0.8", features = ["xxh64"] }
 
 # 并发
 rayon              = "1.9"    # 线程池（缩略图生成）
-crossbeam-queue    = "0.3"    # 无锁队列
 crossbeam-channel  = "0.5"    # 跨线程通信
 
 # 工具
@@ -94,6 +95,8 @@ anyhow    = "1"
 # 日志
 tracing            = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# notify 等依赖库用的是 log，由 src/log_bridge.rs 转给 tracing
+tracing-log        = "0.2"
 
 # 密码哈希（私密相册）
 bcrypt = "0.19"
@@ -117,6 +120,36 @@ harness = false
 name    = "thumbnail_latency"
 path = "../tests/bench/thumbnail_latency.rs"
 harness = false
+
+# 真实文件集上的导入 / 缩略图 / watcher 基准（每个模式一次调用，见 --help）
+[[bench]]
+name    = "import_bench"
+path = "../tests/bench/import_bench/main.rs"
+harness = false
+
+# 内存许可读物理内存总量；文件监听的看护线程用内核的变化通知
+# （src/mem_budget.rs、src/scanner/supervisor.rs）
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# import_bench 的进程资源计数（CPU 时间 / 峰值 RSS / 读写字节）
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+] }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]

@@ -1,0 +1,6 @@
+[toolchain]
+# 与 CI（dtolnay/rust-toolchain@v1 的 `stable`）使用同一个通道，这样“本地通过、CI 失败”
+# 不会再因为编译器版本不同而出现。标准库在 1.99 把 `AtomicUsize::fetch_update` 改名为
+# `try_update`，旧版编译器不认识新名字；`src-tauri/Cargo.toml` 的 `rust-version` 是 1.99。
+channel = "stable"
+profile = "minimal"

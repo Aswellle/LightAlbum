@@ -27,6 +27,9 @@ pub struct DiffResult {
     pub to_add: Vec<FileEntry>,
     /// 需要更新 DB 记录的文件（元数据变更）
     pub to_update: Vec<FileEntry>,
+    /// `to_update` 里之前被标记为缺失、这次文件又出现了的路径（是 `to_update` 的子集）。
+    /// 这些行在图库里本来不可见：无论内容是否变化，恢复后都要作为“新增”通知前端。
+    pub reappeared: Vec<String>,
 }
 
 /// 将一批文件与 DB 中的记录进行比对
@@ -58,7 +61,7 @@ pub fn diff_batch(conn: &Connection, entries: &[FileEntry]) -> Result<DiffResult
         .join(", ");
 
     let sql = format!(
-        "SELECT file_path, file_size, modified_at, is_deleted, deleted_at \
+        "SELECT file_path, file_size, modified_at, is_deleted, deleted_at, file_hash \
          FROM photos \
          WHERE file_path IN ({placeholders})" // 注意：不加 is_deleted = 0，即使已软删除的文件也要检测到
                                               // 若文件重新出现（用户移回），应能重新激活
@@ -66,8 +69,8 @@ pub fn diff_batch(conn: &Connection, entries: &[FileEntry]) -> Result<DiffResult
 
     let mut stmt = conn.prepare(&sql)?;
 
-    // file_path → (db_size, db_modified, is_deleted, deleted_at)
-    let mut existing: HashMap<String, (i64, String, bool, Option<String>)> = HashMap::new();
+    // file_path → (db_size, db_modified, is_deleted, deleted_at, db_hash)
+    let mut existing: HashMap<String, (i64, String, bool, Option<String>, String)> = HashMap::new();
 
     let rows = stmt.query_map(rusqlite::params_from_iter(paths.iter()), |row| {
         Ok((
@@ -76,12 +79,13 @@ pub fn diff_batch(conn: &Connection, entries: &[FileEntry]) -> Result<DiffResult
             row.get::<_, String>(2)?,
             row.get::<_, bool>(3)?,
             row.get::<_, Option<String>>(4)?,
+            row.get::<_, String>(5)?,
         ))
     })?;
 
     for row in rows {
-        let (path, size, modified, is_deleted, deleted_at) = row?;
-        existing.insert(path, (size, modified, is_deleted, deleted_at));
+        let (path, size, modified, is_deleted, deleted_at, hash) = row?;
+        existing.insert(path, (size, modified, is_deleted, deleted_at, hash));
     }
 
     // ── 差异判断 ──
@@ -95,7 +99,7 @@ pub fn diff_batch(conn: &Connection, entries: &[FileEntry]) -> Result<DiffResult
                 // 新文件
                 result.to_add.push((*entry).clone());
             }
-            Some((db_size, db_modified, is_deleted, deleted_at)) => {
+            Some((db_size, db_modified, is_deleted, deleted_at, db_hash)) => {
                 // 文件存在，判断是否有变化
                 let size_changed = *db_size != entry.file_size as i64;
                 // 时间比较：截取到秒（DB 存储精度为秒）
@@ -104,9 +108,15 @@ pub fn diff_batch(conn: &Connection, entries: &[FileEntry]) -> Result<DiffResult
                 // 在文件重新出现时必须重新激活；用户主动删除（deleted_at
                 // 非 NULL）的行保持删除状态，不能被扫描复活。
                 let reappeared = *is_deleted && deleted_at.is_none();
+                // 没有哈希的可见行要再读一次：空哈希的行生成不了缩略图。只比较
+                // stat 的话它永远不会再被读到——stat 早就和磁盘一致了。
+                let needs_hash = db_hash.is_empty() && !(*is_deleted && deleted_at.is_some());
 
-                if size_changed || time_changed || reappeared {
+                if size_changed || time_changed || reappeared || needs_hash {
                     result.to_update.push((*entry).clone());
+                    if reappeared {
+                        result.reappeared.push((*path_str).to_string());
+                    }
                 }
                 // 否则：文件未变，跳过
             }
@@ -116,128 +126,134 @@ pub fn diff_batch(conn: &Connection, entries: &[FileEntry]) -> Result<DiffResult
     Ok(result)
 }
 
-/// 判断 `candidate` 是否位于 `root` 目录之下（含 root 自身）。
+/// 缺失检测每页读取的行数。内存里同时只有这一页，不随图库规模增长。
+pub const MISSING_PAGE: u32 = 2000;
+
+/// 分页遍历某个目录之下当前可见的行（`is_deleted = 0`），按 file_path 升序。
 ///
-/// 用路径组件比较，而不是字符串前缀：
-///   - `/Photos/A` 不能匹配 `/Photos/AB`（字符串前缀会误判）；
-///   - Windows 上反斜杠与正斜杠混用、大小写差异都由 `Path` 组件比较消化；
-///   - 末尾分隔符（`/Photos/`）不会产生空组件。
-fn path_is_within(candidate: &std::path::Path, root: &std::path::Path) -> bool {
-    let mut cand = candidate.components();
-    for part in root.components() {
-        match cand.next() {
-            Some(c) if path_component_eq(c, part) => {}
-            _ => return false,
+/// 行按 `file_path` 的唯一索引做范围扫描：以 `{root}{sep}` 开头的全部路径。
+/// D-01：`folder_path` 存的是扫描根目录，嵌套子目录里的照片行也是这个值，
+/// 先后以不同目录为根导入过的行 `folder_path` 各不相同——所以不按 `folder_path`
+/// 找，而是直接按文件路径的范围找，嵌套子目录和两种导入顺序都覆盖到；
+/// 带分隔符的前缀也保证 `/Photos/A` 不会把 `/Photos/AB` 下的行算进来。
+///
+/// 以前这里先把候选行全部收进一个 Vec，再持着数据库连接逐个 `exists()`：
+/// 十万行时内存和连接占用都随图库规模增长。现在一次只取一页，调用方在
+/// 两页之间释放连接去核对磁盘（见 [`gone_from_disk`]）。
+pub struct MissingScan {
+    lower: String,
+    upper: String,
+    after: Option<String>,
+    done: bool,
+}
+
+impl MissingScan {
+    /// `root` 之下可见的行。`root` 为空时不会产出任何行。
+    pub fn new(root: &std::path::Path) -> Self {
+        let bounds = descendant_prefix(root)
+            .and_then(|prefix| prefix_upper_bound(&prefix).map(|upper| (prefix, upper)));
+        let (lower, upper) = bounds.unwrap_or_default();
+        Self {
+            done: lower.is_empty(),
+            lower,
+            upper,
+            after: None,
         }
     }
-    true
-}
 
-/// Windows 的路径比较大小写不敏感；其它平台按字节比较。
-fn path_component_eq(a: std::path::Component<'_>, b: std::path::Component<'_>) -> bool {
-    let a = a.as_os_str().to_string_lossy();
-    let b = b.as_os_str().to_string_lossy();
-    if cfg!(windows) {
-        a.eq_ignore_ascii_case(&b)
-    } else {
-        a == b
-    }
-}
-
-/// 检测某文件夹（含全部后代目录）下 DB 中记录的文件，哪些已不存在于磁盘。
-///
-/// D-01：`folder_path` 存的是**扫描根目录**，嵌套子目录里的照片行也是这个值
-/// （见 scan.rs 的 `folder_path: path.clone()`）。因此不能只按 `folder_path = ?`
-/// 精确匹配——那样父目录重扫时永远看不到子目录的照片，这些记录会一直挂在
-/// 图库里，磁盘上已经不存在的文件也永远不会被标记。
-///
-/// 这里改为先按 `folder_path` 粗筛（走索引），再用路径组件比较确认该行确实
-/// 在本次扫描根之下，避免把兄弟目录的照片算进来。
-///
-/// 只返回 `is_deleted = 0` 的行：已经进入回收站的记录不参与缺失判定。
-pub fn find_missing(conn: &Connection, folder_path: &str) -> Result<Vec<String>> {
-    let root = std::path::Path::new(folder_path);
-    let mut missing = Vec::new();
-
-    // 候选行的 folder_path 一定是本次扫描根 path 的「祖先、自身或后代」：
-    //   - 自身：照片由本次扫描根索引；
-    //   - 祖先：先导入 /Photos，之后又把 /Photos/2025 单独加为图库并扫描，
-    //           这些行的 folder_path 仍是 /Photos（file_path 唯一，不会重复插入）；
-    //   - 后代：反过来先导入 /Photos/2025，再导入父目录 /Photos 扫描。
-    // 三种情况都必须被识别，否则父目录重扫会漏掉子目录照片（D-01）。
-    let ancestors = ancestor_paths(root);
-    let mut candidates: Vec<(String, String)> = Vec::new();
-
-    // 1) 祖先 + 自身：数量等于路径深度，走 idx_photos_folder。
-    if !ancestors.is_empty() {
-        let placeholders = (1..=ancestors.len())
-            .map(|i| format!("?{i}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!(
+    /// 下一页 `(id, file_path)`，最多 [`MISSING_PAGE`] 行；读完后返回空 Vec。
+    pub fn page(&mut self, conn: &Connection) -> Result<Vec<(String, String)>> {
+        if self.done {
+            return Ok(Vec::new());
+        }
+        let mut sql = String::from(
             "SELECT id, file_path FROM photos \
-             WHERE is_deleted = 0 AND folder_path IN ({placeholders})"
+             WHERE is_deleted = 0 AND file_path >= ?1 AND file_path < ?2",
         );
+        if self.after.is_some() {
+            sql.push_str(" AND file_path > ?3");
+        }
+        sql.push_str(" ORDER BY file_path LIMIT ");
+        sql.push_str(&MISSING_PAGE.to_string());
+
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(ancestors.iter()), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        for row in rows {
-            candidates.push(row?);
+        let row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(String, String)> {
+            Ok((row.get(0)?, row.get(1)?))
+        };
+        let rows: Vec<(String, String)> = match &self.after {
+            Some(after) => stmt
+                .query_map(rusqlite::params![self.lower, self.upper, after], row)?
+                .collect::<rusqlite::Result<_>>()?,
+            None => stmt
+                .query_map(rusqlite::params![self.lower, self.upper], row)?
+                .collect::<rusqlite::Result<_>>()?,
+        };
+        self.done = rows.len() < MISSING_PAGE as usize;
+        if let Some((_, last)) = rows.last() {
+            self.after = Some(last.clone());
         }
+        Ok(rows)
     }
+}
 
-    // 2) 后代扫描根：`folder_path` 以 `{root}{sep}` 开头。用 TEXT 范围比较
-    //    （BINARY collation，可走索引）而不是 LIKE，避免 NOCASE 让索引失效。
-    let prefix = descendant_prefix(root);
-    if let Some(prefix) = prefix {
-        if let Some(upper) = prefix_upper_bound(&prefix) {
-            let mut stmt = conn.prepare(
-                "SELECT id, file_path FROM photos \
-                 WHERE is_deleted = 0 AND folder_path >= ?1 AND folder_path < ?2",
-            )?;
-            let rows = stmt.query_map(rusqlite::params![prefix, upper], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
-            for row in rows {
-                candidates.push(row?);
-            }
-        }
-    }
-
-    // 组件级校验：`/Photos/A` 不能匹配 `/Photos/AB`，兄弟目录不能被算进来。
-    let mut seen = std::collections::HashSet::new();
-    for (id, file_path) in candidates {
+/// 一页行里磁盘上确实已经不存在的那些。
+///
+/// `skip_beneath` 是这次扫描没能读取的位置（权限、卷离线）：它们下面的行
+/// 不参与判定。文件很可能还在，只是这次没看到；把它们标成缺失，一次目录
+/// 权限变化就会让一整个目录的照片从图库里消失。
+///
+/// 只有“没有这个文件”才算消失；读不出状态（权限、卷不可达）的行保持原样。
+pub fn gone_from_disk(
+    page: Vec<(String, String)>,
+    skip_beneath: &[std::path::PathBuf],
+) -> Vec<(String, String)> {
+    let mut gone = Vec::new();
+    for (id, file_path) in page {
         let path = std::path::Path::new(&file_path);
-        if !path_is_within(path, root) {
+        if skip_beneath
+            .iter()
+            .any(|unreadable| path.starts_with(unreadable))
+        {
             continue;
         }
-        if !seen.insert(id.clone()) {
-            continue;
-        }
-        if !path.exists() {
+        if crate::scanner::settle::is_gone(path) {
             tracing::debug!("File missing from disk: {file_path}");
-            missing.push(id);
+            gone.push((id, file_path));
         }
     }
-
-    Ok(missing)
+    gone
 }
 
-/// `root` 自身及其所有祖先目录的字符串形式（用于 `folder_path IN (...)`）。
-fn ancestor_paths(root: &std::path::Path) -> Vec<String> {
-    let mut out = Vec::new();
-    for ancestor in root.ancestors() {
-        // 空路径（相对路径耗尽组件后）没有意义。
-        if ancestor.as_os_str().is_empty() {
-            continue;
+/// 检测某文件夹（含全部后代目录）下 DB 中记录的文件，哪些已不存在于磁盘，
+/// 一次返回全部 id。
+///
+/// 生产路径用 [`MissingScan`] + [`gone_from_disk`] 分页处理（见
+/// `commands::scan::run_scan`）；这个封装给需要一次性拿到结果的调用方和
+/// 基准使用，会一直持有传入的连接。
+///
+/// `skip_beneath` 的含义见 [`gone_from_disk`]。只返回 `is_deleted = 0` 的行：
+/// 已经进入回收站的记录不参与缺失判定。
+pub fn find_missing(
+    conn: &Connection,
+    folder_path: &str,
+    skip_beneath: &[std::path::PathBuf],
+) -> Result<Vec<String>> {
+    let mut scan = MissingScan::new(std::path::Path::new(folder_path));
+    let mut missing = Vec::new();
+    loop {
+        let page = scan.page(conn)?;
+        if page.is_empty() {
+            return Ok(missing);
         }
-        out.push(ancestor.to_string_lossy().to_string());
+        missing.extend(
+            gone_from_disk(page, skip_beneath)
+                .into_iter()
+                .map(|(id, _)| id),
+        );
     }
-    out
 }
 
-/// 后代目录的字符串前缀：`/Photos` → `/Photos/`。
+/// 目录之下路径的公共前缀：`/Photos` → `/Photos/`。
 fn descendant_prefix(root: &std::path::Path) -> Option<String> {
     let text = root.to_string_lossy();
     if text.is_empty() {
@@ -251,8 +267,8 @@ fn descendant_prefix(root: &std::path::Path) -> Option<String> {
     }
 }
 
-/// 前缀的上界：把最后一个字节 +1，得到 `folder_path < upper` 的范围终点。
-/// 字节为 0xFF 时无法递增，返回 None（此时跳过该范围查询）。
+/// 前缀的上界：把最后一个字节 +1，得到 `file_path < upper` 的范围终点。
+/// 字节为 0xFF 时无法递增，返回 None（此时没有可用的范围）。
 fn prefix_upper_bound(prefix: &str) -> Option<String> {
     let mut bytes = prefix.as_bytes().to_vec();
     let last = bytes.pop()?;
@@ -334,6 +350,11 @@ mod tests {
         }
     }
 
+    /// 测试里的路径用 `/` 写；`file_path` 入库时是原生分隔符，范围比较之前先统一。
+    fn native(text: &str) -> String {
+        text.replace('/', std::path::MAIN_SEPARATOR_STR)
+    }
+
     #[test]
     fn reappeared_missing_file_is_scheduled_for_update() {
         let dir = tempfile::tempdir().unwrap();
@@ -375,5 +396,143 @@ mod tests {
             diff.to_update[0].path,
             PathBuf::from("/photos/reappear.jpg")
         );
+        // 恢复可见的行要单独标出来：对前端它是“新增”，不是“修改”。
+        assert_eq!(diff.reappeared, ["/photos/reappear.jpg"]);
+    }
+
+    #[test]
+    fn a_visible_row_without_a_hash_is_scheduled_for_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("test.db");
+        let conn = Connection::open(&db).unwrap();
+        schema::run_migrations(&conn, &db).unwrap();
+        insert_batch(
+            &conn,
+            &[
+                photo("/photos/no-hash.jpg", "2024-01-01T00:00:00Z"),
+                photo("/photos/has-hash.jpg", "2024-01-01T00:00:00Z"),
+                photo("/photos/trashed.jpg", "2024-01-01T00:00:00Z"),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE photos SET file_hash = ''              WHERE file_path IN ('/photos/no-hash.jpg', '/photos/trashed.jpg')",
+            [],
+        )
+        .unwrap();
+        let trashed: String = conn
+            .query_row(
+                "SELECT id FROM photos WHERE file_path = '/photos/trashed.jpg'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        soft_delete(&conn, &[trashed]).unwrap();
+
+        let diff = diff_batch(
+            &conn,
+            &[
+                entry("/photos/no-hash.jpg"),
+                entry("/photos/has-hash.jpg"),
+                entry("/photos/trashed.jpg"),
+            ],
+        )
+        .unwrap();
+
+        // stat 与磁盘一致、但没有哈希的可见行要再读一次；有哈希的不动，用户删掉的不碰。
+        assert_eq!(diff.to_update.len(), 1);
+        assert_eq!(diff.to_update[0].path, PathBuf::from("/photos/no-hash.jpg"));
+        assert!(diff.reappeared.is_empty());
+    }
+
+    #[test]
+    fn rows_beneath_an_unreadable_directory_are_not_reported_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("test.db");
+        let conn = Connection::open(&db).unwrap();
+        schema::run_migrations(&conn, &db).unwrap();
+        let (root, locked) = (native("/photos"), native("/photos/locked"));
+        insert_batch(
+            &conn,
+            &[
+                photo(&native("/photos/locked/a.jpg"), "2024-01-01T00:00:00Z"),
+                photo(&native("/photos/open/b.jpg"), "2024-01-01T00:00:00Z"),
+            ],
+        )
+        .unwrap();
+
+        // 两个文件都不在磁盘上：全部读得到时两个都算缺失。
+        assert_eq!(find_missing(&conn, &root, &[]).unwrap().len(), 2);
+
+        // locked 这次读不到：它下面的行保持原样，只有 open 的行被报告。
+        let partial = find_missing(&conn, &root, &[PathBuf::from(&locked)]).unwrap();
+        assert_eq!(partial.len(), 1);
+        let reported: String = conn
+            .query_row(
+                "SELECT file_path FROM photos WHERE id = ?1",
+                [&partial[0]],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(reported, native("/photos/open/b.jpg"));
+
+        // 扫描根本身读不到（卷离线、根目录权限）：等于什么都没看到。
+        assert!(find_missing(&conn, &root, &[PathBuf::from(&root)])
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn missing_scan_pages_through_nested_rows_without_repeats() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("test.db");
+        let conn = Connection::open(&db).unwrap();
+        schema::run_migrations(&conn, &db).unwrap();
+
+        // 嵌套子目录里的行 folder_path 仍是扫描根（D-01）；兄弟目录的行不能被算进来。
+        let rows: Vec<NewPhoto> = (0..MISSING_PAGE as usize + 3)
+            .map(|i| {
+                photo(
+                    &native(&format!("/photos/sub/dir-{}/p-{i}.jpg", i % 7)),
+                    "2024-01-01T00:00:00Z",
+                )
+            })
+            .collect();
+        insert_batch(&conn, &rows).unwrap();
+        insert_batch(
+            &conn,
+            &[photo(
+                &native("/photos-backup/other.jpg"),
+                "2024-01-01T00:00:00Z",
+            )],
+        )
+        .unwrap();
+
+        let root = native("/photos");
+        let mut scan = MissingScan::new(std::path::Path::new(&root));
+        let mut seen: Vec<String> = Vec::new();
+        let mut pages = 0;
+        loop {
+            let page = scan.page(&conn).unwrap();
+            if page.is_empty() {
+                break;
+            }
+            pages += 1;
+            assert!(page.len() as u32 <= MISSING_PAGE);
+            seen.extend(page.into_iter().map(|(_, path)| path));
+        }
+
+        // 跨过分页边界：正好两页，每行只出现一次，顺序即查询顺序。
+        assert_eq!(pages, 2);
+        assert_eq!(seen.len(), MISSING_PAGE as usize + 3);
+        let mut sorted = seen.clone();
+        sorted.sort();
+        assert_eq!(seen, sorted);
+        let inside = native("/photos/");
+        assert!(seen.iter().all(|path| path.starts_with(&inside)));
+
+        // 空根目录没有可用的范围，不产出任何行。
+        let mut empty = MissingScan::new(std::path::Path::new(""));
+        assert!(empty.page(&conn).unwrap().is_empty());
     }
 }

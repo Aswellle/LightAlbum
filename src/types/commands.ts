@@ -50,6 +50,8 @@ export interface IpcCommands {
   /** S-02：新路径必须携带 import_pick_folder 签发的 grant */
   import_scan:        (args: { path: string; grant?: string }) => ScanProgress
   import_scan_status: () => { isScanning: boolean; progress: ScanProgress | null }
+  /** 请求取消当前扫描（协作式：当前批次处理完之后停下）；返回是否确有扫描被取消 */
+  import_scan_cancel: () => boolean
   folders_list:       () => WatchedFolder[]
   folders_remove:     (args: { path: string; deletePhotos?: boolean }) => void
 

@@ -5,12 +5,18 @@
  * 用临时 Git 仓库与临时工作目录隔离，不触碰真实仓库、远端或 GitHub。
  */
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { execFileSync, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
+
+// 每个用例都要新建一个 git 仓库（init / config / add / commit / tag 共 6–7 个子进程），
+// 再起一个 node 跑 version.mjs，安静的机器上单次就要 1–3 秒。vitest 默认的 5 秒上限
+// 在机器有负载时不够用，会把“慢”误报成失败。这里的断言只看命令结果，与耗时无关，
+// 所以给一个宽松的上限。
+vi.setConfig({ testTimeout: 30_000 })
 
 const REPO_ROOT = process.cwd()
 const VERSION_SCRIPT = path.join(REPO_ROOT, 'scripts', 'version.mjs')
