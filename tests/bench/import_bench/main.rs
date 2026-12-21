@@ -78,6 +78,7 @@ const HELP: &str = "\
   watch-saveas N      写临时文件后改名覆盖 N 个已索引文件
   watch-slowwrite     边写边读：慢速写入一个大文件期间入库的状态（--large-files 为试验次数）
   exif-probe --file <路径>  用生产的解析器读取一个文件并打印结果
+  webp     [--n N]  WebP 编码器的 method 0–6 各自的耗时、体积与失真（S + M 缩略图）
 
 选项
   --dir <路径>      数据集根目录（默认 target/la-bench/<count>_<宽>x<高>）
@@ -591,6 +592,148 @@ fn mode_exif_probe(args: &Args) -> BenchResult<()> {
     );
     println!("  gps             {:?} / {:?}", data.gps_lat, data.gps_lng);
     println!("  hash            {:?}", hasher::hash_file(file));
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────
+//  webp：编码器参数对比
+// ─────────────────────────────────────────────────────────
+
+/// 峰值信噪比（dB），`compressed` 相对 `original`。两张图尺寸必须相同。
+fn psnr(original: &[u8], compressed: &[u8]) -> f64 {
+    let mut squared: u128 = 0;
+    for (a, b) in original.iter().zip(compressed) {
+        let diff = i32::from(*a) - i32::from(*b);
+        squared += u128::try_from(diff * diff).unwrap_or(0);
+    }
+    if squared == 0 {
+        return f64::INFINITY;
+    }
+    let mean = squared as f64 / original.len().max(1) as f64;
+    10.0 * (255.0f64 * 255.0 / mean).log10()
+}
+
+/// 解码一张 WebP，得到与 `encode` 输入同布局的 RGBA 字节。
+fn decode_webp_rgba(bytes: &[u8]) -> Option<Vec<u8>> {
+    let image = image::load_from_memory_with_format(bytes, image::ImageFormat::WebP).ok()?;
+    Some(image.to_rgba8().into_raw())
+}
+
+/// `webp` 模式：对真实的 S / M 缩略图位图，比较 libwebp 的各个 `method`。
+///
+/// `method` 是编码器愿意花多少力气找更紧凑的码流：0 最快、6 最慢，默认 4。缩略图很小，
+/// 高 method 的收益（体积更小）可能不值得它的耗时。每种格式取 `--n` 张图，生成与生产
+/// 完全相同的 S 和 M 位图（`encoder::pair_images`），对每个 method 编码若干轮：
+/// 时间取各轮的中位数，体积与 PSNR 取平均。PSNR 是解码结果相对编码前位图的失真。
+fn mode_webp(args: &Args) -> BenchResult<()> {
+    ensure_dataset(args)?;
+    let spec = args.spec();
+    let mut report = Report::new("webp");
+    let root = PathBuf::from(canonical_text(&spec.root)?);
+    report.add("quality", WEBP_QUALITY, WEBP_QUALITY);
+
+    for ext in ["jpg", "png", "webp"] {
+        let paths: Vec<PathBuf> = (0..spec.count)
+            .filter(|&index| spec.is_regular(index))
+            .filter_map(|index| spec.path_for(index))
+            .take(args.n.max(1) * 10)
+            .filter(|path| ext_key(path) == ext && path.is_file())
+            .take(args.n.max(1))
+            .map(|path| root.join(path.strip_prefix(&spec.root).unwrap_or(&path)))
+            .collect();
+        if paths.is_empty() {
+            continue;
+        }
+
+        // 位图只生成一次：之后所有 method 编码的是同一批像素。S 与 M 分开统计：
+        // 两档尺寸不同，混在一起的“每张”时间说明不了问题。
+        let mut by_size: Vec<(&'static str, Vec<image::DynamicImage>)> =
+            vec![("s", Vec::new()), ("m", Vec::new())];
+        for path in &paths {
+            let Ok((decoded, _permit)) = encoder::open_image(path) else {
+                continue;
+            };
+            let (small, medium) = encoder::pair_images(&decoded);
+            by_size[0].1.push(small);
+            by_size[1].1.push(medium);
+        }
+
+        // 每张图在每个 method 下各编码 `rounds` 次。method 的执行顺序按轮次轮换：机器
+        // 状态在缓慢漂移时，不会总是让排在后面的 method 吃亏。
+        let rounds = 7;
+        let mut times: HashMap<(usize, &str), Vec<f64>> = HashMap::new();
+        let mut bytes: HashMap<(usize, &str), usize> = HashMap::new();
+        let mut distortion: HashMap<(usize, &str), (f64, usize)> = HashMap::new();
+        for round in 0..rounds {
+            for (size, bitmaps) in &by_size {
+                for bitmap in bitmaps {
+                    for offset in 0..7 {
+                        let method = (offset + round) % 7;
+                        let started = Instant::now();
+                        let Some(encoded) =
+                            encoder::encode_webp_with_method(bitmap, WEBP_QUALITY, method as i32)
+                        else {
+                            continue;
+                        };
+                        let spent = started.elapsed().as_secs_f64() * 1000.0;
+                        // 第一轮是预热：不计入时间，只在这一轮统计体积与失真，这样每个
+                        // method 下每张图恰好统计一次。
+                        if round > 0 {
+                            times.entry((method, size)).or_default().push(spent);
+                        } else {
+                            *bytes.entry((method, size)).or_default() += encoded.len();
+                            if let Some(restored) = decode_webp_rgba(&encoded) {
+                                let (total, count) = distortion.entry((method, size)).or_default();
+                                *total += psnr(&bitmap.to_rgba8().into_raw(), &restored);
+                                *count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (size, bitmaps) in &by_size {
+            if bitmaps.is_empty() {
+                continue;
+            }
+            let per_image = bitmaps.len();
+            report.add(
+                &format!("webp_{ext}_{size}_images"),
+                per_image,
+                format!(
+                    "{ext} {size}: {per_image} 张 {}×{}",
+                    bitmaps[0].width(),
+                    bitmaps[0].height()
+                ),
+            );
+            for method in 0..7 {
+                let Some(samples) = times.get(&(method, size)) else {
+                    continue;
+                };
+                let mut sorted = samples.clone();
+                sorted.sort_by(f64::total_cmp);
+                let median = sorted[sorted.len() / 2];
+                let total_bytes = bytes.get(&(method, size)).copied().unwrap_or(0);
+                let (sum, count) = distortion.get(&(method, size)).copied().unwrap_or((0.0, 0));
+                let psnr = sum / count.max(1) as f64;
+                report.add(
+                    &format!("webp_{ext}_{size}_method{method}"),
+                    serde_json::json!({
+                        "ms": (median * 100.0).round() / 100.0,
+                        "bytes": total_bytes,
+                        "psnr_db": (psnr * 100.0).round() / 100.0,
+                    }),
+                    format!(
+                        "method {method}: {median:.2} ms，{} 张共 {total_bytes} 字节，PSNR {psnr:.2} dB",
+                        per_image
+                    ),
+                );
+            }
+        }
+    }
+
+    report.print(args.json);
     Ok(())
 }
 
@@ -2143,6 +2286,7 @@ fn main() {
         }
         "generate" => mode_generate(&args),
         "stages" => mode_stages(&args),
+        "webp" => mode_webp(&args),
         "cold" | "noop" | "modify" | "touch" | "churn" | "large" => mode_import(&args),
         "thumbs" => mode_thumbs(&args),
         "perm" => mode_perm(&args),
