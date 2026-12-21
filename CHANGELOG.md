@@ -102,6 +102,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **发布演练向任意分支暴露签名私钥** —— `release-rehearsal.yml` 现在只允许 `refs/heads/main`，否则在 preflight 失败且不启动构建。`.github/workflows/release-rehearsal.yml`
 - **发布构建 checkout 可移动 tag** —— 改为按 `github.sha` 检出已校验提交，并在 preflight 校验 tag 提交位于 `main` 历史。`.github/workflows/release.yml`
 - **macOS 发布构建缺少编译器运行时符号** —— `ort-sys` 预编译 ONNX Runtime 的 CoreML 目标文件引用 `___isPlatformVersionAtLeast`，开启 LTO 后 Rust 标准库弱符号被裁剪；macOS 构建脚本显式链接 `libclang_rt.osx.a` 提供该符号。`src-tauri/build.rs`
+- **macOS 发布构建 runner 排队被取消** —— `macos-26` 托管 runner 在容量受限时会排队 15 分钟后被取消；发行与演练矩阵改用同为 Apple Silicon 的 `macos-15`。`.github/workflows/release.yml`、`.github/workflows/release-rehearsal.yml`
 - **版本政策同值绕过 / sidecar 未纳入 Dependabot / `bundle.js --all` 覆盖运行时 / OCR 声明未打包** —— `version:set` 对非已发布 tag 的同值版本也执行政策校验；Dependabot 增加 `/sidecar`；打包脚本在全部目标前只清理一次运行时目录；安装包资源加入 OCR 声明与 Apache-2.0 全文。`scripts/version.mjs`、`.github/dependabot.yml`、`sidecar/scripts/bundle.js`、`src-tauri/tauri.conf.json`
 
 ### 测试与工具

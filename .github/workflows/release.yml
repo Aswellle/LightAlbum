@@ -245,8 +245,10 @@ jobs:
             target: x86_64-pc-windows-msvc
             sidecar: win
 
+          # macos-26 托管 runner 在容量受限时会排队 15 分钟后被取消；
+          # 发行构建固定使用同为 Apple Silicon 的 macos-15。
           - name: macOS ARM64
-            os: macos-26
+            os: macos-15
             target: aarch64-apple-darwin
             sidecar: mac_arm64
 
