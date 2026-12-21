@@ -190,6 +190,24 @@ pub fn is_private_album(conn: &Connection, album_id: &str) -> bool {
     .unwrap_or(false)
 }
 
+/// 会话令牌是否能解锁任意一个私密相册。
+///
+/// 用于不需要指定单个相册的会话级查询（例如标签列表）：任一私密相册令牌有效
+/// 即视为已解锁私密内容。
+pub fn token_unlocks_any_private_album(
+    conn: &Connection,
+    secret: &[u8],
+    token: &str,
+) -> Result<bool> {
+    let mut stmt = conn.prepare("SELECT id FROM albums WHERE COALESCE(is_private, 0) = 1")?;
+    let album_ids: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    Ok(album_ids
+        .iter()
+        .any(|album_id| crate::auth::session::verify_token(secret, token, album_id)))
+}
+
 /// `album_photos_list` 的相册级校验：私密相册必须携带绑定该相册的 token。
 pub fn ensure_album_access(
     conn: &Connection,

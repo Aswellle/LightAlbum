@@ -32,6 +32,7 @@ import { usePreviewController } from '@/features/library/preview/PreviewControll
 import { useUiStore, selectCurrentView } from '@/stores/uiStore'
 import { toast } from '@/stores/uiStore'
 import { isIpcError } from '@/types/ipc'
+import { locale } from '@/locales'
 import { getThumbnailScheduler } from '@/services/thumbnail/ThumbnailScheduler'
 import { useFocusTrap } from '@/hooks/useFocusTrap'
 
@@ -182,7 +183,7 @@ export const PasswordLockScreen = memo(function PasswordLockScreen({
       }
     } catch (err) {
       if (isIpcError(err) && err.code === 'TOO_MANY_ATTEMPTS') {
-        setErrorMsg('尝试次数过多，请稍后再试')
+        setErrorMsg(locale.errors.TOO_MANY_ATTEMPTS)
         setCooldown(10)
       } else {
         setErrorMsg('验证失败，请重试')

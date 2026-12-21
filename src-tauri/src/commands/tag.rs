@@ -30,16 +30,11 @@ pub async fn tags_list(
 ) -> Result<Vec<Tag>, AppError> {
     let conn = state.conn()?;
     let include_private = match session_token.as_deref() {
-        Some(token) => {
-            let mut stmt =
-                conn.prepare("SELECT id FROM albums WHERE COALESCE(is_private, 0) = 1")?;
-            let album_ids: Vec<String> = stmt
-                .query_map([], |row| row.get::<_, String>(0))?
-                .collect::<std::result::Result<_, _>>()?;
-            album_ids.iter().any(|album_id| {
-                crate::auth::session::verify_token(state.hmac_secret.as_slice(), token, album_id)
-            })
-        }
+        Some(token) => crate::auth::access::token_unlocks_any_private_album(
+            &conn,
+            state.hmac_secret.as_slice(),
+            token,
+        )?,
         None => false,
     };
     crate::db::tag::list_tags_for_session(&conn, include_private)
