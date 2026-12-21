@@ -43,6 +43,8 @@ AGENTS.md
 开发日志/
 docs/decisions/
 docs/superpowers/
+# Internal performance governance audit/development docs; 07-performance-results stays public
+docs/implementation/performance-governance/*.md
 .full-review/
 .omc/
 src-tauri/.omc/
