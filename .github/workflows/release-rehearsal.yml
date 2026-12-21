@@ -24,6 +24,15 @@ jobs:
     name: Rehearsal preflight
     runs-on: ubuntu-24.04
     steps:
+      # 只有 main 可以进入演练：构建步骤会拿到更新签名私钥，任意分支的
+      # 构建脚本都能读到它。其它 ref 在 preflight 就失败，build 不会启动。
+      - name: Require the main branch
+        if: github.ref != 'refs/heads/main'
+        shell: bash
+        run: |
+          echo "Release rehearsal must run on refs/heads/main (got ${{ github.ref }}); refusing to expose the signing key." >&2
+          exit 1
+
       # 完整历史 + 全部 Tag：版本政策要据此确定「上一个已占用版本」。
       - name: Checkout full history and tags
         uses: actions/checkout@v7.0.1

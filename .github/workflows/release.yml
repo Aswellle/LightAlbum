@@ -71,6 +71,16 @@ jobs:
           set -euo pipefail
           node scripts/release.mjs verify-tagged-candidate "$TAG" "$COMMIT"
 
+      - name: Verify the tagged commit is on main
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin main --no-tags
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "Tagged commit $GITHUB_SHA is not on main; refusing to release." >&2
+            exit 1
+          fi
+
       - name: Verify updater signing key
         shell: bash
         env:
@@ -248,10 +258,11 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-      - name: Checkout exact release tag
+      - name: Checkout exact release commit
         uses: actions/checkout@v7.0.1
         with:
-          ref: ${{ github.ref_name }}
+          # 构建已经过 preflight 校验的那个提交，而不是可被移动的 tag 名。
+          ref: ${{ github.sha }}
           fetch-depth: 0
 
       - name: Setup pnpm

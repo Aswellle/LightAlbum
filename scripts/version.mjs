@@ -256,7 +256,9 @@ function setVersion(version, { checkPolicy = true } = {}) {
 
   const current = loadPackageVersion();
 
-  if (checkPolicy && version !== current) {
+  if (checkPolicy && (version !== current || !tagExists(`v${version}`))) {
+    // 即使 version 等于 package.json 当前值也要校验：package.json 可能被手工
+    // 改成了非法候选版本。只有已经存在同名 tag 的已发布版本允许按当前值重同步。
     const decision = evaluateCandidate(version);
 
     console.log(
