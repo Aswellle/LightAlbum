@@ -407,15 +407,26 @@ pub async fn photos_restore(
 /// 导致每次永久删除都在磁盘上留下孤儿缩略图，且 ThumbnailCache 只在总用量超过
 /// 5GB 时才会驱逐——小于该阈值的孤儿文件永远不会被回收，是缩略图目录体积
 /// 膨胀的主因之一。现在按 file_hash 推算三档缩略图路径并一并删除。
+/// 永久删除结果：成功的照片 ID 与失败数量，供前端逐项更新/提示。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PurgeSummary {
+    pub removed_ids: Vec<String>,
+    pub failed: u32,
+}
+
 #[tauri::command]
 pub async fn photos_purge(
     ids: Vec<String>,
     session_token: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
-) -> Result<(), AppError> {
+) -> Result<PurgeSummary, AppError> {
     if ids.is_empty() {
-        return Ok(());
+        return Ok(PurgeSummary {
+            removed_ids: Vec::new(),
+            failed: 0,
+        });
     }
     ensure_batch_limit(ids.len())?;
     // SEC-H3: 永久删除会同时删除原文件，必须先通过私密相册授权。
@@ -428,24 +439,33 @@ pub async fn photos_purge(
             session_token.as_deref(),
         )?;
     }
-    // D-03：删除资格（is_deleted = 1）在数据库层校验，purge 返回真正被删除的
-    // 行。磁盘清理只针对这些行，未进入回收站的照片既不会被删记录，也不会被删原图。
-    let removed = state.photos.purge(&ids)?;
-    // Best-effort file deletion now that the DB record is gone
-    for (photo_id, file_path, file_hash) in &removed {
-        let path = std::path::Path::new(file_path.as_str());
-        if path.exists() {
-            if let Err(e) = std::fs::remove_file(path) {
-                tracing::warn!("Failed to delete file {}: {}", file_path, e);
-            }
+    // D-03：删除资格（is_deleted = 1）在数据库层校验。每一行在同一个事务里
+    // 删记录并删原文件；文件删不掉就回滚这一行，记录仍留在回收站可重试，
+    // 不会出现「记录没了、原文件成了孤儿」的状态。
+    let mut remove_file = |path: &str| -> std::io::Result<()> {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
         }
+    };
+    let outcome = state.photos.purge_with(&ids, &mut remove_file)?;
+    for (photo_id, _file_path, file_hash) in &outcome.removed {
         state.remove_thumbnails(photo_id, file_hash);
     }
-    if removed.is_empty() {
-        return Ok(());
+    if !outcome.removed.is_empty() {
+        notify_library_changed(&app, &state);
     }
-    notify_library_changed(&app, &state);
-    Ok(())
+    if !outcome.failures.is_empty() {
+        tracing::warn!(
+            "Failed to delete original file(s) for {} photo(s); records kept for retry",
+            outcome.failures.len()
+        );
+    }
+    Ok(PurgeSummary {
+        removed_ids: outcome.removed.into_iter().map(|(id, _, _)| id).collect(),
+        failed: outcome.failures.len() as u32,
+    })
 }
 
 /// v2 新增：仅从程序数据库中清除（不删磁盘原文件，但清理缩略图缓存）

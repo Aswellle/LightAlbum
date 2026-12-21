@@ -498,33 +498,134 @@ pub fn purge(conn: &Connection, ids: &[String]) -> Result<Vec<(String, String, S
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let tx = conn.unchecked_transaction()?;
-    let mut removed = Vec::with_capacity(ids.len());
+    let mut noop = |_: &str| -> std::io::Result<()> { Ok(()) };
+    Ok(purge_with(conn, ids, &mut noop)?.removed)
+}
+
+/// 永久删除一批回收站照片的结果。
+#[derive(Debug, Default)]
+pub struct PurgeOutcome {
+    /// 已经从数据库删除、并且原文件删除成功（或本来就不存在）的行。
+    pub removed: Vec<(String, String, String)>,
+    /// 原文件删除或数据库操作失败、记录被回滚/保留的行：(photo_id, 原因)。
+    pub failures: Vec<(String, String)>,
+}
+
+fn purge_rows(
+    conn: &Connection,
+    ids: &[String],
+    retention_days: Option<u32>,
+    remove_file: &mut dyn FnMut(&str) -> std::io::Result<()>,
+) -> PurgeOutcome {
+    let mut outcome = PurgeOutcome::default();
+    let modifier = retention_days.map(|days| format!("-{} days", days.max(1)));
     for id in ids {
+        let tx = match conn.unchecked_transaction() {
+            Ok(tx) => tx,
+            Err(e) => {
+                outcome
+                    .failures
+                    .push((id.clone(), format!("database error: {e}")));
+                continue;
+            }
+        };
         // RETURNING 让「校验 + 删除 + 取回文件信息」成为单条原子语句。
-        let row = tx.query_row(
-            "DELETE FROM photos \
-             WHERE id = ?1 AND is_deleted = 1 AND deleted_at IS NOT NULL \
-             RETURNING id, file_path, file_hash",
-            params![id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
-        );
+        // 自动清理还要在删除时重新核对保留期，防止 SELECT 之后恢复又重新删除
+        // 的行被提前永久删除。
+        let row = if let Some(modifier) = modifier.as_deref() {
+            tx.query_row(
+                "DELETE FROM photos \
+                 WHERE id = ?1 AND is_deleted = 1 AND deleted_at IS NOT NULL \
+                   AND deleted_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?2) \
+                 RETURNING id, file_path, file_hash",
+                params![id, modifier],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+        } else {
+            tx.query_row(
+                "DELETE FROM photos \
+                 WHERE id = ?1 AND is_deleted = 1 AND deleted_at IS NOT NULL \
+                 RETURNING id, file_path, file_hash",
+                params![id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+        };
         match row {
-            Ok(tuple) => removed.push(tuple),
+            Ok(tuple) => match remove_file(&tuple.1) {
+                Ok(()) => match tx.commit() {
+                    Ok(()) => outcome.removed.push(tuple),
+                    Err(e) => outcome
+                        .failures
+                        .push((tuple.0, format!("database error: {e}"))),
+                },
+                Err(e) => {
+                    let _ = tx.rollback();
+                    outcome
+                        .failures
+                        .push((tuple.0, format!("failed to delete original file: {e}")));
+                }
+            },
             // 不存在或未进入回收站 → 跳过，不视为错误（批量请求里混入
             // 非法 ID 时，合法部分照常处理）。
-            Err(rusqlite::Error::QueryReturnedNoRows) => {}
-            Err(e) => return Err(e.into()),
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                let _ = tx.commit();
+            }
+            Err(e) => {
+                let _ = tx.rollback();
+                outcome
+                    .failures
+                    .push((id.clone(), format!("database error: {e}")));
+            }
         }
     }
-    tx.commit()?;
-    Ok(removed)
+    outcome
+}
+
+/// 逐行永久删除：在同一事务里删记录并调用 `remove_file` 删原文件。
+///
+/// 原文件删除失败时回滚这一行，记录仍留在回收站里供用户重试——不会出现
+/// 「记录没了、原文件成了没人管的孤儿」的状态。单个 id 的数据库错误记入
+/// `failures` 并继续处理其余 id，已成功的行不会因后续失败而丢失清理结果。
+pub fn purge_with(
+    conn: &Connection,
+    ids: &[String],
+    remove_file: &mut dyn FnMut(&str) -> std::io::Result<()>,
+) -> Result<PurgeOutcome> {
+    Ok(purge_rows(conn, ids, None, remove_file))
+}
+
+/// 自动清理专用的永久删除：删除语句本身再次核对保留期。
+pub fn purge_with_retention(
+    conn: &Connection,
+    ids: &[String],
+    retention_days: u32,
+    remove_file: &mut dyn FnMut(&str) -> std::io::Result<()>,
+) -> Result<PurgeOutcome> {
+    Ok(purge_rows(conn, ids, Some(retention_days), remove_file))
+}
+
+/// 回收站里已超过保留期的照片 ID。
+pub fn expired_trash_ids(conn: &Connection, retention_days: u32) -> Result<Vec<String>> {
+    let modifier = format!("-{} days", retention_days.max(1));
+    let mut stmt = conn.prepare(
+        "SELECT id FROM photos          WHERE is_deleted = 1            AND deleted_at IS NOT NULL            AND deleted_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?1)",
+    )?;
+    let ids = stmt
+        .query_map([&modifier], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(ids)
 }
 
 pub fn update_thumbnails(
@@ -562,27 +663,9 @@ pub fn purge_old_trash(
     conn: &Connection,
     retention_days: u32,
 ) -> Result<Vec<(String, String, String)>> {
-    let tx = conn.unchecked_transaction()?;
-    let mut stmt = tx.prepare(
-        "DELETE FROM photos \
-         WHERE is_deleted = 1 \
-           AND deleted_at IS NOT NULL \
-           AND deleted_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?1) \
-         RETURNING id, file_path, file_hash",
-    )?;
-    let modifier = format!("-{} days", retention_days.max(1));
-    let expired: Vec<(String, String, String)> = stmt
-        .query_map([&modifier], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    drop(stmt); // stmt borrows tx; must be dropped before tx.commit() takes ownership
-    tx.commit()?;
-    Ok(expired)
+    let ids = expired_trash_ids(conn, retention_days)?;
+    let mut noop = |_: &str| -> std::io::Result<()> { Ok(()) };
+    Ok(purge_with_retention(conn, &ids, retention_days, &mut noop)?.removed)
 }
 
 // ─────────────────────────────────────────────────────────
@@ -642,8 +725,12 @@ pub fn resolve_paths(
         .map(|i| format!("?{i}"))
         .collect::<Vec<_>>()
         .join(", ");
-    let sql =
-        format!("SELECT id, file_path, is_deleted FROM photos WHERE file_path IN ({placeholders})");
+    // 私密相册照片不能被路径解析成 photo_id：事件已经不再携带它们的路径，
+    // 这里再挡一层，避免有人拿已知路径探测私密照片是否存在。
+    let excl = crate::db::search::private_exclusion(conn);
+    let sql = format!(
+        "SELECT p.id, p.file_path, p.is_deleted FROM photos p          WHERE p.file_path IN ({placeholders}) AND {excl}"
+    );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(paths.iter()), |row| {
         Ok(crate::commands::photo::PhotoPathRef {

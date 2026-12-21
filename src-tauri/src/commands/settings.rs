@@ -305,13 +305,18 @@ fn dir_stats(dir: &std::path::Path) -> (u64, u64) {
         return (bytes, count);
     };
     for entry in entries.flatten() {
+        // 不跟随符号链接/联接点：缩略图目录里若出现指向外部的链接，
+        // 不能把外部目录算进来，更不能顺着它删除外部文件。
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
-        if path.is_dir() {
+        if file_type.is_dir() {
             let (child_bytes, child_count) = dir_stats(&path);
             bytes += child_bytes;
             count += child_count;
-        } else if let Ok(meta) = entry.metadata() {
-            if meta.is_file() {
+        } else if file_type.is_file() {
+            if let Ok(meta) = entry.metadata() {
                 bytes += meta.len();
                 count += 1;
             }
@@ -346,12 +351,16 @@ fn remove_thumbnail_files(dir: &std::path::Path) -> RemoveOutcome {
                 continue;
             }
         };
+        let Ok(file_type) = entry.file_type() else {
+            outcome.failed += 1;
+            continue;
+        };
         let path = entry.path();
-        if path.is_dir() {
+        if file_type.is_dir() {
             let child = remove_thumbnail_files(&path);
             outcome.deleted += child.deleted;
             outcome.failed += child.failed;
-        } else if path.is_file() {
+        } else if file_type.is_file() {
             match std::fs::remove_file(&path) {
                 Ok(()) => outcome.deleted += 1,
                 Err(e) => {
@@ -360,6 +369,7 @@ fn remove_thumbnail_files(dir: &std::path::Path) -> RemoveOutcome {
                 }
             }
         }
+        // 符号链接/联接点不递归、不删除：只清理缓存目录里的真实文件。
     }
     outcome
 }
@@ -540,6 +550,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let outcome = remove_thumbnail_files(&dir.path().join("does-not-exist"));
         assert_eq!(outcome, super::RemoveOutcome::default());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clearing_thumbnails_does_not_follow_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let thumb_dir = dir.path().join("thumbnails");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&thumb_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        std::os::unix::fs::symlink(&outside, thumb_dir.join("aa")).unwrap();
+        std::os::unix::fs::symlink(outside.join("keep.txt"), thumb_dir.join("link.webp")).unwrap();
+
+        let outcome = remove_thumbnail_files(&thumb_dir);
+        assert_eq!(outcome.deleted, 0);
+        assert!(outside.join("keep.txt").exists());
     }
 
     #[test]

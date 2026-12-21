@@ -30,6 +30,8 @@ use tauri::{AppHandle, Emitter, State};
 
 /// 失败明细上限（整批失败数仍完整计入 failed）
 const MAX_FAILURES: usize = 20;
+/// 单次导出请求最多接受的 ID 数，避免 IPC 载荷与任务列表无界增长。
+const MAX_EXPORT_IDS: usize = 10_000;
 
 /// 直拷路径的扩展名白名单（小写）
 const COPY_EXTS: &[&str] = &["jpg", "jpeg", "png"];
@@ -76,6 +78,33 @@ enum Outcome {
 //  photos_export
 // ─────────────────────────────────────────────────────────
 
+/// 导出目录选择：在 Rust 侧弹出原生目录对话框并签发一次性凭证。
+///
+/// 与图库导入一样，`photos_export` 只接受用户通过原生对话框选过的目录，
+/// 渲染进程不能直接指定任意可写路径让 sidecar 往里写文件。
+#[tauri::command]
+pub async fn export_pick_folder(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<crate::commands::scan::PickFolderResult>, AppError> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let picked = app.dialog().file().blocking_pick_folder();
+    let Some(picked) = picked else {
+        return Ok(None);
+    };
+    let path = picked
+        .into_path()
+        .map_err(|e| AppError::InvalidArgument(format!("Invalid folder selection: {e}")))?;
+    let canonical = crate::folder_grant::canonicalize_folder(&path)?;
+    // 导出对话框可能停留几分钟（选格式/质量/尺寸），凭证有效期放宽到 10 分钟。
+    let grant = state.folder_grants.issue_with_ttl(&canonical, 600);
+    Ok(Some(crate::commands::scan::PickFolderResult {
+        path: canonical.to_string_lossy().into_owned(),
+        grant,
+    }))
+}
+
 /// 导出所选照片到 `dest_dir`。
 ///
 /// - `format`：`"auto"` 跟随源文件（仅 JPEG/PNG 直拷，其余转 JPEG），或强制 `"jpeg"` / `"png"`
@@ -89,6 +118,7 @@ pub async fn photos_export(
     format: String,
     quality: Option<u32>,
     max_dim: Option<u32>,
+    grant: Option<String>,
     session_token: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
@@ -108,6 +138,11 @@ pub async fn photos_export(
     }
     if max_dim == Some(0) {
         return Err(AppError::InvalidArgument("最长边上限必须大于 0".into()));
+    }
+    if photo_ids.len() > MAX_EXPORT_IDS {
+        return Err(AppError::InvalidArgument(format!(
+            "Exceeded limit of {MAX_EXPORT_IDS} items"
+        )));
     }
     if photo_ids.is_empty() {
         return Ok(ExportSummary {
@@ -130,9 +165,13 @@ pub async fn photos_export(
         )?;
     }
 
-    // 目标目录：侧车只负责写文件，父目录由调用方保证
-    let dest_dir = PathBuf::from(dest_dir);
-    std::fs::create_dir_all(&dest_dir)?;
+    // 目标目录必须来自 Rust 侧原生对话框签发的一次性凭证；重新 canonicalize
+    // 后与凭证比对，避免选择后被换成指向别处的链接。
+    let dest_dir = crate::folder_grant::authorize_new_folder(
+        &state.folder_grants,
+        &PathBuf::from(&dest_dir),
+        grant.as_deref(),
+    )?;
 
     let photos = Arc::clone(&state.photos);
     let sidecar = Arc::clone(&state.sidecar);

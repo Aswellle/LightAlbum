@@ -29,9 +29,12 @@ pub async fn library_get_sync_state(
     state: State<'_, AppState>,
 ) -> Result<LibrarySyncSnapshot, AppError> {
     let conn = state.conn()?;
+    // 所有计数与 revision 在同一个读事务快照里取出，避免并发扫描/删除时
+    // 返回「新 revision + 旧计数」的不一致快照。
+    let tx = conn.unchecked_transaction()?;
 
     // 与前端常规视图保持一致：私密相册照片不计入同步快照。
-    let photo_count: i64 = conn.query_row(
+    let photo_count: i64 = tx.query_row(
         "SELECT COUNT(*) FROM photos p WHERE p.is_deleted = 0 \
          AND NOT EXISTS ( \
              SELECT 1 FROM album_photos ap \
@@ -43,7 +46,7 @@ pub async fn library_get_sync_state(
     )?;
     // D-04：回收站计数只统计用户主动删除的行（deleted_at 非空），
     // 与 photos_list 的回收站筛选保持一致；watcher 标记缺失的照片不计入。
-    let deleted_count: i64 = conn.query_row(
+    let deleted_count: i64 = tx.query_row(
         "SELECT COUNT(*) FROM photos p WHERE p.is_deleted = 1 AND p.deleted_at IS NOT NULL \
          AND NOT EXISTS ( \
              SELECT 1 FROM album_photos ap \
@@ -54,12 +57,23 @@ pub async fn library_get_sync_state(
         |row| row.get(0),
     )?;
     let last_scan_at: Option<String> =
-        conn.query_row("SELECT MAX(last_scan_at) FROM watched_folders", [], |row| {
+        tx.query_row("SELECT MAX(last_scan_at) FROM watched_folders", [], |row| {
             row.get(0)
         })?;
+    let persisted_revision: Option<String> = tx
+        .query_row(
+            "SELECT value FROM library_meta WHERE key = 'revision'",
+            [],
+            |row| row.get(0),
+        )
+        .ok();
+    let revision = persisted_revision
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or_else(|| state.current_revision());
+    tx.commit()?;
 
     Ok(LibrarySyncSnapshot {
-        revision: state.current_revision(),
+        revision,
         photo_count,
         deleted_count,
         last_scan_at,

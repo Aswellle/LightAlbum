@@ -639,46 +639,59 @@ impl AppState {
     }
 
     /// 回收站 30 天自动清理：删除已过期的软删除记录，同时清理原文件和缩略图文件。
-    /// 返回被移除的照片原文件路径列表，供调用方广播 library:changed 事件。
-    ///
-    /// BUGFIX: purge_old_trash 此前是死代码——DB 层实现存在但从未被任何调用方
-    /// 触发，导致 README/CLAUDE.md 宣称的「30 天自动清除」从未真正发生，回收站
-    /// 中过期照片会无限期保留（原文件 + 缩略图都占着磁盘空间）。
-    pub fn run_trash_purge(&self) -> Vec<String> {
+    /// 返回（可公开的原文件路径列表，是否清理了私密照片），供调用方广播
+    /// `library:changed`；私密照片的路径与数量不进入事件。
+    pub fn run_trash_purge(&self) -> (Vec<String>, bool) {
         let retention_days = self
             .load_settings()
             .recycle_bin_retention_days
             .clamp(1, 365);
-        let expired = match self.photos.purge_old_trash(retention_days) {
-            Ok(rows) => rows,
-            Err(e) => {
-                tracing::error!("Trash auto-purge: DB error: {e}");
-                return Vec::new();
-            }
-        };
-        if expired.is_empty() {
-            return Vec::new();
-        }
-        let mut removed_paths = Vec::with_capacity(expired.len());
-        for (photo_id, file_path, file_hash) in &expired {
-            let path = std::path::Path::new(file_path.as_str());
-            if path.exists() {
-                if let Err(e) = std::fs::remove_file(path) {
-                    tracing::warn!(
-                        "Trash auto-purge: failed to delete file {}: {}",
-                        file_path,
-                        e
-                    );
+        let mut private_ids = std::collections::HashSet::new();
+        if let Ok(conn) = self.conn() {
+            if let Ok(expired) = crate::db::photo::expired_trash_ids(&conn, retention_days) {
+                for id in expired {
+                    if crate::auth::access::photo_in_private_album(&conn, &id) {
+                        private_ids.insert(id);
+                    }
                 }
             }
+        }
+        let mut remove_file = |path: &str| -> std::io::Result<()> {
+            match std::fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            }
+        };
+        let outcome = match self
+            .photos
+            .purge_old_trash_with(retention_days, &mut remove_file)
+        {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                tracing::error!("Trash auto-purge: DB error: {e}");
+                return (Vec::new(), false);
+            }
+        };
+        let mut removed_paths = Vec::with_capacity(outcome.removed.len());
+        let mut removed_private = false;
+        for (photo_id, file_path, file_hash) in &outcome.removed {
             self.remove_thumbnails(photo_id, file_hash);
-            removed_paths.push(file_path.clone());
+            if private_ids.contains(photo_id) {
+                removed_private = true;
+            } else {
+                removed_paths.push(file_path.clone());
+            }
+        }
+        for (photo_id, reason) in &outcome.failures {
+            tracing::warn!("Trash auto-purge: kept photo {photo_id}: {reason}");
         }
         tracing::info!(
-            "Trash auto-purge: removed {} expired photo(s)",
-            expired.len()
+            "Trash auto-purge: removed {} public photo(s), private={removed_private}, kept {} for retry",
+            removed_paths.len(),
+            outcome.failures.len()
         );
-        removed_paths
+        (removed_paths, removed_private)
     }
 }
 
