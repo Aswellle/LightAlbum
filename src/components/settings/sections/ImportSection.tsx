@@ -465,6 +465,20 @@ export const ImportSection = memo(function ImportSection({
             label="实时监听文件变化"
           />
         </SettingRow>
+
+        {/* 依赖实时监听：没有监听就没有对账的调度，关着监听时这一项置灰。 */}
+        <SettingRow
+          label="启动时核对一次图库"
+          description="应用没运行期间发生的变化没有事件可收。打开后每次启动都会遍历一遍所有文件夹，
+            图库很大或文件夹在离线的移动硬盘上时会慢一些；关闭应用期间改动不多的用户不需要打开。"
+        >
+          <ToggleSwitch
+            checked={settings.reconcileOnStartup ?? false}
+            disabled={!(settings.fileWatcherEnabled ?? true)}
+            onChange={(v) => onChange({ reconcileOnStartup: v })}
+            label="启动时核对一次图库"
+          />
+        </SettingRow>
       </SettingSection>
 
       {/* 移除确认弹窗 */}

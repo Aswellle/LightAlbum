@@ -165,6 +165,12 @@ pub fn run() {
             state_arc.start_pipeline(app.handle().clone());
             if startup_settings.file_watcher_enabled {
                 state_arc.start_watcher(app.handle().clone());
+                // 应用没运行的这段时间里发生的变化没有事件可收。用户打开了这个
+                // 开关就在启动时对账一次；离线的监听根由对账自己跳过并保留请求。
+                // 现有的限频同样适用：它不会与随后到来的事件挤在一起。
+                if startup_settings.reconcile_on_startup {
+                    state_arc.request_startup_reconcile();
+                }
             }
 
             // OCR 后台调度器：常驻线程，仅在用户启用且有模型时工作。

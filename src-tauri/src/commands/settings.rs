@@ -102,6 +102,9 @@ fn apply_settings_patch(current: &mut AppSettings, patch: &serde_json::Value) ->
     if let Some(v) = obj.get("preloadThumbnails").and_then(|v| v.as_bool()) {
         current.preload_thumbnails = v;
     }
+    if let Some(v) = obj.get("reconcileOnStartup").and_then(|v| v.as_bool()) {
+        current.reconcile_on_startup = v;
+    }
     if let Some(v) = obj
         .get("thumbnailBackfillOnStartup")
         .and_then(|v| v.as_bool())
@@ -133,7 +136,7 @@ fn apply_settings_patch(current: &mut AppSettings, patch: &serde_json::Value) ->
 /// unknown keys are silently ignored. Returns the full updated settings.
 ///
 /// 部分设置会立即同步到运行时：缩略图缓存上限、文件监听开关。
-/// 缩略图线程数与启动补全开关在下次启动时生效。
+/// 缩略图线程数、启动补全开关与启动对账开关在下次启动时生效。
 #[tauri::command]
 pub async fn settings_update(
     settings: serde_json::Value,
@@ -415,6 +418,30 @@ mod tests {
         assert!(parsed.file_watcher_enabled);
         assert!(parsed.preload_thumbnails);
         assert!(parsed.thumbnail_backfill_on_startup);
+        assert!(!parsed.reconcile_on_startup, "startup reconcile is opt-in");
+    }
+
+    #[test]
+    fn startup_reconcile_can_be_turned_on_and_off_by_patch() {
+        let mut settings = AppSettings::default();
+        apply_settings_patch(
+            &mut settings,
+            &serde_json::json!({ "reconcileOnStartup": true }),
+        );
+        assert!(settings.reconcile_on_startup);
+
+        apply_settings_patch(
+            &mut settings,
+            &serde_json::json!({ "reconcileOnStartup": false }),
+        );
+        assert!(!settings.reconcile_on_startup);
+
+        // 不是布尔值：忽略，保持原值。
+        apply_settings_patch(
+            &mut settings,
+            &serde_json::json!({ "reconcileOnStartup": "yes" }),
+        );
+        assert!(!settings.reconcile_on_startup);
     }
 
     #[test]
