@@ -421,6 +421,11 @@ export function Sidebar() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['folders'] })
       queryClient.invalidateQueries({ queryKey: ['photos'] })
+      queryClient.invalidateQueries({ queryKey: ['stats'] })
+      queryClient.invalidateQueries({ queryKey: ['albums'] })
+      queryClient.invalidateQueries({ queryKey: ['albums-all'] })
+      queryClient.invalidateQueries({ queryKey: ['album'] })
+      queryClient.invalidateQueries({ queryKey: ['tag-photos'], refetchType: 'active' })
       toast.success('已从库中移除文件夹')
     },
     onError: () => toast.error('移除失败'),

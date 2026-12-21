@@ -165,6 +165,7 @@ function AlbumViewRouter({ albumId }: { albumId: string }) {
   if (album.isPrivate) {
     return (
       <PrivateAlbumView
+        key={albumId}
         albumId={albumId}
         albumName={album.name}
         hasPassword={album.hasPassword}

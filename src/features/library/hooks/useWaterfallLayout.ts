@@ -44,6 +44,7 @@ interface PendingBuild {
   ids: string[]
   config: WaterfallConfig
   epoch: number
+  key: string
   generation: number
 }
 
@@ -80,6 +81,7 @@ export function useWaterfallLayout({
   const layoutStateRef = useRef<WaterfallLayoutState | null>(null)
   const prevConfigRef = useRef<WaterfallConfig | null>(null)
   const prevEpochRef = useRef<number | null>(null)
+  const prevKeyRef = useRef<string | null>(null)
   const prevCountRef = useRef(0)
   const entityStoreRef = useRef(usePhotoEntityStore.getState())
   const orderedIdsRef = useRef<string[]>([])
@@ -135,6 +137,7 @@ export function useWaterfallLayout({
     layoutStateRef.current = state
     prevConfigRef.current = pending.config
     prevEpochRef.current = pending.epoch
+    prevKeyRef.current = pending.key
     prevCountRef.current = currentIds.length
     setLayout({ state, ids: currentIds })
   }, [])
@@ -176,6 +179,7 @@ export function useWaterfallLayout({
       prevCountRef.current = 0
       prevConfigRef.current = config
       prevEpochRef.current = null
+      prevKeyRef.current = null
       setLayout(null)
       return
     }
@@ -189,7 +193,8 @@ export function useWaterfallLayout({
       !state ||
       !prevConfigRef.current ||
       needsFullRebuild(state, config) ||
-      prevEpochRef.current !== epoch
+      prevEpochRef.current !== epoch ||
+      prevKeyRef.current !== collection.key
     ) {
       // 大集合的全量重建交给 Worker；小集合同步构建，避免首帧空网格。
       const worker = orderedIds.length >= WORKER_THRESHOLD ? ensureWorker() : null
@@ -213,6 +218,7 @@ export function useWaterfallLayout({
           ids: orderedIds,
           config,
           epoch,
+          key: collection.key,
           generation,
         }
         worker.postMessage({
@@ -228,6 +234,7 @@ export function useWaterfallLayout({
       state = buildWaterfallLayout(orderedIds, lookup, config)
       prevConfigRef.current = config
       prevEpochRef.current = epoch
+      prevKeyRef.current = collection.key
       prevCountRef.current = orderedIds.length
     } else {
       // config 不变 → 增量追加

@@ -112,6 +112,10 @@ export function PhotoGrid() {
       queryClient.invalidateQueries({ queryKey: ['stats'] })
       queryClient.invalidateQueries({ queryKey: ['folders'] })
       queryClient.invalidateQueries({ queryKey: ['library', 'sync-state'] })
+      queryClient.invalidateQueries({ queryKey: ['albums'] })
+      queryClient.invalidateQueries({ queryKey: ['albums-all'] })
+      queryClient.invalidateQueries({ queryKey: ['album'] })
+      queryClient.invalidateQueries({ queryKey: ['tag-photos'], refetchType: 'active' })
       toast.success(`已移入回收站`, {
         label:   '撤销',
         onClick: async () => {

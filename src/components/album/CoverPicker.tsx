@@ -3,12 +3,13 @@
  * @description 相册封面选择器 — 从相册照片中选择一张作为封面
  */
 
-import { useCallback, memo } from 'react'
+import { useCallback, useEffect, useRef, memo } from 'react'
 import { createPortal } from 'react-dom'
 import { motion, AnimatePresence } from 'framer-motion'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/services/tauriIpc'
-import { toAssetUrl } from '@/services/assetUrl'
+import { useThumbnail } from '@/hooks/useThumbnail'
+import { useFocusTrap } from '@/hooks/useFocusTrap'
 import { Icon } from '@/components/common/Icon'
 import { toast } from '@/stores/uiStore'
 import type { PhotoThumb } from '@/types/photo'
@@ -34,6 +35,7 @@ const CoverPhotoItem = memo(function CoverPhotoItem({
   isSelected,
   onPhotoSelect,
 }: CoverPhotoItemProps) {
+  const { url } = useThumbnail(photo.id, 'm', 'normal')
   return (
     <button
       onClick={() => onPhotoSelect(photo.id)}
@@ -47,7 +49,6 @@ const CoverPhotoItem = memo(function CoverPhotoItem({
         border:          isSelected ? '2px solid var(--la-accent)' : '2px solid transparent',
         cursor:          'default',
         padding:         0,
-        outline:         'none',
         transition:      'border-color 150ms ease',
       }}
       onMouseEnter={(e) => {
@@ -58,9 +59,9 @@ const CoverPhotoItem = memo(function CoverPhotoItem({
       }}
     >
       {/* 缩略图 */}
-      {photo.thumbnailM ? (
+      {url ? (
         <img
-          src={toAssetUrl(photo.thumbnailM)}
+          src={url}
           alt={photo.fileName}
           draggable={false}
           style={{
@@ -114,6 +115,14 @@ export const CoverPicker = memo(function CoverPicker({
   onClose,
 }: CoverPickerProps) {
   const queryClient = useQueryClient()
+  const dialogRef = useRef<HTMLDivElement>(null)
+  useFocusTrap(true, dialogRef)
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose() }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onClose])
 
   // 获取相册内所有照片（上限 200 张，足够选封面）
   const { data, isLoading } = useQuery({
@@ -128,10 +137,11 @@ export const CoverPicker = memo(function CoverPicker({
   const { mutate: selectCover, isPending: isSelecting } = useMutation({
     mutationFn: (photoId: string) =>
       api.albums.update({ id: albumId, coverPhotoId: photoId }),
-    onSuccess: (updatedAlbum) => {
-      // 直接更新缓存，避免 staleTime:Infinity 导致封面不刷新
-      queryClient.setQueryData(['album', albumId], updatedAlbum)
+    onSuccess: () => {
+      // 让 albums_get 重新签发封面能力 URL，而不是把数据库里的原始缩略图路径写进缓存。
+      queryClient.invalidateQueries({ queryKey: ['album', albumId] })
       queryClient.invalidateQueries({ queryKey: ['albums'] })
+      queryClient.invalidateQueries({ queryKey: ['albums-all'] })
       toast.success('封面已更新')
       onClose()
     },
@@ -163,6 +173,7 @@ export const CoverPicker = memo(function CoverPicker({
         }}
       >
         <motion.div
+          ref={dialogRef}
           role="dialog"
           aria-modal="true"
           aria-labelledby="cover-picker-title"

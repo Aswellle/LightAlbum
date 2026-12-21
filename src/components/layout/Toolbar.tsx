@@ -14,6 +14,7 @@
  *   - 选择模式下「导入」按钮隐藏
  */
 
+import { usePreviewController } from '@/features/library/preview/PreviewController'
 import { useRef, useEffect, useState, useCallback, memo } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { SearchBox } from '@/components/common/SearchBox'
@@ -242,6 +243,9 @@ export function Toolbar({ allIds = [], totalCount = 0 }: ToolbarProps) {
     }
     const onWheel = (e: WheelEvent) => {
       if (!e.ctrlKey) return
+      // 预览里 Ctrl+滚轮是缩放图片；模态框里也不该改网格密度。
+      if (usePreviewController.getState().isOpen) return
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return
       e.preventDefault()
       stepDensity(e.deltaY > 0 ? -1 : 1)
     }

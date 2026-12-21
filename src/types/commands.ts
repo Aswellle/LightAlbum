@@ -47,6 +47,8 @@ export interface IpcCommands {
   // ── 扫描 ──
   /** S-02：Rust 侧弹出原生目录选择框；取消返回 null */
   import_pick_folder: () => { path: string; grant: string } | null
+  /** 导出目录：Rust 侧弹出原生目录选择框并签发一次性凭证；取消返回 null */
+  export_pick_folder: () => { path: string; grant: string } | null
   /** S-02：新路径必须携带 import_pick_folder 签发的 grant */
   import_scan:        (args: { path: string; grant?: string }) => ScanProgress
   import_scan_status: () => { isScanning: boolean; progress: ScanProgress | null }
@@ -69,8 +71,8 @@ export interface IpcCommands {
   photos_update:      (args: { id: string; params: PhotoUpdateParams; sessionToken?: string }) => Photo
   photos_delete:      (args: { ids: string[]; sessionToken?: string }) => void
   photos_restore:     (args: { ids: string[]; sessionToken?: string }) => void
-  /** 永久删除（同时删除磁盘原文件）*/
-  photos_purge:       (args: { ids: string[]; sessionToken?: string }) => void
+  /** 永久删除（同时删除磁盘原文件）；返回成功 ID 与失败数量 */
+  photos_purge:       (args: { ids: string[]; sessionToken?: string }) => { removedIds: string[]; failed: number }
   /** v2 新增：仅从程序清除（不删磁盘文件）*/
   photos_purge_data:  (args: { ids: string[]; sessionToken?: string }) => void
   photos_favorite:    (args: { id: string; value: boolean; sessionToken?: string }) => void
@@ -85,6 +87,7 @@ export interface IpcCommands {
     format:   'auto' | 'jpeg' | 'png'
     quality?: number
     maxDim?:  number
+    grant?:   string
     sessionToken?: string
   }) => ExportSummary
 
@@ -143,7 +146,7 @@ export interface IpcCommands {
   storage_open_data_dir: () => void
 
   // ── 标签（Phase-B M-12）──
-  tags_list:          () => Tag[]
+  tags_list:          (args?: { sessionToken?: string }) => Tag[]
   tags_create:        (args: { name: string; color: string }) => Tag
   tags_delete:        (args: { id: string }) => void
   photo_tags_get:     (args: { photoId: string; sessionToken?: string }) => Tag[]

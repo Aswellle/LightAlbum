@@ -252,6 +252,12 @@ export const PreviewToolbar = memo(function PreviewToolbar({ photoId }: PreviewT
       await api.photos.delete([photoId])
       removePhotosFromStores([photoId])
       queryClient.invalidateQueries({ queryKey: ['photos'] })
+      queryClient.invalidateQueries({ queryKey: ['stats'] })
+      queryClient.invalidateQueries({ queryKey: ['folders'] })
+      queryClient.invalidateQueries({ queryKey: ['albums'] })
+      queryClient.invalidateQueries({ queryKey: ['albums-all'] })
+      queryClient.invalidateQueries({ queryKey: ['album'] })
+      queryClient.invalidateQueries({ queryKey: ['tag-photos'], refetchType: 'active' })
       close()
       toast.success('已移入回收站', {
         label:   '撤销',

@@ -11,7 +11,6 @@
  */
 
 import { invoke } from '@tauri-apps/api/core'
-import { open as openFileDialog } from '@tauri-apps/plugin-dialog'
 import type {
   IpcCommands,
   AlbumUpdateParams,
@@ -128,17 +127,11 @@ export const api = {
     },
     add:        (path: string, grant?: string) => ipc('import_scan', { path, grant }),
     /**
-     * 导出目标目录。这不是图库导入，不涉及 `import_scan` 的路径授权，
-     * 仍由前端弹原生对话框选择（导出命令只在该目录下写新文件）。
+     * 导出目标目录：与图库导入一样由 Rust 侧弹原生对话框并签发一次性凭证，
+     * `photos_export` 只接受该凭证绑定的目录。
      */
-    pickDestination: async (): Promise<string | null> => {
-      const selected = await openFileDialog({
-        directory: true,
-        multiple: false,
-        title: '选择导出目录',
-      })
-      return typeof selected === 'string' ? selected : null
-    },
+    pickDestination: (): Promise<{ path: string; grant: string } | null> =>
+      ipc('export_pick_folder'),
     scanStatus: () => ipc('import_scan_status'),
     scanCancel: () => ipc('import_scan_cancel'),
     list:       () => ipc('folders_list'),
@@ -199,6 +192,7 @@ export const api = {
       format:   'auto' | 'jpeg' | 'png'
       quality?: number
       maxDim?:  number
+      grant?:   string
     }) => ipc('photos_export', { ...args, sessionToken: getPrivateSessionToken() }),
   },
 
@@ -271,7 +265,7 @@ export const api = {
 
   /** Phase-B M-12：标签系统 */
   tags: {
-    list:           ()                                    => ipc('tags_list'),
+    list:           ()                                    => ipc('tags_list', { sessionToken: getPrivateSessionToken() }),
     create:         (name: string, color: string)         => ipc('tags_create', { name, color }),
     delete:         (id: string)                          => ipc('tags_delete', { id }),
     // 网格每个格子都会读取标签角标：失败静默，避免一次滚动弹出几十个 toast。

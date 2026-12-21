@@ -44,6 +44,7 @@ const fieldStyle: CSSProperties = {
 
 export function ExportDialog({ photoIds, onClose }: ExportDialogProps) {
   const [destDir, setDestDir]   = useState<string | null>(null)
+  const [destGrant, setDestGrant] = useState<string | null>(null)
   const [format, setFormat]     = useState<ExportFormat>('auto')
   const [quality, setQuality]   = useState(90)
   const [maxDim, setMaxDim]     = useState('')
@@ -72,17 +73,20 @@ export function ExportDialog({ photoIds, onClose }: ExportDialogProps) {
   }, [])
 
   const pickDir = async () => {
-    const dir = await api.folders.pickDestination()
-    if (dir) setDestDir(dir)
+    const picked = await api.folders.pickDestination()
+    if (picked) {
+      setDestDir(picked.path)
+      setDestGrant(picked.grant)
+    }
   }
 
   const maxDimValue = Number.parseInt(maxDim, 10)
   const parsedMaxDim = Number.isFinite(maxDimValue) && maxDimValue > 0 ? maxDimValue : undefined
   const showQuality = format !== 'png'
-  const canExport = destDir !== null && !running
+  const canExport = destDir !== null && destGrant !== null && !running
 
   const handleExport = async () => {
-    if (!destDir || running) return
+    if (!destDir || !destGrant || running) return
     setRunning(true)
     setProgress({ done: 0, total: photoIds.length })
 
@@ -93,6 +97,7 @@ export function ExportDialog({ photoIds, onClose }: ExportDialogProps) {
         format,
         quality: showQuality ? quality : undefined,
         maxDim: parsedMaxDim,
+        grant: destGrant,
       })
 
       if (summary.failed > 0) {
@@ -102,7 +107,9 @@ export function ExportDialog({ photoIds, onClose }: ExportDialogProps) {
       }
       onClose()
     } catch {
-      // ipc() 已统一弹出错误提示；这里只恢复可交互状态
+      // 凭证已被后端消费；失败后必须重新选择目录才能再次导出。
+      setDestGrant(null)
+      setDestDir(null)
     } finally {
       setRunning(false)
     }

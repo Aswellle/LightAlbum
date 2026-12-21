@@ -498,6 +498,8 @@ export async function installTauriStub(page: Page, options: StubOptions = {}): P
             // S-02：目录选择在 Rust 侧完成，返回路径 + 一次性凭证
             case 'import_pick_folder':
               return { path: 'C:\\e2e-library', grant: 'e2e-grant' }
+            case 'export_pick_folder':
+              return { path: 'C:\\e2e-export-out', grant: 'e2e-export-grant' }
             case 'import_scan':
               return {
                 taskId:        'e2e-task',

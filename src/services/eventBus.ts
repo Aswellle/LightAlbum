@@ -164,7 +164,7 @@ export function useEventBus(): void {
       // ── library:changed ───────────────────────────────────
       listenTyped(
         'library:changed',
-        ({ added, modified, removed, revision, addedCount, modifiedCount, removedCount }) => {
+        ({ added, modified, removed, revision, addedCount, modifiedCount, removedCount, refresh }) => {
           // 数量以 Rust 侧给出的完整计数为准；变化很多时数组只带前一部分路径。
           const counts = [
             addedCount ?? added.length,
@@ -180,7 +180,7 @@ export function useEventBus(): void {
             seq: nextSeq(),
             revision: revision ?? 0,
             emittedAt: Date.now(),
-            payload: { added, modified, removed, addedCount, modifiedCount, removedCount },
+            payload: { added, modified, removed, addedCount, modifiedCount, removedCount, refresh },
           })
           if (counts[2] > 0) {
             console.warn(`[Library] ${counts[2]} files removed from disk`)

@@ -225,6 +225,10 @@ const TrashActionBar = memo(function TrashActionBar() {
     queryClient.invalidateQueries({ queryKey: ['stats'] })
     queryClient.invalidateQueries({ queryKey: ['folders'] })
     queryClient.invalidateQueries({ queryKey: ['library', 'sync-state'] })
+    queryClient.invalidateQueries({ queryKey: ['albums'] })
+    queryClient.invalidateQueries({ queryKey: ['albums-all'] })
+    queryClient.invalidateQueries({ queryKey: ['album'] })
+    queryClient.invalidateQueries({ queryKey: ['tag-photos'], refetchType: 'active' })
     if (completed.length > 0) toast.success(`已恢复 ${completed.length} 张照片`)
     if (failed > 0) toast.error(`有 ${failed} 张照片恢复失败，请重试`)
   }, [getTargetIds, hasSelection, confirm, exitSelection, queryClient])
@@ -248,6 +252,10 @@ const TrashActionBar = memo(function TrashActionBar() {
     queryClient.invalidateQueries({ queryKey: ['stats'] })
     queryClient.invalidateQueries({ queryKey: ['folders'] })
     queryClient.invalidateQueries({ queryKey: ['library', 'sync-state'] })
+    queryClient.invalidateQueries({ queryKey: ['albums'] })
+    queryClient.invalidateQueries({ queryKey: ['albums-all'] })
+    queryClient.invalidateQueries({ queryKey: ['album'] })
+    queryClient.invalidateQueries({ queryKey: ['tag-photos'], refetchType: 'active' })
     if (completed.length > 0) {
       toast.success(`已从程序中清除 ${completed.length} 张照片（磁盘文件保留）`)
     }
@@ -266,13 +274,28 @@ const TrashActionBar = memo(function TrashActionBar() {
       detail:       '⚠️ 原始文件将被永久删除，无法通过任何方式恢复',
     })
     if (!ok) return
-    const { completed, failed } = await forEachChunk(ids, (chunk) => api.photos.purge(chunk))
+    const completed: string[] = []
+    let failed = 0
+    for (let i = 0; i < ids.length; i += TRASH_BATCH_SIZE) {
+      const chunk = ids.slice(i, i + TRASH_BATCH_SIZE)
+      try {
+        const summary = await api.photos.purge(chunk)
+        completed.push(...(summary?.removedIds ?? []))
+        failed += summary?.failed ?? 0
+      } catch {
+        failed += chunk.length
+      }
+    }
     if (completed.length > 0) removePhotosFromStores(completed)
     exitSelection()
     queryClient.resetQueries({ queryKey: ['photos'] })
     queryClient.invalidateQueries({ queryKey: ['stats'] })
     queryClient.invalidateQueries({ queryKey: ['folders'] })
     queryClient.invalidateQueries({ queryKey: ['library', 'sync-state'] })
+    queryClient.invalidateQueries({ queryKey: ['albums'] })
+    queryClient.invalidateQueries({ queryKey: ['albums-all'] })
+    queryClient.invalidateQueries({ queryKey: ['album'] })
+    queryClient.invalidateQueries({ queryKey: ['tag-photos'], refetchType: 'active' })
     if (completed.length > 0) toast.success(`已永久删除 ${completed.length} 张照片`)
     if (failed > 0) toast.error(`有 ${failed} 张照片删除失败，请重试`)
   }, [getTargetIds, confirm, exitSelection, queryClient])

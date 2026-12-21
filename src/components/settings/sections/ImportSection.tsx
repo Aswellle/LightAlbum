@@ -8,7 +8,7 @@
  *   - 添加新文件夹入口
  */
 
-import { memo, useState, useCallback } from 'react'
+import { memo, useState, useCallback, useEffect, useRef } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { QueryClient } from '@tanstack/react-query'
 import { motion, AnimatePresence } from 'framer-motion'
@@ -20,6 +20,7 @@ import {
   ToggleSwitch,
 } from '../SettingsUI'
 import { Icon } from '@/components/common/Icon'
+import { useFocusTrap } from '@/hooks/useFocusTrap'
 import { api } from '@/services/tauriIpc'
 import { toast } from '@/stores/uiStore'
 import type { AppSettings } from '@/types/ipc'
@@ -47,6 +48,23 @@ function RemoveFolderDialog({
   folder, onCancel, onRemoveOnly, onRemoveAndDelete, loading,
 }: RemoveDialogProps) {
   const name = folder.path.split(/[/\\]/).filter(Boolean).pop() ?? folder.path
+  const dialogRef = useRef<HTMLDivElement>(null)
+
+  // 焦点陷阱 + 关闭后归还焦点（对话框随 AnimatePresence 挂载/卸载）。
+  useFocusTrap(true, dialogRef)
+
+  // Esc 关闭：加载中不响应，避免与进行中的操作冲突。
+  useEffect(() => {
+    if (loading) return
+    const handler = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        onCancel()
+      }
+    }
+    window.addEventListener('keydown', handler)
+    return () => window.removeEventListener('keydown', handler)
+  }, [loading, onCancel])
 
   return (
     <motion.div
@@ -65,6 +83,10 @@ function RemoveFolderDialog({
       }}
     >
       <motion.div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="remove-folder-dialog-title"
         initial={{ scale: 0.94, y: 8 }}
         animate={{ scale: 1,    y: 0 }}
         exit={{    scale: 0.94, y: 8 }}
@@ -79,7 +101,7 @@ function RemoveFolderDialog({
           padding:         '20px',
         }}
       >
-        <h3 style={{
+        <h3 id="remove-folder-dialog-title" style={{
           fontSize:  'var(--la-text-base)',
           fontWeight: 'var(--la-weight-semibold)' as unknown as number,
           color:     'var(--la-text-primary)',
