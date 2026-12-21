@@ -55,7 +55,11 @@ impl OcrCounts {
 }
 
 /// 为整个图库入队（首次启用/重建索引）。只处理非私密且未删除的照片。
+///
+/// 先把私密照片遗留的 OCR 行清掉：用户可能在 OCR 关闭期间把照片移进私密相册，
+/// 重新启用后不能继续保留这些文字索引。
 pub fn enqueue_all(conn: &Connection) -> Result<usize> {
+    prune_private(conn)?;
     let excl = private_exclusion(conn);
     let tx = conn.unchecked_transaction()?;
 
@@ -227,16 +231,23 @@ pub fn find_shared_result(
     if file_hash.is_empty() {
         return Ok(None);
     }
+    // 只复用公开、未删除照片的既有结果：私密照片即使因为历史原因还留着
+    // OCR 行，也不能把它的文字带给别的照片。
+    let excl = private_exclusion(conn);
     Ok(conn
         .query_row(
-            "SELECT o.status, o.text, o.line_count, o.mean_conf
-             FROM photo_ocr o
-             INNER JOIN photos p ON p.id = o.photo_id
-             WHERE o.file_hash = ?1
-               AND o.photo_id != ?2
-               AND o.status IN ('done','empty')
-             ORDER BY CASE o.status WHEN 'done' THEN 0 ELSE 1 END
-             LIMIT 1",
+            &format!(
+                "SELECT o.status, o.text, o.line_count, o.mean_conf
+                 FROM photo_ocr o
+                 INNER JOIN photos p ON p.id = o.photo_id
+                 WHERE o.file_hash = ?1
+                   AND o.photo_id != ?2
+                   AND o.status IN ('done','empty')
+                   AND p.is_deleted = 0
+                   AND {excl}
+                 ORDER BY CASE o.status WHEN 'done' THEN 0 ELSE 1 END
+                 LIMIT 1"
+            ),
             params![file_hash, exclude_photo_id],
             |row| {
                 Ok(SharedResult {
@@ -269,6 +280,15 @@ pub fn finish(
         .optional()?;
     if current_hash.as_deref() != Some(job.file_hash.as_str()) {
         requeue_for_new_hash(conn, &job.photo_id)?;
+        return Ok(false);
+    }
+    // 推理期间照片可能被移进私密相册。清理逻辑可能已经删掉这一行，但这里
+    // 再检查一次当前归属：私密照片的 OCR 文本绝不写回全局索引。
+    if crate::auth::access::photo_in_private_album(conn, &job.photo_id) {
+        conn.execute(
+            "DELETE FROM photo_ocr WHERE photo_id = ?1",
+            params![job.photo_id],
+        )?;
         return Ok(false);
     }
     let text_len = text.map(|t| t.chars().count() as i64).unwrap_or(0);
@@ -393,8 +413,11 @@ pub fn counts(conn: &Connection) -> Result<OcrCounts> {
     Ok(counts)
 }
 
-/// 删除不再公开可见的 OCR 数据（照片进入私密相册且其 hash 没有其他
-/// 公开照片引用时）。返回删除的行数。
+/// 删除所有属于私密相册的照片的 OCR 数据，返回删除的行数。
+///
+/// 即使另一张公开照片的 `file_hash` 相同，也不保留私密照片自己的这一行：
+/// 公开照片有自己的行，内容相同的结果可以从它那里复用；保留私密照片的行
+/// 会让私密照片的文字继续留在 `photo_ocr` / FTS 表里。
 pub fn prune_private(conn: &Connection) -> Result<usize> {
     let excl = private_exclusion(conn);
     Ok(conn.execute(
@@ -403,17 +426,7 @@ pub fn prune_private(conn: &Connection) -> Result<usize> {
              WHERE photo_id IN (
                 SELECT o.photo_id FROM photo_ocr o
                 INNER JOIN photos p ON p.id = o.photo_id
-                WHERE p.is_deleted = 0 AND NOT ({excl})
-             )
-             AND NOT EXISTS (
-                SELECT 1 FROM photos p2
-                WHERE p2.file_hash = photo_ocr.file_hash
-                  AND p2.is_deleted = 0
-                  AND p2.id NOT IN (
-                     SELECT ap.photo_id FROM album_photos ap
-                     INNER JOIN albums a ON a.id = ap.album_id
-                     WHERE COALESCE(a.is_private, 0) = 1
-                  )
+                WHERE NOT ({excl})
              )"
         ),
         [],

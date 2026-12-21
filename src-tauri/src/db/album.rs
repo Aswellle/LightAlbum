@@ -474,6 +474,11 @@ const ALBUM_BY_ID_SQL: &str = r#"
             (SELECT p.thumbnail_m FROM photos p
              INNER JOIN album_photos ap2 ON p.id = ap2.photo_id
              WHERE ap2.album_id = a.id AND p.is_deleted = 0
+               AND (COALESCE(a.is_private, 0) = 1 OR NOT EXISTS (
+                   SELECT 1 FROM album_photos ap_priv
+                   INNER JOIN albums a_priv ON a_priv.id = ap_priv.album_id
+                   WHERE ap_priv.photo_id = p.id AND COALESCE(a_priv.is_private, 0) = 1
+               ))
              ORDER BY ap2.sort_order DESC LIMIT 1)
         ) AS cover_thumbnail,
         COALESCE(
@@ -481,6 +486,11 @@ const ALBUM_BY_ID_SQL: &str = r#"
             (SELECT p.id FROM photos p
              INNER JOIN album_photos ap2 ON p.id = ap2.photo_id
              WHERE ap2.album_id = a.id AND p.is_deleted = 0
+               AND (COALESCE(a.is_private, 0) = 1 OR NOT EXISTS (
+                   SELECT 1 FROM album_photos ap_priv
+                   INNER JOIN albums a_priv ON a_priv.id = ap_priv.album_id
+                   WHERE ap_priv.photo_id = p.id AND COALESCE(a_priv.is_private, 0) = 1
+               ))
              ORDER BY ap2.sort_order DESC LIMIT 1)
         ) AS cover_photo_id,
         a.created_at, a.updated_at, a.sort_order,
@@ -509,6 +519,11 @@ const ALBUM_SUMMARIES_SQL: &str = r#"
             (SELECT p.thumbnail_m FROM photos p
              INNER JOIN album_photos ap2 ON p.id = ap2.photo_id
              WHERE ap2.album_id = a.id AND p.is_deleted = 0
+               AND (COALESCE(a.is_private, 0) = 1 OR NOT EXISTS (
+                   SELECT 1 FROM album_photos ap_priv
+                   INNER JOIN albums a_priv ON a_priv.id = ap_priv.album_id
+                   WHERE ap_priv.photo_id = p.id AND COALESCE(a_priv.is_private, 0) = 1
+               ))
              ORDER BY ap2.sort_order DESC LIMIT 1)
         ) AS cover_thumbnail,
         COALESCE(
@@ -516,6 +531,11 @@ const ALBUM_SUMMARIES_SQL: &str = r#"
             (SELECT p.id FROM photos p
              INNER JOIN album_photos ap2 ON p.id = ap2.photo_id
              WHERE ap2.album_id = a.id AND p.is_deleted = 0
+               AND (COALESCE(a.is_private, 0) = 1 OR NOT EXISTS (
+                   SELECT 1 FROM album_photos ap_priv
+                   INNER JOIN albums a_priv ON a_priv.id = ap_priv.album_id
+                   WHERE ap_priv.photo_id = p.id AND COALESCE(a_priv.is_private, 0) = 1
+               ))
              ORDER BY ap2.sort_order DESC LIMIT 1)
         ) AS cover_photo_id,
         (SELECT COUNT(*) FROM album_photos apc
@@ -544,6 +564,11 @@ const ALBUM_ALL_SUMMARIES_SQL: &str = r#"
             (SELECT p.thumbnail_m FROM photos p
              INNER JOIN album_photos ap2 ON p.id = ap2.photo_id
              WHERE ap2.album_id = a.id AND p.is_deleted = 0
+               AND (COALESCE(a.is_private, 0) = 1 OR NOT EXISTS (
+                   SELECT 1 FROM album_photos ap_priv
+                   INNER JOIN albums a_priv ON a_priv.id = ap_priv.album_id
+                   WHERE ap_priv.photo_id = p.id AND COALESCE(a_priv.is_private, 0) = 1
+               ))
              ORDER BY ap2.sort_order DESC LIMIT 1)
         ) AS cover_thumbnail,
         COALESCE(
@@ -551,6 +576,11 @@ const ALBUM_ALL_SUMMARIES_SQL: &str = r#"
             (SELECT p.id FROM photos p
              INNER JOIN album_photos ap2 ON p.id = ap2.photo_id
              WHERE ap2.album_id = a.id AND p.is_deleted = 0
+               AND (COALESCE(a.is_private, 0) = 1 OR NOT EXISTS (
+                   SELECT 1 FROM album_photos ap_priv
+                   INNER JOIN albums a_priv ON a_priv.id = ap_priv.album_id
+                   WHERE ap_priv.photo_id = p.id AND COALESCE(a_priv.is_private, 0) = 1
+               ))
              ORDER BY ap2.sort_order DESC LIMIT 1)
         ) AS cover_photo_id,
         CASE WHEN COALESCE(a.is_private, 0) = 1 THEN a.photo_count ELSE

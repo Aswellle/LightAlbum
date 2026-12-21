@@ -394,6 +394,39 @@ pub fn private_album_of(conn: &rusqlite::Connection, photo_id: &str) -> Option<S
     .ok()
 }
 
+/// 照片所属私密相册中，调用方当前会话令牌能解锁的那一个。
+///
+/// 同一张照片可以同时属于多个私密相册。能力必须绑定到令牌对应的相册，
+/// 否则协议处理器会拿另一个相册去验签而拒绝请求。公开照片返回 `None`；
+/// 私密照片但令牌一个都不匹配时同样返回 `None`（调用方的 `ensure_photo_access`
+/// 已经在此之前拒绝，这里只是不签出一个必然失效的能力）。
+pub fn private_album_for_session(
+    conn: &rusqlite::Connection,
+    secret: &[u8],
+    photo_id: &str,
+    session_token: Option<&str>,
+) -> Option<String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT ap.album_id FROM album_photos ap \
+             INNER JOIN albums a ON a.id = ap.album_id \
+             WHERE ap.photo_id = ?1 AND COALESCE(a.is_private, 0) = 1",
+        )
+        .ok()?;
+    let albums: Vec<String> = stmt
+        .query_map([photo_id], |row| row.get::<_, String>(0))
+        .ok()?
+        .filter_map(std::result::Result::ok)
+        .collect();
+    if albums.is_empty() {
+        return None;
+    }
+    let token = session_token?;
+    albums
+        .into_iter()
+        .find(|album| crate::auth::session::verify_token(secret, token, album))
+}
+
 /// 供命令层使用的共享句柄。
 pub type SharedCapabilities = Arc<CapabilityStore>;
 

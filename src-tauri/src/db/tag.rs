@@ -34,16 +34,47 @@ pub struct Tag {
 //  标签查询
 // ─────────────────────────────────────────────────────────
 
-/// 列出所有标签
+/// 列出所有标签（管理用，包含只被私密照片使用的标签）。
 /// 排序规则：sort_order ASC，sort_order 相同时 usage_count DESC（热门靠前）
 pub fn list_tags(conn: &Connection) -> Result<Vec<Tag>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, name, color, created_at, sort_order, usage_count \
-         FROM tags \
-         ORDER BY sort_order ASC, usage_count DESC, name ASC",
-    )?;
+    list_tags_for_session(conn, true)
+}
+
+/// 列出当前会话可见的标签。
+///
+/// `include_private = false`（未解锁任何私密相册）时：只被私密照片使用的标签
+/// 不出现，使用次数也只统计公开、未删除的照片；没有任何照片关联的新建标签
+/// 仍然保留。`include_private = true` 时返回全量（已解锁私密相册的会话）。
+pub fn list_tags_for_session(conn: &Connection, include_private: bool) -> Result<Vec<Tag>> {
+    let public_usage = "(SELECT COUNT(*) FROM photo_tags pt \
+         INNER JOIN photos p ON p.id = pt.photo_id \
+         WHERE pt.tag_id = t.id AND p.is_deleted = 0 \
+           AND NOT EXISTS ( \
+             SELECT 1 FROM album_photos ap_priv \
+             INNER JOIN albums a_priv ON a_priv.id = ap_priv.album_id \
+             WHERE ap_priv.photo_id = p.id AND COALESCE(a_priv.is_private, 0) = 1 \
+           ))";
+    let sql = format!(
+        "SELECT t.id, t.name, t.color, t.created_at, t.sort_order, \
+            CASE WHEN ?1 = 1 THEN t.usage_count ELSE {public_usage} END AS usage_count \
+         FROM tags t \
+         WHERE ?1 = 1 \
+            OR NOT EXISTS (SELECT 1 FROM photo_tags pt WHERE pt.tag_id = t.id) \
+            OR EXISTS ( \
+                SELECT 1 FROM photo_tags pt \
+                INNER JOIN photos p ON p.id = pt.photo_id \
+                WHERE pt.tag_id = t.id AND p.is_deleted = 0 \
+                  AND NOT EXISTS ( \
+                    SELECT 1 FROM album_photos ap_priv \
+                    INNER JOIN albums a_priv ON a_priv.id = ap_priv.album_id \
+                    WHERE ap_priv.photo_id = p.id AND COALESCE(a_priv.is_private, 0) = 1 \
+                  ) \
+            ) \
+         ORDER BY t.sort_order ASC, usage_count DESC, t.name ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let tags = stmt
-        .query_map([], |row| {
+        .query_map(params![include_private as i32], |row| {
             Ok(Tag {
                 id: row.get(0)?,
                 name: row.get(1)?,
