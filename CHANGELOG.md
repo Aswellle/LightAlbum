@@ -5,6 +5,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.7.4] — 2026-12-21
+
 ### 安全与访问控制
 
 #### Fixed
@@ -21,12 +23,35 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### 缩略图
 
+#### Added
+
+- **缩略图后台补全按页走完整个图库** —— 原先每次补全只取最近 5000 张且没有续页，队列满时被丢弃的任务无人补回，失败照片每轮重复失败；现在按 `(imported_at, id)` 游标分页遍历全图库，队列满时保留当前页稍后重试，单轮失败照片不重复入队，内存不随图库规模增长。`src-tauri/src/thumbnail/backfill.rs`、`src-tauri/src/thumbnail/pipeline.rs`
+- **图片解码与 TIFF 元数据内存预算** —— 解码位图与整文件读取 TIFF（含 DNG/RAW）原先没有总量约束；现在按物理内存的 1/4（限制在 256 MB–4 GB）设置字节许可池，超过 2 GB 的解码请求按内存不足拒绝，超过 4 GB 的 TIFF 按无元数据处理。`src-tauri/src/mem_budget.rs`、`src-tauri/src/thumbnail/encoder.rs`、`src-tauri/src/metadata/exif.rs`、`src-tauri/src/ocr/image_source.rs`
+- **缩略图 WebP 编码改用 method 2** —— 编码耗时降到 method 4 的约 39%–50%，体积增加约 1%–8%（画质指标仍在 39–48 dB）；编码失败返回错误而不是 panic。`src-tauri/src/thumbnail/encoder.rs`
+- **Sharp 升级到 0.35.6 并独立打包平台原生模块** —— 修复 libvips / libheif / librsvg 高危公告与 semver 中危公告；原生包复制到可执行文件旁并核对版本与文件，Linux/macOS 同时携带 libvips 包，三平台统一。`sidecar/package.json`、`sidecar/scripts/bundle.js`、`src-tauri/src/thumbnail/sidecar.rs`
+
 #### Fixed
 
 - **同内容照片并发写缩略图冲突** —— 原子写入的临时文件名只含进程 ID；两份字节相同的照片（同 `file_hash`）被并行 worker 同时写入同一路径时会共用临时文件，可能导致缩略图损坏。现在临时文件名对每次写入唯一。`src-tauri/src/thumbnail/pipeline.rs`
 - **sidecar 半成品缩略图与无界像素解码** —— sidecar 直接写最终文件，超时/崩溃留下的半个 WebP 会被 Rust 当成有效缩略图；`limitInputPixels` 被关闭且 HEIC WASM 解码无尺寸限制。现在输出先写同目录临时文件再原子 rename，已存在但损坏的缩略图重新生成，像素上限设为 268,435,456 并在 HEIC 解码前检查元数据。`sidecar/lib/atomic.js`、`sidecar/lib/image.js`、`sidecar/handlers/*.js`
 - **sidecar 非对象 JSON 卡死请求链** —— 单独的 `null` 行会让处理链永久 rejected，后续请求全部被丢弃；现在非对象 JSON 返回错误且链路有 catch 兜底。`sidecar/index.js`
 - **锁定私密相册后旧缩略图 URL 仍被复用** —— 前端 React Query 与 `ThumbnailScheduler` 缓存未清理，`clear()` 也不取消在途任务。现在离开/锁定会清空缓存并取消任务，晚到响应不会写回已撤销的能力 URL，客户端也会在令牌 1 小时到期时自动上锁。`src/services/thumbnail/ThumbnailScheduler.ts`、`src/components/album/PrivateAlbum.tsx`
+- **sidecar 空闲进程常驻与首请求失败不重试** —— 空闲 30 秒退出原先只在下一次请求到来时检查，最后一批任务后进程一直存活；新进程首个请求卡死或退出时错误直接交给调用方。现在独立回收线程每 5 秒检查并在空闲后结束进程，首请求失败会重新拉起进程并重试一次。`src-tauri/src/thumbnail/sidecar.rs`、`src-tauri/src/lib.rs`
+
+### 导入、扫描与文件监听
+
+#### Added
+
+- **启动时核对一次图库（可选设置）** —— 新增设置项 `reconcileOnStartup`（默认关闭，旧 `settings.json` 缺少该字段时保持原行为）。打开后在实时监听开启时于启动后台登记一次覆盖全部监听根的对账，捕获应用未运行期间发生的变化；实时监听关闭时该项置灰。`src-tauri/src/state.rs`、`src-tauri/src/commands/settings.rs`、`src/components/settings/sections/ImportSection.tsx`、`src/types/filters.ts`
+- **扫描可取消** —— 状态栏扫描进度旁新增「取消」按钮；后端在批次之间协作式检查取消，已入库部分保留，未读完的部分不做缺失判定，移出文件夹与退出应用时也会取消对应扫描。`src-tauri/src/commands/scan.rs`、`src-tauri/src/state.rs`、`src/components/layout/StatusBar.tsx`
+- **监听根看护与丢失事件恢复** —— 每 15 秒检查监听根：离线/未挂载目录回来后重新注册并对账，消失时注销；Windows 通过不会被写满的内核变化通知与事件计数交叉核对，发现事件丢失时先注销再重新注册该根并对账；每 5 分钟执行一次被动 WAL checkpoint。`src-tauri/src/scanner/supervisor.rs`、`src-tauri/src/scanner/watcher.rs`、`src-tauri/src/state.rs`
+- **文件稳定等待与不可读路径上报** —— 读文件前等待稳定、读后再校验；写入中/不可读/读取中消失的文件不入库并逐个通过 `scan:error` 报告，遍历读不了的位置也上报且不参与缺失判定，避免暂时不可读目录下的照片被误标缺失。`src-tauri/src/scanner/settle.rs`、`src-tauri/src/scanner/sync.rs`、`src-tauri/src/scanner/walker.rs`、`src-tauri/src/scanner/differ.rs`、`src-tauri/src/commands/scan.rs`
+
+#### Changed
+
+- **监听事件先核实再落库** —— 事件仅视为「路径可能变了」：删除先确认磁盘状态，新增/修改走与磁盘比对的同步并等待稳定；处理失败的路径按指数退避重试；目录新增/删除/改名及整棵树移入触发对应对账；入口通道有界（32768 条）并在溢出处登记对账；`library:changed` 路径明细限制 2000 条并始终携带真实总数与扫描状态。`src-tauri/src/scanner/consumer.rs`、`src-tauri/src/scanner/watcher.rs`、`src-tauri/src/commands/scan.rs`、`src-tauri/src/state.rs`
+- **扫描与元数据读取优化** —— 单个源文件只打开一次句柄（EXIF、尺寸、哈希共用），索引读取受共享读预算约束，JPEG 文件头一次读取同时得到 EXIF 与尺寸，长期未修改的文件跳过稳定等待，缺失检测分页读取并批量标记，监听提示并行读取。`src-tauri/src/scanner/source.rs`、`src-tauri/src/scanner/budget.rs`、`src-tauri/src/scanner/sync.rs`、`src-tauri/src/scanner/settle.rs`、`src-tauri/src/scanner/differ.rs`、`src-tauri/src/db/photo.rs`、`src-tauri/src/metadata/jpeg.rs`、`src-tauri/src/metadata/dimensions.rs`、`src-tauri/src/scanner/consumer.rs`
+- **冷缓存淘汰移出缩略图缓存锁** —— 启动或缓存过大时的清理不再持有缓存锁阻塞缩略图请求。`src-tauri/src/thumbnail/cache.rs`、`src-tauri/src/thumbnail/pipeline.rs`
 
 ### 图片文字搜索
 
@@ -53,6 +78,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **缩略图清理/缓存扫描跟随符号链接** —— 缩略图目录里的符号链接或联接点会被递归统计/删除/逐出；现在只处理真实目录与普通文件。`src-tauri/src/commands/settings.rs`、`src-tauri/src/thumbnail/cache.rs`
 - **统计缓存与相册封面路径** —— 相册创建/删除/切换私密/照片增删后未失效 `search_stats` 缓存。现在相关命令后主动失效缓存。`src-tauri/src/commands/album.rs`
 - **扫描/监听/批量查询边界** —— 扫描遍历关闭 `.ignore` 规则；`Stamp` 增加创建时间比对以识别同大小同 mtime 的文件替换；`wait_stable` 对临时 stat 错误重试而不是当成消失；自动清理删除时重新核对保留期并累积单行数据库错误；`get_batch`/`ensure_photos_access` 分批查询并为导出 ID 数设上限；`library_get_sync_state` 在单读事务中取一致快照。`src-tauri/src/scanner/walker.rs`、`src-tauri/src/scanner/settle.rs`、`src-tauri/src/db/photo.rs`、`src-tauri/src/auth/access.rs`、`src-tauri/src/db/repositories/photo.rs`、`src-tauri/src/commands/export.rs`、`src-tauri/src/commands/library.rs`
+- **设置文件写入被截断** —— `settings.json` 改为同目录临时文件写完再 rename，崩溃或磁盘写满不会留下截断配置。`src-tauri/src/state.rs`
+- **依赖库日志不可见** —— 把 `log` 记录桥接到 `tracing`，`notify` 等依赖库的告警进入应用日志（默认 warn 及以上）。`src-tauri/src/log_bridge.rs`、`src-tauri/src/lib.rs`
 
 ### 界面与交互
 
@@ -65,6 +92,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **模态框焦点与键盘、锁定提示、Ctrl+滚轮误改密度** —— 设置、标签编辑、封面选择、新建私密相册、移除文件夹对话框补焦点陷阱/Escape/对话框语义；标签颜色可用键盘选择；`TOO_MANY_ATTEMPTS` 显示锁定提示；预览中的 Ctrl+滚轮不再改网格密度；删除/恢复/撤销后补齐相册/文件夹/统计/标签缓存失效。`src/components/settings/**`、`src/components/common/TagEditor.tsx`、`src/components/album/**`、`src/components/layout/Toolbar.tsx`、`src/components/grid/**`、`src/components/preview/PreviewToolbar.tsx`、`src/components/trash/TrashView.tsx`、`src/hooks/useKeyboard.ts`
 
 ### 发布流程与构建
+
+#### Changed
+
+- **依赖升级** —— Tauri 2.13.1（修复 Windows release 构建在注册大量命令时的栈溢出、后台线程窗口列表死锁、MSI 注册表位置问题，移除冗余依赖）、tauri-action 1.0.1（修复多平台矩阵并发上传 `latest.json` 互相覆盖与重试）、Sharp 0.35.6；依赖审计覆盖 sidecar 并在 Sharp 升级后恢复阻断。`src-tauri/Cargo.lock`、`.github/workflows/release.yml`、`.github/dependabot.yml`、`sidecar/package.json`
 
 #### Fixed
 
