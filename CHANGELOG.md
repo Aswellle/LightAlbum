@@ -12,12 +12,21 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **资源能力未随隐私归属失效** —— `la-photo` 能力 URL 在签发时记录相册归属；照片之后被加入私密相册时，先前签发的公开能力在有效期内仍可读取。现在协议处理器在每次请求时按**当前**相册归属重新判断：照片属于私密相册时，能力必须绑定该相册且会话令牌仍有效；修改私密状态/密码、删除相册或前端离开/锁定私密相册时，该相册已签发的全部能力立即作废。`src-tauri/src/photo_asset.rs`、`src-tauri/src/commands/album.rs`、`src/components/album/PrivateAlbum.tsx`
 - **删除相册残留锁定记录** —— 删除私密相册时同步清理 `private_album_lockout` 中的失败计数与锁定时间。`src-tauri/src/commands/album.rs`
 - **资源协议接受任意 HTTP 方法** —— `la-photo://` 处理器原本对任何方法都读取并返回文件字节；现在只接受 GET/HEAD，其余返回 405。`src-tauri/src/photo_asset.rs`
+- **私密相册会话令牌未撤销** —— 锁定、修改私密状态/密码或删除私密相册原先只作废 `la-photo` 能力，已签发的 HMAC 会话令牌仍可使用到过期；现在令牌带签发毫秒时间，撤销后旧令牌立即失效，撤销后重新签发的令牌仍然有效。`src-tauri/src/auth/session.rs`、`src-tauri/src/commands/album.rs`
+- **私密 OCR 文字残留** —— 照片移入私密相册时只在 OCR 开启时清理索引，关闭期间转入的私密照片会保留 OCR 行/FTS 文本；推理期间照片转为私密后也可能写回。现在无论 OCR 开关都清理私密照片的 OCR 行，写回前再次检查归属，相同 hash 的公开照片只复用公开结果，启动/启用/重建索引时也会清理遗留行。`src-tauri/src/ocr/queue.rs`、`src-tauri/src/commands/album.rs`、`src-tauri/src/commands/ocr.rs`
+- **私密照片路径/数量/标签泄漏** —— `library:changed`、`scan:error`、扫描进度、回收站清理事件曾携带私密照片路径、文件名或数量；只被私密照片使用的标签与公开统计中的私密相册数量也会暴露。现在私密变化只触发通用 `refresh`，路径解析与标签查询/建议在 SQL 层排除私密照片，`total_albums` 不再统计私密相册。`src-tauri/src/commands/scan.rs`、`src-tauri/src/scanner/sync.rs`、`src-tauri/src/db/tag.rs`、`src-tauri/src/db/search.rs`、`src-tauri/src/state.rs`、`src-tauri/src/lib.rs`
+- **多私密相册照片能力绑定错误 / 公开相册封面泄漏** —— 同一照片属于多个私密相册时能力可能绑定到令牌不匹配的相册；公开相册的显式/回退封面可能指向私密照片，`albums_update` 等返回原始缩略图路径。现在按会话令牌选择绑定相册，公开相册封面回退跳过私密照片，所有返回相册的封面都改为能力 URL 或清空。`src-tauri/src/photo_asset.rs`、`src-tauri/src/commands/album.rs`、`src-tauri/src/db/album.rs`
+- **导出目录未授权** —— `photos_export` 接受渲染进程传入的任意目录写入文件；现在导出目录必须在 Rust 侧通过原生对话框选择并携带一次性凭证（10 分钟）。`src-tauri/src/commands/export.rs`、`src/components/grid/ExportDialog.tsx`
+- **已监听文件夹重扫未重新解析位置** —— 已监听目录被换成指向别处的符号链接/联接点后仍按旧路径扫描；现在导入与重扫都重新 `canonicalize` 并核对已登记路径。`src-tauri/src/folder_grant.rs`、`src-tauri/src/commands/scan.rs`
 
 ### 缩略图
 
 #### Fixed
 
 - **同内容照片并发写缩略图冲突** —— 原子写入的临时文件名只含进程 ID；两份字节相同的照片（同 `file_hash`）被并行 worker 同时写入同一路径时会共用临时文件，可能导致缩略图损坏。现在临时文件名对每次写入唯一。`src-tauri/src/thumbnail/pipeline.rs`
+- **sidecar 半成品缩略图与无界像素解码** —— sidecar 直接写最终文件，超时/崩溃留下的半个 WebP 会被 Rust 当成有效缩略图；`limitInputPixels` 被关闭且 HEIC WASM 解码无尺寸限制。现在输出先写同目录临时文件再原子 rename，已存在但损坏的缩略图重新生成，像素上限设为 268,435,456 并在 HEIC 解码前检查元数据。`sidecar/lib/atomic.js`、`sidecar/lib/image.js`、`sidecar/handlers/*.js`
+- **sidecar 非对象 JSON 卡死请求链** —— 单独的 `null` 行会让处理链永久 rejected，后续请求全部被丢弃；现在非对象 JSON 返回错误且链路有 catch 兜底。`sidecar/index.js`
+- **锁定私密相册后旧缩略图 URL 仍被复用** —— 前端 React Query 与 `ThumbnailScheduler` 缓存未清理，`clear()` 也不取消在途任务。现在离开/锁定会清空缓存并取消任务，晚到响应不会写回已撤销的能力 URL，客户端也会在令牌 1 小时到期时自动上锁。`src/services/thumbnail/ThumbnailScheduler.ts`、`src/components/album/PrivateAlbum.tsx`
 
 ### 图片文字搜索
 
@@ -33,6 +42,35 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **识别字典来源未校验** —— 模型下载只校验两个 ONNX 文件，识别字典来源 `inference.yml` 未做 SHA-256/大小校验；现在三个文件都按内置清单校验。`src-tauri/src/ocr/models.rs`
 - **移除非维护的 YAML 依赖** —— 用纯 Rust 的 `yaml-rust2` 替换 `serde_yaml_ng`，消除 `unsafe-libyaml`（RUSTSEC-2024-0449）告警；字典解析兼容字符串、整数、实数与布尔标量。`src-tauri/Cargo.toml`、`src-tauri/src/ocr/models.rs`
 - **图片文字建议不显示** —— 搜索下拉的可见性原先只看文件名/相机/标签三路建议，OCR 命中片段单独有结果时下拉不会出现；现在任一路有结果就显示，清除搜索时一并丢弃已加载的 OCR 建议。`src/components/common/SearchBox.tsx`
+- **已安装模型内容未校验** —— `verify_installed` 只检查清单与文件大小，同大小替换模型可通过；现在按内置 SHA-256 流式校验 `det.onnx`/`rec.onnx`。`src-tauri/src/ocr/models.rs`
+- **OCR 识别输入窄裁剪被拉伸** —— `rec_preprocess` 把小于 320 宽的裁剪直接横向拉伸到 320 而不是等比缩放后右侧补零；现在按 PaddleOCR 契约缩放补零，并提高 `OCR_ENGINE_ID` 使旧索引按新预处理重建。`src-tauri/src/ocr/preprocess.rs`、`src-tauri/src/ocr/mod.rs`
+
+### 数据完整性
+
+#### Fixed
+
+- **永久删除失败留下孤儿原文件** —— `photos_purge` 与回收站自动清理先删数据库行再 best-effort 删原文件；现在每行在独立事务中删除记录并删除原文件，失败则回滚保留记录，批量结果按成功/失败分别返回。`src-tauri/src/db/photo.rs`、`src-tauri/src/commands/photo.rs`、`src-tauri/src/state.rs`
+- **缩略图清理/缓存扫描跟随符号链接** —— 缩略图目录里的符号链接或联接点会被递归统计/删除/逐出；现在只处理真实目录与普通文件。`src-tauri/src/commands/settings.rs`、`src-tauri/src/thumbnail/cache.rs`
+- **统计缓存与相册封面路径** —— 相册创建/删除/切换私密/照片增删后未失效 `search_stats` 缓存。现在相关命令后主动失效缓存。`src-tauri/src/commands/album.rs`
+- **扫描/监听/批量查询边界** —— 扫描遍历关闭 `.ignore` 规则；`Stamp` 增加创建时间比对以识别同大小同 mtime 的文件替换；`wait_stable` 对临时 stat 错误重试而不是当成消失；自动清理删除时重新核对保留期并累积单行数据库错误；`get_batch`/`ensure_photos_access` 分批查询并为导出 ID 数设上限；`library_get_sync_state` 在单读事务中取一致快照。`src-tauri/src/scanner/walker.rs`、`src-tauri/src/scanner/settle.rs`、`src-tauri/src/db/photo.rs`、`src-tauri/src/auth/access.rs`、`src-tauri/src/db/repositories/photo.rs`、`src-tauri/src/commands/export.rs`、`src-tauri/src/commands/library.rs`
+
+### 界面与交互
+
+#### Fixed
+
+- **瀑布流切换视图复用旧布局** —— 不同视图的新集合 `epoch` 都从 1 开始，切换视图时沿用上一视图几何；现在同时按集合 key 触发重建。`src/features/library/hooks/useWaterfallLayout.ts`
+- **切换私密相册复用解锁状态** —— 从一个已解锁私密相册切换到另一个缓存相册时组件实例被复用；现在按 `albumId` 重新挂载并在卸载时复位解锁标记。`src/components/layout/AppShell.tsx`、`src/components/album/PrivateAlbum.tsx`
+- **全局 Space 劫持按钮、瀑布流格子无法键盘/拖拽操作** —— 焦点在控件上时 Space 被全局快捷键阻止；瀑布流格子缺少 `data-photo-id` 与键盘处理。现在控件上的 Space/Enter 交给控件自己，瀑布流补齐语义、焦点与键盘操作。`src/hooks/useKeyboard.ts`、`src/features/library/grid/WaterfallGridV2.tsx`
+- **封面选择器缩略图与头像缓存失效** —— 封面选择器把磁盘路径传给能力 URL 转换得到空值，更新后把原始路径写入缓存；现在使用缩略图能力 URL 并刷新相册查询。`src/components/album/CoverPicker.tsx`
+- **模态框焦点与键盘、锁定提示、Ctrl+滚轮误改密度** —— 设置、标签编辑、封面选择、新建私密相册、移除文件夹对话框补焦点陷阱/Escape/对话框语义；标签颜色可用键盘选择；`TOO_MANY_ATTEMPTS` 显示锁定提示；预览中的 Ctrl+滚轮不再改网格密度；删除/恢复/撤销后补齐相册/文件夹/统计/标签缓存失效。`src/components/settings/**`、`src/components/common/TagEditor.tsx`、`src/components/album/**`、`src/components/layout/Toolbar.tsx`、`src/components/grid/**`、`src/components/preview/PreviewToolbar.tsx`、`src/components/trash/TrashView.tsx`、`src/hooks/useKeyboard.ts`
+
+### 发布流程与构建
+
+#### Fixed
+
+- **发布演练向任意分支暴露签名私钥** —— `release-rehearsal.yml` 现在只允许 `refs/heads/main`，否则在 preflight 失败且不启动构建。`.github/workflows/release-rehearsal.yml`
+- **发布构建 checkout 可移动 tag** —— 改为按 `github.sha` 检出已校验提交，并在 preflight 校验 tag 提交位于 `main` 历史。`.github/workflows/release.yml`
+- **版本政策同值绕过 / sidecar 未纳入 Dependabot / `bundle.js --all` 覆盖运行时 / OCR 声明未打包** —— `version:set` 对非已发布 tag 的同值版本也执行政策校验；Dependabot 增加 `/sidecar`；打包脚本在全部目标前只清理一次运行时目录；安装包资源加入 OCR 声明与 Apache-2.0 全文。`scripts/version.mjs`、`.github/dependabot.yml`、`sidecar/scripts/bundle.js`、`src-tauri/tauri.conf.json`
 
 ### 测试与工具
 
